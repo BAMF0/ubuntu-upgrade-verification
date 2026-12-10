@@ -42,15 +42,16 @@ DEB_LXD_SOCKET = "/var/lib/lxd/unix.socket"
 def config_dir() -> Path:
     """Return the tool config/state directory (``~/.config/upgrade-verify``).
 
-    ``XDG_CONFIG_HOME`` overrides the ``~/.config`` base when absolute. The
-    directory is not created here; use :func:`ensure_config_dir`.
+    ``XDG_CONFIG_HOME`` overrides the ``~/.config`` base when absolute
+    (``~`` is expanded first). The directory is not created here; use
+    :func:`ensure_config_dir`.
     """
     xdg = os.environ.get("XDG_CONFIG_HOME")
-    if xdg and Path(xdg).is_absolute():
-        base = Path(xdg)
-    else:
-        base = Path.home() / ".config"
-    return base / CONFIG_DIR_NAME
+    if xdg:
+        expanded = os.path.expanduser(xdg)
+        if Path(expanded).is_absolute():
+            return Path(expanded) / CONFIG_DIR_NAME
+    return Path.home() / ".config" / CONFIG_DIR_NAME
 
 
 def config_file() -> Path:

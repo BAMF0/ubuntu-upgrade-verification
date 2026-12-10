@@ -1,0 +1,947 @@
+"""Tests for manifest loading, fail-fast validation and plan resolution.
+
+All tests are hermetic: fixture files only, no LXD, no network.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+from upgrade_verify import manifest as mf
+from tests.conftest import MINIMAL_MANIFEST_YAML, VALID_MANIFEST_YAML, write_manifest
+
+
+def load_text(dir_path: Path, text: str) -> mf.LoadedManifest:
+    write_manifest(dir_path, text)
+    return mf.load_manifest(dir_path)
+
+
+def load_invalid(dir_path: Path, text: str) -> list[mf.ManifestIssue]:
+    with pytest.raises(mf.ManifestValidationError) as excinfo:
+        load_text(dir_path, text)
+    return excinfo.value.errors
+
+
+def messages(issues: list[mf.ManifestIssue]) -> list[str]:
+    return [str(issue) for issue in issues]
+
+
+# ---------------------------------------------------------------------------
+# Loading valid manifests
+# ---------------------------------------------------------------------------
+
+
+class TestLoadValid:
+    def test_full_manifest_loads_every_section(self, tmp_path):
+        loaded = load_text(tmp_path, VALID_MANIFEST_YAML)
+        m = loaded.manifest
+        assert m.lxd.project == "uv-tests"
+        assert m.image == "ubuntu:24.04"
+        assert m.upgrade.kind == "lts"
+        assert m.upgrade.upgrader == "published"
+        assert m.upgrade.args == ["--allow-third-party"]
+        assert m.upgrade.local is None
+        assert m.flavor == "ubuntu-desktop"
+        assert m.sources.pockets.enable == ["updates"]
+        assert m.sources.pockets.disable == []
+        assert m.sources.components.enable == ["universe"]
+        assert m.sources.ppas == ["ppa:owner/name"]
+        assert m.sources.mirror == "http://archive.ubuntu.com/ubuntu"
+        assert m.sources.proxy is None
+        assert m.sources.replace is False
+        assert m.packages == mf.PackagesBlock(
+            install=["ubuntu-desktop"], remove=["cups"], hold=[]
+        )
+        assert m.hooks.after_provision == ["echo provisioned"]
+        assert m.hooks.after_baseline == []
+        assert m.hooks.after_upgrade == ["echo upgraded"]
+        assert m.checks.enabled == "all"
+        assert m.assertions.expected_target == "resolute"
+        assert m.assertions.packages_present == ["ubuntu-desktop"]
+        assert m.assertions.essential_preserved is True
+        assert m.assertions.services_active == ["NetworkManager"]
+        assert m.assertions.commands == [
+            mf.CommandAssertion(
+                run="lsb_release -cs", expect_rc=0,
+                expect_stdout_contains="resolute",
+            )
+        ]
+        assert m.timeouts == mf.TimeoutsBlock(
+            baseline=1800, upgrade=14400, hook=600, probe=300
+        )
+        assert m.retries == 1
+        assert loaded.warnings == []
+
+    def test_minimal_manifest_uses_defaults(self, tmp_path):
+        loaded = load_text(tmp_path, MINIMAL_MANIFEST_YAML)
+        m = loaded.manifest
+        assert m.lxd.project == "upgrade-verifications"
+        assert m.upgrade.args == []
+        assert m.flavor is None
+        assert m.sources == mf.SourcesBlock()
+        assert m.packages == mf.PackagesBlock()
+        assert m.hooks == mf.HooksBlock()
+        assert m.checks.enabled == "all"
+        assert m.assertions == mf.AssertionsBlock()
+        assert m.timeouts == mf.TimeoutsBlock()
+        assert m.retries == 0
+
+    def test_bare_alias_defaults_to_ubuntu_remote(self, tmp_path):
+        loaded = load_text(tmp_path, MINIMAL_MANIFEST_YAML.replace("ubuntu:24.04", "24.04"))
+        ref = mf.parse_image_ref(loaded.manifest.image)
+        assert ref.remote == "ubuntu"
+        assert ref.server == "https://cloud-images.ubuntu.com/releases/"
+
+    def test_empty_manifest_reports_required_fields(self, tmp_path):
+        errors = load_invalid(tmp_path, "")
+        assert messages(errors) == ["image: required", "upgrade: required"]
+
+    def test_load_returns_paths(self, tmp_path):
+        write_manifest(tmp_path)
+        loaded = mf.load_manifest(tmp_path)
+        assert loaded.path == tmp_path / "upgrade-test.yaml"
+        assert loaded.dir == tmp_path
+
+    def test_explicit_path_argument(self, tmp_path):
+        other = tmp_path / "elsewhere"
+        other.mkdir()
+        named = write_manifest(other, MINIMAL_MANIFEST_YAML, name="custom.yaml")
+        loaded = mf.load_manifest(tmp_path, named)
+        assert loaded.path == named
+        assert loaded.manifest.upgrade.upgrader == "published"
+
+    def test_missing_manifest_raises_load_error(self, tmp_path):
+        with pytest.raises(mf.ManifestLoadError, match="manifest not found"):
+            mf.load_manifest(tmp_path)
+
+    def test_invalid_yaml_raises_load_error(self, tmp_path):
+        write_manifest(tmp_path, "image: [unclosed\n")
+        with pytest.raises(mf.ManifestLoadError, match="invalid YAML"):
+            mf.load_manifest(tmp_path)
+
+    def test_non_mapping_root_raises_load_error(self, tmp_path):
+        write_manifest(tmp_path, "- just\n- a list\n")
+        with pytest.raises(mf.ManifestLoadError, match="root must be a mapping"):
+            mf.load_manifest(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# Validation matrix — every rule produces a path-precise error
+# ---------------------------------------------------------------------------
+
+
+class TestUnknownKeys:
+    def test_unknown_top_level_key(self, tmp_path):
+        errors = load_invalid(
+            tmp_path, MINIMAL_MANIFEST_YAML + "bogus: 1\n"
+        )
+        assert messages(errors) == [
+            "bogus: unknown field (valid fields: assertions, checks, flavor, "
+            "hooks, image, lxd, packages, retries, sources, timeouts, upgrade)"
+        ]
+
+    def test_removed_frontend_field_gets_a_hint(self, tmp_path):
+        errors = load_invalid(tmp_path, MINIMAL_MANIFEST_YAML + "frontend: text\n")
+        assert messages(errors) == [
+            "frontend: unknown field — 'frontend' was removed in v1: the "
+            "tool always runs DistUpgradeViewNonInteractive; no manifest "
+            "field selects the frontend"
+        ]
+
+    @pytest.mark.parametrize(
+        "section, valid",
+        [
+            ("lxd", "project"),
+            ("sources", "components, mirror, pockets, ppas, proxy, replace"),
+            ("packages", "hold, install, remove"),
+            ("checks", "enabled"),
+            ("timeouts", "baseline, hook, probe, upgrade"),
+        ],
+    )
+    def test_unknown_nested_key(self, tmp_path, section, valid):
+        errors = load_invalid(
+            tmp_path, MINIMAL_MANIFEST_YAML + f"{section}:\n  bogus: 1\n"
+        )
+        assert messages(errors) == [
+            f"{section}.bogus: unknown field (valid fields: {valid})"
+        ]
+
+    def test_unknown_key_inside_upgrade(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n'
+            "  upgrader: published\n  bogus: 1\n",
+        )
+        assert messages(errors) == [
+            "upgrade.bogus: unknown field (valid fields: args, kind, local, "
+            "upgrader)"
+        ]
+
+    def test_pool_is_tool_config_not_manifest_config(self, tmp_path):
+        errors = load_invalid(tmp_path, MINIMAL_MANIFEST_YAML + "lxd:\n  pool: zfs\n")
+        assert messages(errors) == [
+            "lxd.pool: unknown field — the storage pool is tool "
+            "configuration, not manifest configuration; set it via --pool, "
+            "$UPV_POOL or 'pool' in ~/.config/upgrade-verify/config.toml"
+        ]
+
+    def test_multiple_errors_are_all_reported(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  upgrader: published\n'
+            "bogus: 1\nalso_bogus: 2\n",
+        )
+        assert set(messages(errors)) == {
+            "upgrade.kind: required for upgrader 'published'",
+            "bogus: unknown field (valid fields: assertions, checks, flavor, "
+            "hooks, image, lxd, packages, retries, sources, timeouts, upgrade)",
+            "also_bogus: unknown field (valid fields: assertions, checks, "
+            "flavor, hooks, image, lxd, packages, retries, sources, "
+            "timeouts, upgrade)",
+        }
+
+
+class TestHookPhases:
+    def test_unknown_hook_phase(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n'
+            "  upgrader: published\nhooks:\n  after_install: [echo hi]\n",
+        )
+        assert messages(errors) == [
+            "hooks: unknown phase 'after_install' (valid phases: "
+            "after_provision, after_baseline, after_upgrade)"
+        ]
+
+    def test_valid_phases_accepted(self, tmp_path):
+        loaded = load_text(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n  upgrader: published\n'
+            "hooks:\n  after_provision: [a]\n  after_baseline: [b]\n"
+            "  after_upgrade: [c]\n",
+        )
+        h = loaded.manifest.hooks
+        assert h == mf.HooksBlock(["a"], ["b"], ["c"])
+
+    def test_hook_entry_must_be_a_string(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n  upgrader: published\n'
+            "hooks:\n  after_provision: [42]\n",
+        )
+        assert messages(errors) == [
+            "hooks.after_provision[0]: must be a non-empty string, got int"
+        ]
+
+
+class TestKindUpgraderMatrix:
+    @pytest.mark.parametrize("upgrader", ["published", "proposed"])
+    def test_kind_required_for_published_and_proposed(self, tmp_path, upgrader):
+        errors = load_invalid(
+            tmp_path, f'image: "ubuntu:24.04"\nupgrade:\n  upgrader: {upgrader}\n'
+        )
+        assert messages(errors) == [
+            f"upgrade.kind: required for upgrader '{upgrader}'"
+        ]
+
+    def test_devel_with_proposed_is_invalid(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  kind: devel\n'
+            "  upgrader: proposed\n",
+        )
+        assert messages(errors) == [
+            "upgrade.kind: 'devel' is invalid with upgrader 'proposed'"
+        ]
+
+    def test_kind_forbidden_for_local(self, tmp_path, local_subject):
+        errors = load_invalid(
+            tmp_path,
+            f'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n  upgrader: local\n'
+            f"  local:\n    dir: {local_subject}\n",
+        )
+        assert messages(errors) == [
+            "upgrade.kind: forbidden for upgrader 'local' (the local "
+            "upgrader's DistUpgrade.cfg decides the target)"
+        ]
+
+    def test_invalid_kind_value(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  kind: bogus\n'
+            "  upgrader: published\n",
+        )
+        assert messages(errors) == [
+            "upgrade.kind: 'bogus' is invalid (valid: lts, devel)"
+        ]
+
+    def test_missing_upgrader(self, tmp_path):
+        errors = load_invalid(tmp_path, 'image: "ubuntu:24.04"\nupgrade: {}\n')
+        assert messages(errors) == ["upgrade.upgrader: required"]
+
+    def test_missing_upgrader_with_local_block(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  local:\n    dir: /abs/x\n',
+        )
+        assert messages(errors) == ["upgrade.upgrader: required"]
+
+    def test_invalid_upgrader_value(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n  upgrader: bogus\n',
+        )
+        assert messages(errors) == [
+            "upgrade.upgrader: 'bogus' is invalid (valid: published, "
+            "proposed, local)"
+        ]
+
+    def test_devel_with_published_is_valid(self, tmp_path):
+        loaded = load_text(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  kind: devel\n  upgrader: published\n',
+        )
+        assert loaded.manifest.upgrade.kind == "devel"
+
+
+class TestLocalBlock:
+    def test_local_required_when_upgrader_is_local(self, tmp_path):
+        errors = load_invalid(
+            tmp_path, 'image: "ubuntu:24.04"\nupgrade:\n  upgrader: local\n'
+        )
+        assert messages(errors) == [
+            "upgrade.local: required when upgrader is 'local'"
+        ]
+
+    @pytest.mark.parametrize("upgrader", ["published", "proposed"])
+    def test_local_forbidden_otherwise(self, tmp_path, upgrader):
+        errors = load_invalid(
+            tmp_path,
+            f'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n  upgrader: {upgrader}\n'
+            "  local:\n    dir: /abs/checkout\n",
+        )
+        assert messages(errors) == [
+            f"upgrade.local: forbidden unless upgrader is 'local' "
+            f"(upgrader is '{upgrader}')"
+        ]
+
+    def test_local_dir_required(self, tmp_path):
+        errors = load_invalid(
+            tmp_path, 'image: "ubuntu:24.04"\nupgrade:\n  upgrader: local\n  local: {}\n'
+        )
+        assert messages(errors) == ["upgrade.local.dir: required"]
+
+    def test_local_dir_must_be_absolute(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  upgrader: local\n'
+            "  local:\n    dir: rel/ative\n",
+        )
+        assert messages(errors) == [
+            "upgrade.local.dir: 'rel/ative' must be an absolute path"
+        ]
+
+    def test_local_dir_must_be_a_string(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  upgrader: local\n'
+            "  local:\n    dir: 42\n",
+        )
+        assert messages(errors) == [
+            "upgrade.local.dir: must be a non-empty string, got int"
+        ]
+
+    def test_local_defaults(self, tmp_path, local_subject):
+        loaded = load_text(
+            tmp_path,
+            f'image: "ubuntu:24.04"\nupgrade:\n  upgrader: local\n'
+            f"  local:\n    dir: {local_subject}\n",
+        )
+        local = loaded.manifest.upgrade.local
+        assert local.script == "DistUpgrade/dist-upgrade.py"
+        assert local.datadir == "data"
+
+    def test_unknown_key_inside_local(self, tmp_path, local_subject):
+        errors = load_invalid(
+            tmp_path,
+            f'image: "ubuntu:24.04"\nupgrade:\n  upgrader: local\n'
+            f"  local:\n    dir: {local_subject}\n    bogus: 1\n",
+        )
+        assert messages(errors) == [
+            "upgrade.local.bogus: unknown field (valid fields: datadir, dir, "
+            "script)"
+        ]
+
+
+class TestSourcesRules:
+    BASE = (
+        'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n  upgrader: published\n'
+    )
+
+    def test_replace_true_forbids_pocket_disable(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            self.BASE
+            + "sources:\n  replace: true\n  pockets:\n    disable: [proposed]\n",
+        )
+        assert messages(errors) == [
+            "sources.pockets.disable: invalid with sources.replace: true "
+            "(replace mode is authoritative)"
+        ]
+
+    def test_replace_true_forbids_component_disable(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            self.BASE
+            + "sources:\n  replace: true\n  components:\n    disable: [multiverse]\n",
+        )
+        assert messages(errors) == [
+            "sources.components.disable: invalid with sources.replace: true "
+            "(replace mode is authoritative)"
+        ]
+
+    def test_replace_true_without_disable_is_valid(self, tmp_path):
+        loaded = load_text(
+            tmp_path,
+            self.BASE + "sources:\n  replace: true\n  pockets:\n    enable: [updates]\n",
+        )
+        assert loaded.manifest.sources.replace is True
+
+    def test_pocket_in_both_enable_and_disable(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            self.BASE
+            + "sources:\n  pockets:\n    enable: [proposed]\n    disable: [proposed]\n",
+        )
+        assert messages(errors) == [
+            "sources.pockets: 'proposed' appears in both enable and disable"
+        ]
+
+    def test_component_in_both_enable_and_disable(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            self.BASE
+            + "sources:\n  components:\n    enable: [universe]\n"
+            "    disable: [universe, multiverse]\n",
+        )
+        assert messages(errors) == [
+            "sources.components: 'universe' appears in both enable and disable"
+        ]
+
+    def test_sources_must_be_a_mapping(self, tmp_path):
+        errors = load_invalid(tmp_path, self.BASE + "sources: nope\n")
+        assert messages(errors) == ["sources: must be a mapping, got str"]
+
+
+class TestDurationsInManifest:
+    BASE = 'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n  upgrader: published\n'
+
+    def test_bad_duration_string(self, tmp_path):
+        errors = load_invalid(tmp_path, self.BASE + "timeouts:\n  upgrade: 4x\n")
+        assert messages(errors) == [
+            'timeouts.upgrade: \'4x\' is not a duration string '
+            '(expected e.g. "30m", "4h" or "1h30m")'
+        ]
+
+    def test_bare_integer_rejected(self, tmp_path):
+        errors = load_invalid(tmp_path, self.BASE + "timeouts:\n  upgrade: 240\n")
+        assert messages(errors) == [
+            "timeouts.upgrade: 240 is not a duration string "
+            '(expected e.g. "30m", "4h" or "1h30m")'
+        ]
+
+    def test_compound_duration_accepted(self, tmp_path):
+        loaded = load_text(tmp_path, self.BASE + "timeouts:\n  upgrade: 1h30m\n")
+        assert loaded.manifest.timeouts.upgrade == 5400
+
+
+class TestRetries:
+    BASE = 'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n  upgrader: published\n'
+
+    def test_negative_retries(self, tmp_path):
+        errors = load_invalid(tmp_path, self.BASE + "retries: -1\n")
+        assert messages(errors) == [
+            "retries: must be a non-negative integer (got -1)"
+        ]
+
+    def test_string_retries(self, tmp_path):
+        errors = load_invalid(tmp_path, self.BASE + 'retries: "two"\n')
+        assert messages(errors) == [
+            "retries: must be a non-negative integer (got str)"
+        ]
+
+    def test_zero_retries_valid(self, tmp_path):
+        loaded = load_text(tmp_path, self.BASE + "retries: 0\n")
+        assert loaded.manifest.retries == 0
+
+
+class TestImageValidation:
+    def test_missing_image(self, tmp_path):
+        errors = load_invalid(tmp_path, "upgrade:\n  kind: lts\n  upgrader: published\n")
+        assert messages(errors) == ["image: required"]
+
+    @pytest.mark.parametrize(
+        "ref",
+        [
+            "fedora:40", "https://cloud-images.ubuntu.com/releases/",
+            "ubuntu:", ":24.04",
+        ],
+    )
+    def test_invalid_image_ref(self, tmp_path, ref):
+        errors = load_invalid(tmp_path, f'image: "{ref}"\nupgrade:\n  kind: lts\n  upgrader: published\n')
+        assert len(errors) == 1
+        assert str(errors[0]).startswith("image: ")
+
+
+class TestAssertionsShape:
+    BASE = 'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n  upgrader: published\n'
+
+    def test_command_requires_run(self, tmp_path):
+        errors = load_invalid(
+            tmp_path, self.BASE + "assertions:\n  commands:\n    - expect_rc: 0\n"
+        )
+        assert messages(errors) == ["assertions.commands[0].run: required"]
+
+    def test_command_unknown_key(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            self.BASE + "assertions:\n  commands:\n    - run: ls\n      bogus: 1\n",
+        )
+        assert messages(errors) == [
+            "assertions.commands[0].bogus: unknown field (valid fields: "
+            "expect_rc, expect_stdout_contains, run)"
+        ]
+
+    def test_command_expect_rc_must_be_int(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            self.BASE + 'assertions:\n  commands:\n    - run: ls\n      expect_rc: "0"\n',
+        )
+        assert messages(errors) == [
+            'assertions.commands[0].expect_rc: must be an integer, got str'
+        ]
+
+    def test_command_defaults(self, tmp_path):
+        loaded = load_text(
+            tmp_path, self.BASE + "assertions:\n  commands:\n    - run: ls\n"
+        )
+        assert loaded.manifest.assertions.commands == [mf.CommandAssertion(run="ls")]
+
+    def test_essential_preserved_must_be_bool(self, tmp_path):
+        errors = load_invalid(
+            tmp_path, self.BASE + "assertions:\n  essential_preserved: yes please\n"
+        )
+        assert messages(errors) == [
+            "assertions.essential_preserved: must be a boolean, got str"
+        ]
+
+    def test_expected_target_must_be_string(self, tmp_path):
+        errors = load_invalid(
+            tmp_path, self.BASE + "assertions:\n  expected_target: [resolute]\n"
+        )
+        assert messages(errors) == [
+            "assertions.expected_target: must be a non-empty string, got list"
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Pure parsers
+# ---------------------------------------------------------------------------
+
+
+class TestDurationParsing:
+    @pytest.mark.parametrize(
+        "text, seconds",
+        [
+            ("30m", 1800),
+            ("4h", 14400),
+            ("1h30m", 5400),
+            ("90s", 90),
+            ("10m", 600),
+            ("0s", 0),
+        ],
+    )
+    def test_valid(self, text, seconds):
+        assert mf.parse_duration(text) == seconds
+
+    @pytest.mark.parametrize("bad", ["", "30", "4x", "m", "h30", "-1m", "1m30h"])
+    def test_invalid_strings(self, bad):
+        with pytest.raises(ValueError, match="not a duration string"):
+            mf.parse_duration(bad)
+
+    @pytest.mark.parametrize("bad", [30, 4.5, True, None])
+    def test_non_strings_rejected(self, bad):
+        with pytest.raises(ValueError, match="not a duration string"):
+            mf.parse_duration(bad)
+
+    @pytest.mark.parametrize(
+        "seconds, text",
+        [(1800, "30m"), (14400, "4h"), (5400, "1h30m"), (90, "1m30s"),
+         (3661, "1h1m1s"), (0, "0s")],
+    )
+    def test_format_duration(self, seconds, text):
+        assert mf.format_duration(seconds) == text
+
+
+class TestImageRefParsing:
+    @pytest.mark.parametrize(
+        "ref, remote, alias, server",
+        [
+            ("ubuntu:24.04", "ubuntu", "24.04",
+             "https://cloud-images.ubuntu.com/releases/"),
+            ("ubuntu-daily:devel", "ubuntu-daily", "devel",
+             "https://cloud-images.ubuntu.com/daily/"),
+            ("24.04", "ubuntu", "24.04",
+             "https://cloud-images.ubuntu.com/releases/"),
+            ("https://cloud-images.ubuntu.com/releases/:24.04",
+             "https://cloud-images.ubuntu.com/releases/", "24.04",
+             "https://cloud-images.ubuntu.com/releases/"),
+        ],
+    )
+    def test_valid_refs(self, ref, remote, alias, server):
+        parsed = mf.parse_image_ref(ref)
+        assert parsed == mf.ImageRef(remote=remote, alias=alias, server=server)
+
+    @pytest.mark.parametrize(
+        "ref",
+        [
+            "fedora:40",
+            "ubuntu:",
+            ":24.04",
+            "",
+            "https://cloud-images.ubuntu.com/releases/",
+            "ubuntu:not a valid alias!",
+        ],
+    )
+    def test_invalid_refs(self, ref):
+        with pytest.raises(ValueError):
+            mf.parse_image_ref(ref)
+
+    def test_invalid_ref_message_is_path_ready(self):
+        with pytest.raises(ValueError) as excinfo:
+            mf.parse_image_ref("fedora:40")
+        assert str(excinfo.value) == (
+            "'fedora:40' is invalid: unknown remote 'fedora' "
+            "(valid: ubuntu, ubuntu-daily, or a simplestreams URL)"
+        )
+
+
+class TestCodenames:
+    def test_builtin_map_resolves_known_releases(self):
+        assert mf.BUILTIN_RELEASE_CODENAMES["24.04"] == "noble"
+        assert mf.BUILTIN_RELEASE_CODENAMES["22.04"] == "jammy"
+
+    def test_resolve_codename_prefers_distro_info(self, monkeypatch):
+        fake = type(sys)("distro_info")
+
+        class _Release:
+            def __init__(self, version, series):
+                self.version, self.series = version, series
+
+        class _Info:
+            def get_all(self, result="codename"):
+                return [_Release("99.04 LTS", "dapperly")]
+
+        fake.UbuntuDistroInfo = _Info
+        monkeypatch.setitem(sys.modules, "distro_info", fake)
+        assert mf.resolve_codename("99.04") == "dapperly"
+
+    def test_falls_back_to_builtin_map_without_distro_info(self, monkeypatch):
+        monkeypatch.setitem(sys.modules, "distro_info", None)
+        assert mf.resolve_codename("24.04") == "noble"
+        assert mf.resolve_codename("99.04") is None
+
+    def test_base_release_from_alias(self):
+        assert mf.base_release_from_alias("24.04") == "24.04"
+        assert mf.base_release_from_alias("devel") is None
+        assert mf.base_release_from_alias("noble") is None
+
+
+# ---------------------------------------------------------------------------
+# Local subject: DistUpgrade.cfg parsing and the Sources:From check
+# ---------------------------------------------------------------------------
+
+
+class TestDistUpgradeCfg:
+    def test_parses_the_reference_cfg(self):
+        to, from_list = mf.parse_distupgrade_cfg(
+            Path(__file__).parent / "fixtures" / "DistUpgrade.cfg"
+        )
+        assert to == "resolute"
+        assert from_list == ["noble", "oracular", "plucky", "questing"]
+
+    def test_local_manifest_passes_the_from_check(self, local_manifest_dir):
+        loaded = mf.load_manifest(local_manifest_dir)
+        assert loaded.warnings == []
+
+    def test_local_from_mismatch_fails_fast(self, tmp_path, local_subject):
+        errors = load_invalid(
+            tmp_path,
+            f'image: "ubuntu:16.04"\nupgrade:\n  upgrader: local\n'
+            f"  local:\n    dir: {local_subject}\n",
+        )
+        assert messages(errors) == [
+            "image: base release '16.04' has codename 'xenial', which is "
+            "not in the local upgrader's Sources:From "
+            "(noble, oracular, plucky, questing)"
+        ]
+
+    def test_unresolvable_codename_only_warns(self, tmp_path, local_subject):
+        loaded = load_text(
+            tmp_path,
+            f'image: "ubuntu:99.10"\nupgrade:\n  upgrader: local\n'
+            f"  local:\n    dir: {local_subject}\n",
+        )
+        assert loaded.warnings == [
+            "cannot resolve a codename for base release '99.10' "
+            "(distro_info is unavailable and it is not in the built-in map); "
+            "cannot check it against the local upgrader's Sources:From"
+        ]
+
+    def test_alias_without_release_only_warns(self, tmp_path, local_subject):
+        loaded = load_text(
+            tmp_path,
+            'image: "ubuntu-daily:devel"\nupgrade:\n  upgrader: local\n'
+            f"  local:\n    dir: {local_subject}\n",
+        )
+        assert loaded.warnings == [
+            "image alias 'devel' does not encode a base release; cannot "
+            "check it against the local upgrader's Sources:From"
+        ]
+
+    def test_missing_cfg_fails_fast(self, tmp_path):
+        empty_checkout = tmp_path / "checkout"
+        (empty_checkout / "data").mkdir(parents=True)
+        errors = load_invalid(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  upgrader: local\n'
+            f"  local:\n    dir: {empty_checkout}\n",
+        )
+        assert messages(errors) == [
+            f"upgrade.local: DistUpgrade.cfg not found at "
+            f"{empty_checkout}/data/DistUpgrade.cfg (required to determine the "
+            "local upgrader's Sources:To/From)"
+        ]
+
+    def test_cfg_without_sources_section_fails_fast(self, tmp_path):
+        checkout = tmp_path / "checkout"
+        (checkout / "data").mkdir(parents=True)
+        (checkout / "data" / "DistUpgrade.cfg").write_text("[Other]\nMax=1\n")
+        errors = load_invalid(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  upgrader: local\n'
+            f"  local:\n    dir: {checkout}\n",
+        )
+        assert len(errors) == 1
+        assert str(errors[0]).startswith("upgrade.local: invalid DistUpgrade.cfg:")
+        assert "missing [Sources] section" in str(errors[0])
+
+    def test_custom_datadir_is_honoured(self, tmp_path, local_subject):
+        (local_subject / "custom-data").mkdir()
+        (local_subject / "custom-data" / "DistUpgrade.cfg").write_text(
+            "[Sources]\nTo=frodo\nFrom=noble\n"
+        )
+        loaded = load_text(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  upgrader: local\n'
+            f"  local:\n    dir: {local_subject}\n    datadir: custom-data\n",
+        )
+        assert loaded.warnings == []
+        # jamming is not in From=[noble], proving the custom file was read:
+        errors = load_invalid(
+            tmp_path,
+            'image: "ubuntu:22.04"\nupgrade:\n  upgrader: local\n'
+            f"  local:\n    dir: {local_subject}\n    datadir: custom-data\n",
+        )
+        assert messages(errors) == [
+            "image: base release '22.04' has codename 'jammy', which is "
+            "not in the local upgrader's Sources:From (noble)"
+        ]
+
+
+# ---------------------------------------------------------------------------
+# Plan resolution and formatting
+# ---------------------------------------------------------------------------
+
+
+class TestCommandBuilders:
+    def test_published_lts(self, tmp_path):
+        loaded = load_text(tmp_path, MINIMAL_MANIFEST_YAML)
+        plan = mf.resolve_plan(loaded)
+        assert plan.command.argv == [
+            "do-release-upgrade", "-f", "DistUpgradeViewNonInteractive"
+        ]
+        assert plan.command.cwd is None
+        assert plan.command.env == {}
+
+    def test_published_devel_appends_d(self, tmp_path):
+        loaded = load_text(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  kind: devel\n  upgrader: published\n',
+        )
+        assert mf.resolve_plan(loaded).command.argv == [
+            "do-release-upgrade", "-f", "DistUpgradeViewNonInteractive", "-d"
+        ]
+
+    def test_proposed_uses_p(self, tmp_path):
+        loaded = load_text(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n  upgrader: proposed\n',
+        )
+        assert mf.resolve_plan(loaded).command.argv == [
+            "do-release-upgrade", "-f", "DistUpgradeViewNonInteractive", "-p"
+        ]
+
+    def test_args_appended_verbatim(self, tmp_path):
+        loaded = load_text(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n  upgrader: published\n'
+            '  args: ["--allow-third-party"]\n',
+        )
+        assert mf.resolve_plan(loaded).command.argv == [
+            "do-release-upgrade", "-f", "DistUpgradeViewNonInteractive",
+            "--allow-third-party",
+        ]
+
+    def test_local_command(self, local_manifest_dir):
+        plan = mf.resolve_plan(mf.load_manifest(local_manifest_dir))
+        assert plan.command.argv == [
+            "python3", "/subject/DistUpgrade/dist-upgrade.py", "--datadir=.",
+            "--frontend=DistUpgradeViewNonInteractive", "--disable-gnu-screen",
+        ]
+        assert plan.command.cwd == "/subject/data"
+
+    def test_local_custom_script_and_datadir(self, tmp_path, local_subject):
+        (local_subject / "mydata").mkdir()
+        (local_subject / "mydata" / "DistUpgrade.cfg").write_text(
+            "[Sources]\nTo=resolute\nFrom=noble\n"
+        )
+        loaded = load_text(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  upgrader: local\n'
+            f"  local:\n    dir: {local_subject}\n"
+            "    script: DistUpgrade/other.py\n    datadir: mydata\n",
+        )
+        plan = mf.resolve_plan(loaded)
+        assert plan.command.argv[1] == "/subject/DistUpgrade/other.py"
+        assert plan.command.cwd == "/subject/mydata"
+
+
+class TestPlanResolution:
+    def test_derived_values(self, tmp_path):
+        loaded = load_text(tmp_path, MINIMAL_MANIFEST_YAML)
+        plan = mf.resolve_plan(loaded)
+        assert plan.manifest_path == tmp_path / "upgrade-test.yaml"
+        assert plan.testing_dir == tmp_path
+        assert plan.project == "upgrade-verifications"
+        assert plan.image.alias == "24.04"
+        assert plan.base_release == "24.04"
+        assert plan.base_codename == "noble"
+        assert plan.local_from is None and plan.local_to is None
+
+    def test_project_override(self, tmp_path):
+        loaded = load_text(tmp_path, VALID_MANIFEST_YAML)
+        plan = mf.resolve_plan(loaded, project="other-project")
+        assert plan.project == "other-project"
+        assert plan.manifest.lxd.project == "other-project"
+
+    def test_project_default_comes_from_manifest(self, tmp_path):
+        loaded = load_text(tmp_path, VALID_MANIFEST_YAML)
+        assert mf.resolve_plan(loaded).project == "uv-tests"
+
+    def test_extra_args_append_to_upgrade_args(self, tmp_path):
+        loaded = load_text(
+            tmp_path,
+            'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n  upgrader: published\n'
+            '  args: ["--first"]\n',
+        )
+        plan = mf.resolve_plan(loaded, extra_args=["--second"])
+        assert plan.manifest.upgrade.args == ["--first", "--second"]
+        assert plan.command.argv[-2:] == ["--first", "--second"]
+
+    def test_extra_args_do_not_mutate_loaded_manifest(self, tmp_path):
+        loaded = load_text(tmp_path, MINIMAL_MANIFEST_YAML)
+        mf.resolve_plan(loaded, extra_args=["--x"])
+        assert loaded.manifest.upgrade.args == []
+
+    def test_pool_passthrough(self, tmp_path):
+        loaded = load_text(tmp_path, MINIMAL_MANIFEST_YAML)
+        plan = mf.resolve_plan(loaded, pool="workshop", pool_source="config.toml")
+        assert (plan.pool, plan.pool_source) == ("workshop", "config.toml")
+
+    def test_local_from_to_derived(self, local_manifest_dir):
+        plan = mf.resolve_plan(mf.load_manifest(local_manifest_dir))
+        assert plan.local_to == "resolute"
+        assert plan.local_from == ["noble", "oracular", "plucky", "questing"]
+
+    def test_phases_are_the_fixed_pipeline(self, tmp_path):
+        loaded = load_text(tmp_path, VALID_MANIFEST_YAML)
+        phases = mf.resolve_plan(loaded).phases
+        assert len(phases) == 14
+        assert phases[0] == "provision container (image: ubuntu:24.04)"
+        assert phases[1] == "after_provision hooks (1 command)"
+        assert "snapshot pre-upgrade" in phases
+        assert phases.index("snapshot pre-upgrade") < phases.index(
+            "upgrade (attempts: 2)"
+        )
+        assert phases.index("upgrade (attempts: 2)") < phases.index(
+            "snapshot post-upgrade"
+        )
+        assert phases.index("health probe") < phases.index("checks + assertions")
+        assert phases[-1] == "verdict (result.json + summary)"
+
+
+class TestFormatPlan:
+    def test_contains_the_full_plan(self, tmp_path):
+        write_manifest(tmp_path, VALID_MANIFEST_YAML)
+        plan = mf.resolve_plan(mf.load_manifest(tmp_path),
+                               pool="workshop", pool_source="config.toml")
+        text = mf.format_plan(plan)
+        assert "== upgrade-verify dry run — resolved plan ==" in text
+        assert "manifest:      " + str(tmp_path / "upgrade-test.yaml") in text
+        assert "testing dir:   " + str(tmp_path) in text
+        assert "LXD project:   uv-tests" in text
+        assert "LXD pool:      workshop (from config.toml)" in text
+        assert "image:         ubuntu:24.04 (base release 24.04, codename noble)" in text
+        assert "flavor:        ubuntu-desktop" in text
+        assert ("upgrade (upgrader: published, kind: lts):" in text)
+        assert ("command:         do-release-upgrade -f "
+                "DistUpgradeViewNonInteractive --allow-third-party" in text)
+        assert "env:             (none)" in text
+        assert "retries:         1" in text
+        assert "the effective set is resolved at provisioning time" in text
+        assert "pockets:     enable=[updates]  disable=[]" in text
+        assert "packages:      install=[ubuntu-desktop]  remove=[cups]  hold=[]" in text
+        assert "hooks:         after_provision=1  after_baseline=0  after_upgrade=1" in text
+        assert "checks:        all" in text
+        assert "expected_target:      resolute" in text
+        assert "commands:             1" in text
+        assert "timeouts:      baseline=30m  upgrade=4h  hook=10m  probe=5m" in text
+        assert "planned phases:" in text
+        assert "  1. provision container (image: ubuntu:24.04)" in text
+        assert "dry run complete — no LXD resources were touched." in text
+
+    def test_host_default_pool_noted_when_unresolved(self, tmp_path):
+        write_manifest(tmp_path, MINIMAL_MANIFEST_YAML)
+        text = mf.format_plan(mf.resolve_plan(mf.load_manifest(tmp_path)))
+        assert ("LXD pool:      (host default — resolved at bootstrap via LXD)"
+                in text)
+
+    def test_local_plan_shows_from_to(self, local_manifest_dir):
+        text = mf.format_plan(mf.resolve_plan(mf.load_manifest(local_manifest_dir)))
+        assert "upgrade (upgrader: local, kind: (none)):" in text
+        assert "DistUpgrade.cfg: From=[noble, oracular, plucky, questing]  To=resolute" in text
+        assert "cwd:             /subject/data" in text
+
+    def test_warnings_are_printed(self, tmp_path, local_subject):
+        write_manifest(
+            tmp_path,
+            'image: "ubuntu-daily:devel"\nupgrade:\n  upgrader: local\n'
+            f"  local:\n    dir: {local_subject}\n",
+        )
+        text = mf.format_plan(mf.resolve_plan(mf.load_manifest(tmp_path)))
+        assert "warnings:" in text
+        assert "image alias 'devel' does not encode a base release" in text

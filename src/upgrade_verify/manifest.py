@@ -1,0 +1,1158 @@
+"""Manifest loading, fail-fast validation and plan resolution.
+
+Implements proposal §7 (final schema — no ``frontend`` field, no storage
+field) and the ``run --dry-run`` plan of §6. Everything in this module is
+pure host-side work: no LXD client is created or imported here, so full
+validation runs before any LXD call.
+
+The manifest file (``upgrade-test.yaml``, auto-discovered in the testing
+directory) is validated deeply and fail-fast: every problem is reported
+with a JSON-pointer-style path (``upgrade.kind: 'devel' is invalid with
+upgrader 'proposed'``) and nothing is provisioned until the document is
+fully valid.
+"""
+
+from __future__ import annotations
+
+import configparser
+import copy
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .config import DEFAULT_PROJECT
+
+#: Manifest file name auto-discovered in the testing directory.
+MANIFEST_NAME = "upgrade-test.yaml"
+
+#: Configuration file of the local upgrader checkout (inside its datadir).
+DISTUPGRADE_CFG_NAME = "DistUpgrade.cfg"
+
+#: Default entry point of the local upgrader checkout (proposal §2.5).
+DEFAULT_LOCAL_SCRIPT = "DistUpgrade/dist-upgrade.py"
+#: Default datadir of the local upgrader checkout.
+DEFAULT_LOCAL_DATADIR = "data"
+
+#: The only supported frontend (proposal §2.3): always passed explicitly.
+FRONTEND_CLASS = "DistUpgradeViewNonInteractive"
+
+VALID_UPGRADERS = ("published", "proposed", "local")
+VALID_KINDS = ("lts", "devel")
+HOOK_PHASES = ("after_provision", "after_baseline", "after_upgrade")
+
+#: Named simplestreams remotes and the server URLs they map to (§1).
+IMAGE_REMOTES: dict[str, str] = {
+    "ubuntu": "https://cloud-images.ubuntu.com/releases/",
+    "ubuntu-daily": "https://cloud-images.ubuntu.com/daily/",
+}
+#: Remote assumed when the image reference carries no remote.
+DEFAULT_IMAGE_REMOTE = "ubuntu"
+
+#: Fallback release→codename map used when the ``distro_info`` module is
+#: not importable. Only a safety net; ``distro_info`` is preferred.
+BUILTIN_RELEASE_CODENAMES: dict[str, str] = {
+    "14.04": "trusty",
+    "16.04": "xenial",
+    "18.04": "bionic",
+    "20.04": "focal",
+    "22.04": "jammy",
+    "24.04": "noble",
+    "24.10": "oracular",
+    "25.04": "plucky",
+    "25.10": "questing",
+    "26.04": "resolute",
+}
+
+# ---------------------------------------------------------------------------
+# Errors
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ManifestIssue:
+    """A single validation problem, located by a manifest path."""
+
+    path: str
+    message: str
+
+    def __str__(self) -> str:
+        return f"{self.path}: {self.message}"
+
+
+class ManifestLoadError(Exception):
+    """The manifest could not be read or parsed at all."""
+
+
+class ManifestValidationError(Exception):
+    """The manifest is structurally invalid; ``errors`` is non-empty."""
+
+    def __init__(self, errors: list[ManifestIssue]):
+        super().__init__("invalid manifest:\n" + "\n".join(f"  {e}" for e in errors))
+        self.errors = errors
+
+
+class DistUpgradeCfgError(Exception):
+    """The local subject's DistUpgrade.cfg is missing or unparseable."""
+
+
+# ---------------------------------------------------------------------------
+# Dataclass tree mirroring the schema (proposal §7)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class LxdBlock:
+    project: str = DEFAULT_PROJECT
+
+
+@dataclass
+class LocalSubject:
+    dir: str = ""
+    script: str = DEFAULT_LOCAL_SCRIPT
+    datadir: str = DEFAULT_LOCAL_DATADIR
+
+
+@dataclass
+class UpgradeBlock:
+    kind: str | None = None
+    upgrader: str = ""
+    args: list[str] = field(default_factory=list)
+    local: LocalSubject | None = None
+
+
+@dataclass
+class Toggles:
+    enable: list[str] = field(default_factory=list)
+    disable: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SourcesBlock:
+    pockets: Toggles = field(default_factory=Toggles)
+    components: Toggles = field(default_factory=Toggles)
+    ppas: list[str] = field(default_factory=list)
+    mirror: str | None = None
+    proxy: str | None = None
+    replace: bool = False
+
+
+@dataclass
+class PackagesBlock:
+    install: list[str] = field(default_factory=list)
+    remove: list[str] = field(default_factory=list)
+    hold: list[str] = field(default_factory=list)
+
+
+@dataclass
+class HooksBlock:
+    after_provision: list[str] = field(default_factory=list)
+    after_baseline: list[str] = field(default_factory=list)
+    after_upgrade: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ChecksBlock:
+    #: ``"all"`` or a list of check ids.
+    enabled: str | list[str] = "all"
+
+
+@dataclass
+class CommandAssertion:
+    run: str
+    expect_rc: int = 0
+    expect_stdout_contains: str | None = None
+
+
+@dataclass
+class AssertionsBlock:
+    expected_target: str | None = None
+    packages_present: list[str] = field(default_factory=list)
+    packages_absent: list[str] = field(default_factory=list)
+    essential_preserved: bool = True
+    services_active: list[str] = field(default_factory=list)
+    commands: list[CommandAssertion] = field(default_factory=list)
+
+
+@dataclass
+class TimeoutsBlock:
+    #: Values are seconds; defaults from proposal §7.
+    baseline: int = 30 * 60
+    upgrade: int = 4 * 60 * 60
+    hook: int = 10 * 60
+    probe: int = 5 * 60
+
+
+@dataclass
+class Manifest:
+    lxd: LxdBlock = field(default_factory=LxdBlock)
+    image: str = ""
+    upgrade: UpgradeBlock = field(default_factory=UpgradeBlock)
+    flavor: str | None = None
+    sources: SourcesBlock = field(default_factory=SourcesBlock)
+    packages: PackagesBlock = field(default_factory=PackagesBlock)
+    hooks: HooksBlock = field(default_factory=HooksBlock)
+    checks: ChecksBlock = field(default_factory=ChecksBlock)
+    assertions: AssertionsBlock = field(default_factory=AssertionsBlock)
+    timeouts: TimeoutsBlock = field(default_factory=TimeoutsBlock)
+    retries: int = 0
+
+
+@dataclass
+class LoadedManifest:
+    """A validated manifest plus its provenance and load-time warnings."""
+
+    manifest: Manifest
+    path: Path
+    dir: Path
+    warnings: list[str] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Pure parsers (unit-testable, no I/O)
+# ---------------------------------------------------------------------------
+
+_DURATION_RE = re.compile(r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$")
+_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_BASE_RELEASE_RE = re.compile(r"^\d{1,2}\.\d{2}$")
+
+_DURATION_HELP = 'expected e.g. "30m", "4h" or "1h30m"'
+
+
+def parse_duration(value: Any) -> int:
+    """Parse a duration string (``30m``, ``4h``, ``1h30m``, ``90s``) to seconds.
+
+    Raises :class:`ValueError` for anything else (including bare integers,
+    which YAML would silently produce from ``4h``-less input).
+    """
+    if isinstance(value, bool) or not isinstance(value, str):
+        raise ValueError(f"{value!r} is not a duration string ({_DURATION_HELP})")
+    match = _DURATION_RE.match(value.strip())
+    if not match or not any(match.groups()):
+        raise ValueError(f"{value!r} is not a duration string ({_DURATION_HELP})")
+    hours, minutes, seconds = (int(group) if group else 0 for group in match.groups())
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def format_duration(seconds: int) -> str:
+    """Render seconds back as a compact duration string (inverse of parse)."""
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts = [f"{hours}h" if hours else "", f"{minutes}m" if minutes else "",
+             f"{secs}s" if secs else ""]
+    return "".join(parts) or "0s"
+
+
+@dataclass(frozen=True)
+class ImageRef:
+    #: ``"ubuntu"``, ``"ubuntu-daily"`` or a full simplestreams URL.
+    remote: str
+    alias: str
+    #: The simplestreams server URL the remote resolves to.
+    server: str
+
+
+def parse_image_ref(value: Any) -> ImageRef:
+    """Parse an ``[remote:]alias`` image reference (proposal §7).
+
+    The remote must be ``ubuntu`` or ``ubuntu-daily`` or a full
+    simplestreams URL (``https://.../:alias``); a bare alias defaults to
+    the ``ubuntu`` remote. Raises :class:`ValueError` on bad syntax.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(
+            f"{value!r} is not an image reference "
+            '(expected "[remote:]alias", e.g. "ubuntu:24.04")'
+        )
+    text = value.strip()
+    if "://" in text:
+        # URL remote: the alias follows the last colon and must be a bare
+        # name (no path separators).
+        remote, sep, alias = text.rpartition(":")
+        if not sep or "/" in alias:
+            raise ValueError(
+                f"'{value}' is invalid: a URL remote needs an ':alias' suffix, "
+                'e.g. "https://cloud-images.ubuntu.com/releases/:24.04"'
+            )
+    else:
+        remote, sep, alias = text.partition(":")
+        if not sep:
+            remote, alias = DEFAULT_IMAGE_REMOTE, text
+    if remote not in IMAGE_REMOTES and not remote.startswith(("http://", "https://")):
+        raise ValueError(
+            f"'{value}' is invalid: unknown remote '{remote}' "
+            f"(valid: {', '.join(sorted(IMAGE_REMOTES))}, or a simplestreams URL)"
+        )
+    if not _ALIAS_RE.match(alias):
+        raise ValueError(
+            f"'{value}' is invalid: '{alias}' is not a valid image alias"
+        )
+    return ImageRef(remote=remote, alias=alias, server=IMAGE_REMOTES.get(remote, remote))
+
+
+def base_release_from_alias(alias: str) -> str | None:
+    """Return the base release encoded in an image alias, if any.
+
+    ``24.04`` → ``"24.04"``; ``devel`` → ``None``.
+    """
+    return alias if _BASE_RELEASE_RE.match(alias) else None
+
+
+def _codename_from_distro_info(release: str) -> str | None:
+    """Resolve a release like ``24.04`` to its codename via ``distro_info``.
+
+    Returns ``None`` when the module is not importable or its API does not
+    behave as expected (both old and new ``get_all(result="object")``
+    shapes are handled).
+    """
+    try:
+        from distro_info import UbuntuDistroInfo
+    except ImportError:
+        return None
+    try:
+        info = UbuntuDistroInfo()
+        releases = info.get_all(result="object")
+    except Exception:
+        return None
+    for entry in releases:
+        version = getattr(entry, "version", None)
+        series = getattr(entry, "series", None)
+        if (
+            isinstance(version, str)
+            and version.split()
+            and version.split()[0] == release
+            and isinstance(series, str)
+            and series
+        ):
+            return series
+    return None
+
+
+def resolve_codename(release: str) -> str | None:
+    """Resolve a release number to its Ubuntu codename, or ``None``.
+
+    Prefers the ``distro_info`` module; falls back to the built-in map.
+    """
+    codename = _codename_from_distro_info(release)
+    if codename is not None:
+        return codename
+    return BUILTIN_RELEASE_CODENAMES.get(release)
+
+
+def parse_distupgrade_cfg(path: str | Path) -> tuple[str, list[str]]:
+    """Extract ``Sources:To`` and ``Sources:From`` from a DistUpgrade.cfg.
+
+    Returns ``(to, from_list)``. Raises :class:`DistUpgradeCfgError` when
+    the file is unreadable, unparseable or lacks the needed keys.
+    """
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        with open(path, encoding="utf-8") as stream:
+            parser.read_file(stream)
+    except OSError as exc:
+        raise DistUpgradeCfgError(f"cannot read {path}: {exc}") from exc
+    except configparser.Error as exc:
+        raise DistUpgradeCfgError(f"cannot parse {path}: {exc}") from exc
+    if not parser.has_section("Sources"):
+        raise DistUpgradeCfgError(f"{path}: missing [Sources] section")
+    section = parser["Sources"]
+    to = (section.get("To") or "").strip()
+    from_raw = (section.get("From") or "").strip()
+    if not to:
+        raise DistUpgradeCfgError(f"{path}: [Sources] has no 'To'")
+    if not from_raw:
+        raise DistUpgradeCfgError(f"{path}: [Sources] has no 'From'")
+    from_list = [name for name in re.split(r"[,\s]+", from_raw) if name]
+    return to, from_list
+
+
+# ---------------------------------------------------------------------------
+# Loading and validation
+# ---------------------------------------------------------------------------
+
+_TOP_LEVEL_KEYS = {
+    "lxd", "image", "upgrade", "flavor", "sources", "packages", "hooks",
+    "checks", "assertions", "timeouts", "retries",
+}
+
+_FRONTEND_HINT = (
+    "unknown field — 'frontend' was removed in v1: the tool always runs "
+    f"{FRONTEND_CLASS}; no manifest field selects the frontend"
+)
+_POOL_HINT = (
+    "unknown field — the storage pool is tool configuration, not manifest "
+    "configuration; set it via --pool, $UPV_POOL or 'pool' in "
+    "~/.config/upgrade-verify/config.toml"
+)
+
+
+def _issue(errors: list[ManifestIssue], path: str, message: str) -> None:
+    errors.append(ManifestIssue(path=path, message=message))
+
+
+def _join(path: str, key: str) -> str:
+    return f"{path}.{key}" if path else key
+
+
+def _typename(value: Any) -> str:
+    return type(value).__name__
+
+
+def _check_unknown_keys(
+    mapping: dict[Any, Any],
+    path: str,
+    known: set[str],
+    errors: list[ManifestIssue],
+    hints: dict[str, str] | None = None,
+) -> None:
+    """Report every key of ``mapping`` that is not in ``known``."""
+    for key in mapping:
+        if key in known:
+            continue
+        key_path = _join(path, str(key))
+        hint = (hints or {}).get(key)
+        if hint:
+            _issue(errors, key_path, hint)
+        else:
+            valid = ", ".join(sorted(known))
+            _issue(errors, key_path, f"unknown field (valid fields: {valid})")
+
+
+def _section(
+    doc: dict[Any, Any],
+    key: str,
+    errors: list[ManifestIssue],
+    known: set[str] | None = None,
+    *,
+    required: bool = False,
+    hints: dict[str, str] | None = None,
+) -> dict[Any, Any]:
+    """Return the mapping at ``doc[key]``, recording structural errors.
+
+    Absent/``None`` yields ``{}`` (plus a ``required`` error when asked
+    for); non-mappings yield ``{}`` plus an error. Unknown keys inside a
+    mapping are reported when ``known`` is given.
+    """
+    value = doc.get(key)
+    if value is None:
+        if required:
+            _issue(errors, key, "required")
+        return {}
+    if not isinstance(value, dict):
+        _issue(errors, key, f"must be a mapping, got {_typename(value)}")
+        return {}
+    if known is not None:
+        _check_unknown_keys(value, key, known, errors, hints)
+    return value
+
+
+def _opt_str(value: Any, path: str, errors: list[ManifestIssue]) -> str | None:
+    """Validate an optional non-empty string field; ``None`` when absent."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        _issue(errors, path, f"must be a non-empty string, got {_typename(value)}")
+        return None
+    return value
+
+
+def _str_list(
+    value: Any, path: str, errors: list[ManifestIssue]
+) -> list[str] | None:
+    """Validate a list-of-non-empty-strings field; ``None`` on bad shape."""
+    if not isinstance(value, list):
+        _issue(errors, path, f"must be a list of strings, got {_typename(value)}")
+        return None
+    result: list[str] = []
+    for index, item in enumerate(value):
+        item_path = f"{path}[{index}]"
+        if not isinstance(item, str) or not item.strip():
+            _issue(
+                errors, item_path,
+                f"must be a non-empty string, got {_typename(item)}",
+            )
+        else:
+            result.append(item)
+    return result
+
+
+def _opt_str_list(
+    value: Any, path: str, errors: list[ManifestIssue]
+) -> list[str]:
+    """Like :func:`_str_list` but absent/``None`` means empty list."""
+    if value is None:
+        return []
+    return _str_list(value, path, errors) or []
+
+
+def _bool_field(
+    value: Any, path: str, errors: list[ManifestIssue], default: bool
+) -> bool:
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        _issue(errors, path, f"must be a boolean, got {_typename(value)}")
+        return default
+    return value
+
+
+def _nonneg_int(value: Any, path: str, errors: list[ManifestIssue], default: int) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        _issue(
+            errors, path,
+            f"must be a non-negative integer (got {_typename(value)})",
+        )
+        return default
+    if value < 0:
+        _issue(errors, path, f"must be a non-negative integer (got {value})")
+        return default
+    return value
+
+
+def _validate_toggles(
+    doc: Any, path: str, errors: list[ManifestIssue]
+) -> Toggles:
+    """Validate a ``{enable: [], disable: []}`` block."""
+    if doc is None:
+        doc = {}
+    if not isinstance(doc, dict):
+        _issue(errors, path, f"must be a mapping, got {_typename(doc)}")
+        return Toggles()
+    _check_unknown_keys(doc, path, {"enable", "disable"}, errors)
+    enable = _opt_str_list(doc.get("enable"), _join(path, "enable"), errors)
+    disable = _opt_str_list(doc.get("disable"), _join(path, "disable"), errors)
+    for name in sorted(set(enable) & set(disable)):
+        _issue(errors, path, f"'{name}' appears in both enable and disable")
+    return Toggles(enable=enable, disable=disable)
+
+
+def _validate_local(
+    doc: dict[Any, Any], errors: list[ManifestIssue]
+) -> LocalSubject | None:
+    """Validate the ``upgrade.local`` block (already known to be a mapping).
+
+    Returns ``None`` when ``dir`` is unusable, so the DistUpgrade.cfg
+    check is skipped (its errors were already reported).
+    """
+    _check_unknown_keys(doc, "upgrade.local", {"dir", "script", "datadir"}, errors)
+    local_dir = doc.get("dir")
+    dir_ok = False
+    if local_dir is None:
+        _issue(errors, "upgrade.local.dir", "required")
+    elif not isinstance(local_dir, str) or not local_dir.strip():
+        _issue(errors, "upgrade.local.dir",
+               f"must be a non-empty string, got {_typename(local_dir)}")
+    elif not Path(local_dir).is_absolute():
+        _issue(errors, "upgrade.local.dir",
+               f"'{local_dir}' must be an absolute path")
+    else:
+        dir_ok = True
+    script = (_opt_str(doc.get("script"), "upgrade.local.script", errors)
+              or DEFAULT_LOCAL_SCRIPT)
+    datadir = (_opt_str(doc.get("datadir"), "upgrade.local.datadir", errors)
+               or DEFAULT_LOCAL_DATADIR)
+    if not dir_ok:
+        return None
+    return LocalSubject(dir=local_dir, script=script, datadir=datadir)
+
+
+def _validate_commands(
+    value: Any, errors: list[ManifestIssue]
+) -> list[CommandAssertion]:
+    """Validate ``assertions.commands`` entries."""
+    commands: list[CommandAssertion] = []
+    if value is None:
+        return commands
+    if not isinstance(value, list):
+        _issue(errors, "assertions.commands",
+               f"must be a list, got {_typename(value)}")
+        return commands
+    for index, item in enumerate(value):
+        item_path = f"assertions.commands[{index}]"
+        if not isinstance(item, dict):
+            _issue(errors, item_path, f"must be a mapping, got {_typename(item)}")
+            continue
+        _check_unknown_keys(
+            item, item_path, {"run", "expect_rc", "expect_stdout_contains"}, errors
+        )
+        run = _opt_str(item.get("run"), _join(item_path, "run"), errors)
+        if run is None and "run" not in item:
+            _issue(errors, _join(item_path, "run"), "required")
+        expect_rc = item.get("expect_rc")
+        if expect_rc is not None and (
+            isinstance(expect_rc, bool) or not isinstance(expect_rc, int)
+        ):
+            _issue(errors, _join(item_path, "expect_rc"),
+                   f"must be an integer, got {_typename(expect_rc)}")
+            expect_rc = None
+        contains = _opt_str(
+            item.get("expect_stdout_contains"),
+            _join(item_path, "expect_stdout_contains"),
+            errors,
+        )
+        if run is not None:
+            commands.append(CommandAssertion(
+                run=run,
+                expect_rc=0 if expect_rc is None else expect_rc,
+                expect_stdout_contains=contains,
+            ))
+    return commands
+
+
+def _check_local_from(
+    image: ImageRef,
+    local: LocalSubject,
+    errors: list[ManifestIssue],
+    warnings: list[str],
+) -> None:
+    """Fail fast when the local subject cannot upgrade this image (§7).
+
+    Parses ``<dir>/<datadir>/DistUpgrade.cfg``, derives the base release
+    from the image alias and — when the codename resolves — requires it to
+    be listed in ``Sources:From``. Unresolvable codenames only warn.
+    """
+    cfg_path = Path(local.dir) / local.datadir / DISTUPGRADE_CFG_NAME
+    if not cfg_path.is_file():
+        _issue(
+            errors, "upgrade.local",
+            f"DistUpgrade.cfg not found at {cfg_path} (required to determine "
+            "the local upgrader's Sources:To/From)",
+        )
+        return
+    try:
+        to, from_list = parse_distupgrade_cfg(cfg_path)
+    except DistUpgradeCfgError as exc:
+        _issue(errors, "upgrade.local", f"invalid DistUpgrade.cfg: {exc}")
+        return
+    release = base_release_from_alias(image.alias)
+    if release is None:
+        warnings.append(
+            f"image alias '{image.alias}' does not encode a base release; "
+            "cannot check it against the local upgrader's Sources:From"
+        )
+        return
+    codename = resolve_codename(release)
+    if codename is None:
+        warnings.append(
+            f"cannot resolve a codename for base release '{release}' "
+            "(distro_info is unavailable and it is not in the built-in map); "
+            "cannot check it against the local upgrader's Sources:From"
+        )
+        return
+    if codename not in from_list:
+        _issue(
+            errors, "image",
+            f"base release '{release}' has codename '{codename}', which is "
+            f"not in the local upgrader's Sources:From "
+            f"({', '.join(from_list)})",
+        )
+
+
+def _validate_document(
+    doc: dict[Any, Any],
+    errors: list[ManifestIssue],
+    warnings: list[str],
+) -> Manifest:
+    """Validate a parsed YAML document and build the :class:`Manifest`."""
+    _check_unknown_keys(doc, "", _TOP_LEVEL_KEYS, errors,
+                        hints={"frontend": _FRONTEND_HINT})
+
+    # -- lxd ---------------------------------------------------------------
+    lxd_doc = _section(doc, "lxd", errors, {"project"},
+                       hints={"storage": _POOL_HINT, "pool": _POOL_HINT})
+    project = (_opt_str(lxd_doc.get("project"), "lxd.project", errors)
+               or DEFAULT_PROJECT)
+    lxd = LxdBlock(project=project)
+
+    # -- image -------------------------------------------------------------
+    image_ref: ImageRef | None = None
+    image_value = doc.get("image")
+    if image_value is None:
+        _issue(errors, "image", "required")
+    else:
+        try:
+            image_ref = parse_image_ref(image_value)
+        except ValueError as exc:
+            _issue(errors, "image", str(exc))
+    image = image_value if isinstance(image_value, str) else ""
+
+    # -- upgrade -----------------------------------------------------------
+    # Content is only validated when the section is actually present and
+    # is a mapping: a missing/invalid section already has its own error.
+    raw_upgrade = doc.get("upgrade")
+    upgrade_doc = _section(doc, "upgrade", errors,
+                           {"kind", "upgrader", "args", "local"}, required=True,
+                           hints={"frontend": _FRONTEND_HINT})
+    upgrader = upgrade_doc.get("upgrader") if isinstance(raw_upgrade, dict) else None
+    if isinstance(raw_upgrade, dict):
+        if upgrader is None:
+            _issue(errors, "upgrade.upgrader", "required")
+        elif upgrader not in VALID_UPGRADERS:
+            _issue(errors, "upgrade.upgrader",
+                   f"'{upgrader}' is invalid (valid: {', '.join(VALID_UPGRADERS)})")
+
+    raw_kind = upgrade_doc.get("kind") if isinstance(raw_upgrade, dict) else None
+    kind: str | None = None
+    if raw_kind is not None and raw_kind not in VALID_KINDS:
+        _issue(errors, "upgrade.kind",
+               f"'{raw_kind}' is invalid (valid: {', '.join(VALID_KINDS)})")
+    elif raw_kind is not None:
+        kind = raw_kind
+    if upgrader in VALID_UPGRADERS:
+        if upgrader == "local":
+            if raw_kind is not None:
+                _issue(errors, "upgrade.kind",
+                       "forbidden for upgrader 'local' (the local upgrader's "
+                       "DistUpgrade.cfg decides the target)")
+        elif raw_kind is None:
+            _issue(errors, "upgrade.kind", f"required for upgrader '{upgrader}'")
+        elif kind == "devel" and upgrader == "proposed":
+            _issue(errors, "upgrade.kind",
+                   "'devel' is invalid with upgrader 'proposed'")
+
+    args = _opt_str_list(upgrade_doc.get("args"), "upgrade.args", errors)
+
+    local_doc = upgrade_doc.get("local")
+    local: LocalSubject | None = None
+    if upgrader == "local":
+        if local_doc is None:
+            _issue(errors, "upgrade.local", "required when upgrader is 'local'")
+        elif not isinstance(local_doc, dict):
+            _issue(errors, "upgrade.local",
+                   f"must be a mapping, got {_typename(local_doc)}")
+        else:
+            local = _validate_local(local_doc, errors)
+    elif local_doc is not None and upgrader is not None:
+        _issue(errors, "upgrade.local",
+               f"forbidden unless upgrader is 'local' (upgrader is '{upgrader}')")
+
+    upgrade = UpgradeBlock(kind=kind, upgrader=upgrader or "", args=args,
+                           local=local)
+
+    # -- flavor ------------------------------------------------------------
+    flavor = _opt_str(doc.get("flavor"), "flavor", errors)
+
+    # -- sources -----------------------------------------------------------
+    sources_doc = _section(doc, "sources", errors,
+                           {"pockets", "components", "ppas", "mirror", "proxy",
+                            "replace"})
+    pockets = _validate_toggles(sources_doc.get("pockets"),
+                                "sources.pockets", errors)
+    components = _validate_toggles(sources_doc.get("components"),
+                                   "sources.components", errors)
+    ppas = _opt_str_list(sources_doc.get("ppas"), "sources.ppas", errors)
+    mirror = _opt_str(sources_doc.get("mirror"), "sources.mirror", errors)
+    proxy = _opt_str(sources_doc.get("proxy"), "sources.proxy", errors)
+    replace = _bool_field(sources_doc.get("replace"), "sources.replace",
+                          errors, default=False)
+    if replace:
+        if pockets.disable:
+            _issue(errors, "sources.pockets.disable",
+                   "invalid with sources.replace: true (replace mode is "
+                   "authoritative)")
+        if components.disable:
+            _issue(errors, "sources.components.disable",
+                   "invalid with sources.replace: true (replace mode is "
+                   "authoritative)")
+    sources = SourcesBlock(pockets=pockets, components=components, ppas=ppas,
+                           mirror=mirror, proxy=proxy, replace=replace)
+
+    # -- packages ----------------------------------------------------------
+    packages_doc = _section(doc, "packages", errors,
+                            {"install", "remove", "hold"})
+    packages = PackagesBlock(
+        install=_opt_str_list(packages_doc.get("install"),
+                              "packages.install", errors),
+        remove=_opt_str_list(packages_doc.get("remove"),
+                             "packages.remove", errors),
+        hold=_opt_str_list(packages_doc.get("hold"), "packages.hold", errors),
+    )
+
+    # -- hooks -------------------------------------------------------------
+    hooks_doc = _section(doc, "hooks", errors)
+    for phase in hooks_doc:
+        if phase not in HOOK_PHASES:
+            _issue(errors, "hooks",
+                   f"unknown phase '{phase}' (valid phases: "
+                   f"{', '.join(HOOK_PHASES)})")
+    hooks = HooksBlock(
+        after_provision=_opt_str_list(hooks_doc.get("after_provision"),
+                                      "hooks.after_provision", errors),
+        after_baseline=_opt_str_list(hooks_doc.get("after_baseline"),
+                                      "hooks.after_baseline", errors),
+        after_upgrade=_opt_str_list(hooks_doc.get("after_upgrade"),
+                                    "hooks.after_upgrade", errors),
+    )
+
+    # -- checks ------------------------------------------------------------
+    checks_doc = _section(doc, "checks", errors, {"enabled"})
+    enabled = checks_doc.get("enabled")
+    if enabled is None:
+        enabled = "all"
+    elif isinstance(enabled, str):
+        if enabled != "all":
+            _issue(errors, "checks.enabled",
+                   f"'{enabled}' is invalid (use 'all' or a list of check ids)")
+            enabled = "all"
+    elif isinstance(enabled, list):
+        enabled = _str_list(enabled, "checks.enabled", errors) or []
+    else:
+        _issue(errors, "checks.enabled",
+               f"must be 'all' or a list of check ids, got {_typename(enabled)}")
+        enabled = "all"
+    checks = ChecksBlock(enabled=enabled)
+
+    # -- assertions --------------------------------------------------------
+    assertions_doc = _section(doc, "assertions", errors,
+                              {"expected_target", "packages_present",
+                               "packages_absent", "essential_preserved",
+                               "services_active", "commands"})
+    assertions = AssertionsBlock(
+        expected_target=_opt_str(assertions_doc.get("expected_target"),
+                                 "assertions.expected_target", errors),
+        packages_present=_opt_str_list(
+            assertions_doc.get("packages_present"),
+            "assertions.packages_present", errors),
+        packages_absent=_opt_str_list(
+            assertions_doc.get("packages_absent"),
+            "assertions.packages_absent", errors),
+        essential_preserved=_bool_field(
+            assertions_doc.get("essential_preserved"),
+            "assertions.essential_preserved", errors, default=True),
+        services_active=_opt_str_list(
+            assertions_doc.get("services_active"),
+            "assertions.services_active", errors),
+        commands=_validate_commands(assertions_doc.get("commands"), errors),
+    )
+
+    # -- timeouts ----------------------------------------------------------
+    timeouts_doc = _section(doc, "timeouts", errors,
+                            {"baseline", "upgrade", "hook", "probe"})
+    timeout_values: dict[str, int] = {}
+    for key, default in (("baseline", TimeoutsBlock.baseline),
+                         ("upgrade", TimeoutsBlock.upgrade),
+                         ("hook", TimeoutsBlock.hook),
+                         ("probe", TimeoutsBlock.probe)):
+        raw = timeouts_doc.get(key)
+        if raw is None:
+            timeout_values[key] = default
+            continue
+        try:
+            timeout_values[key] = parse_duration(raw)
+        except ValueError as exc:
+            _issue(errors, f"timeouts.{key}", str(exc))
+            timeout_values[key] = default
+    timeouts = TimeoutsBlock(**timeout_values)
+
+    # -- retries -----------------------------------------------------------
+    retries = _nonneg_int(doc.get("retries"), "retries", errors, default=0)
+
+    # -- local subject: fail fast on Sources:From --------------------------
+    if image_ref is not None and upgrader == "local" and local is not None:
+        _check_local_from(image_ref, local, errors, warnings)
+
+    return Manifest(
+        lxd=lxd,
+        image=image,
+        upgrade=upgrade,
+        flavor=flavor,
+        sources=sources,
+        packages=packages,
+        hooks=hooks,
+        checks=checks,
+        assertions=assertions,
+        timeouts=timeouts,
+        retries=retries,
+    )
+
+
+def load_manifest(
+    dir: str | Path, path: str | Path | None = None
+) -> LoadedManifest:
+    """Load and validate ``upgrade-test.yaml`` from a testing directory.
+
+    ``path`` defaults to ``<dir>/upgrade-test.yaml``. Raises
+    :class:`ManifestLoadError` when the file cannot be read or is not a
+    mapping at all, and :class:`ManifestValidationError` (carrying every
+    issue found) when validation fails. Never touches LXD.
+    """
+    testing_dir = Path(dir)
+    manifest_path = Path(path) if path is not None else testing_dir / MANIFEST_NAME
+    try:
+        text = manifest_path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise ManifestLoadError(f"manifest not found: {manifest_path}") from exc
+    except OSError as exc:
+        raise ManifestLoadError(f"cannot read manifest {manifest_path}: {exc}") from exc
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ManifestLoadError(f"invalid YAML in {manifest_path}: {exc}") from exc
+    if doc is None:
+        doc = {}
+    if not isinstance(doc, dict):
+        raise ManifestLoadError(
+            f"manifest root must be a mapping, got {_typename(doc)}"
+        )
+    errors: list[ManifestIssue] = []
+    warnings: list[str] = []
+    manifest = _validate_document(doc, errors, warnings)
+    if errors:
+        raise ManifestValidationError(errors)
+    return LoadedManifest(manifest=manifest, path=manifest_path,
+                          dir=testing_dir, warnings=warnings)
+
+
+# ---------------------------------------------------------------------------
+# Plan resolution (CLI overrides + derived values)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class UpgraderCommand:
+    """The subject command as it will run inside the container."""
+
+    argv: list[str]
+    env: dict[str, str] = field(default_factory=dict)
+    cwd: str | None = None
+
+
+@dataclass
+class Plan:
+    """Everything ``run --dry-run`` prints: the fully resolved run."""
+
+    manifest: Manifest
+    manifest_path: Path
+    testing_dir: Path
+    project: str
+    pool: str | None
+    pool_source: str | None
+    image: ImageRef
+    base_release: str | None
+    base_codename: str | None
+    local_from: list[str] | None
+    local_to: str | None
+    command: UpgraderCommand
+    phases: list[str]
+    warnings: list[str] = field(default_factory=list)
+
+
+def build_upgrader_command(manifest: Manifest) -> UpgraderCommand:
+    """Build the subject's argv/env/cwd for the chosen upgrader (§2/§5).
+
+    * published: ``do-release-upgrade -f DistUpgradeViewNonInteractive``
+      (plus ``-d`` for kind=devel)
+    * proposed: ``do-release-upgrade -f DistUpgradeViewNonInteractive -p``
+    * local: ``python3 /subject/<script> --datadir=. --frontend=…
+      --disable-gnu-screen`` with CWD ``/subject/<datadir>`` (§2.5)
+
+    ``upgrade.args`` are appended verbatim after the derived flags.
+    """
+    upgrade = manifest.upgrade
+    extra = list(upgrade.args)
+    if upgrade.upgrader == "local":
+        local = upgrade.local
+        script = f"/subject/{local.script}"
+        argv = ["python3", script, "--datadir=.",
+                f"--frontend={FRONTEND_CLASS}", "--disable-gnu-screen", *extra]
+        return UpgraderCommand(argv=argv, cwd=f"/subject/{local.datadir}")
+    if upgrade.upgrader == "proposed":
+        return UpgraderCommand(
+            argv=["do-release-upgrade", "-f", FRONTEND_CLASS, "-p", *extra])
+    argv = ["do-release-upgrade", "-f", FRONTEND_CLASS]
+    if upgrade.kind == "devel":
+        argv.append("-d")
+    return UpgraderCommand(argv=argv + extra)
+
+
+def planned_phases(manifest: Manifest) -> list[str]:
+    """The fixed pipeline (proposal §5), annotated with manifest values."""
+
+    def count(commands: list[str]) -> str:
+        return f"{len(commands)} command" + ("s" if len(commands) != 1 else "")
+
+    hooks = manifest.hooks
+    return [
+        f"provision container (image: {manifest.image})",
+        f"after_provision hooks ({count(hooks.after_provision)})",
+        "preconditions (flavour seed, sources, packages)",
+        "baseline (apt update && apt full-upgrade)",
+        "reboot emulation (container stop/start)",
+        f"after_baseline hooks ({count(hooks.after_baseline)})",
+        "snapshot pre-upgrade",
+        f"upgrade (attempts: {1 + manifest.retries})",
+        "snapshot post-upgrade",
+        f"after_upgrade hooks ({count(hooks.after_upgrade)})",
+        "reboot emulation (container stop/start)",
+        "health probe",
+        "checks + assertions",
+        "verdict (result.json + summary)",
+    ]
+
+
+def resolve_plan(
+    loaded: LoadedManifest,
+    *,
+    project: str | None = None,
+    pool: str | None = None,
+    pool_source: str | None = None,
+    extra_args: Sequence[str] = (),
+) -> Plan:
+    """Merge CLI overrides into a validated manifest and derive the plan.
+
+    ``project`` (from ``--project``) overrides ``lxd.project``;
+    ``extra_args`` (from ``--arg``) append verbatim to ``upgrade.args``;
+    ``pool``/``pool_source`` are the tool-config-resolved storage pool (a
+    ``None`` pool means the host default, only determinable via LXD at
+    bootstrap time — never resolved here).
+    """
+    manifest = copy.deepcopy(loaded.manifest)
+    if project:
+        manifest.lxd.project = project
+    if extra_args:
+        manifest.upgrade.args = [*manifest.upgrade.args, *extra_args]
+    image = parse_image_ref(manifest.image)
+    base_release = base_release_from_alias(image.alias)
+    base_codename = resolve_codename(base_release) if base_release else None
+    local_from: list[str] | None = None
+    local_to: str | None = None
+    if manifest.upgrade.upgrader == "local":
+        local = manifest.upgrade.local
+        cfg_path = Path(local.dir) / local.datadir / DISTUPGRADE_CFG_NAME
+        try:
+            local_to, local_from = parse_distupgrade_cfg(cfg_path)
+        except DistUpgradeCfgError as exc:
+            # Unreachable after validation unless the checkout changed
+            # under us mid-run; surface it as a tool error, not a crash.
+            raise ManifestLoadError(str(exc)) from exc
+    return Plan(
+        manifest=manifest,
+        manifest_path=loaded.path,
+        testing_dir=loaded.dir,
+        project=manifest.lxd.project,
+        pool=pool,
+        pool_source=pool_source,
+        image=image,
+        base_release=base_release,
+        base_codename=base_codename,
+        local_from=local_from,
+        local_to=local_to,
+        command=build_upgrader_command(manifest),
+        phases=planned_phases(manifest),
+        warnings=list(loaded.warnings),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Plan rendering (dry-run output)
+# ---------------------------------------------------------------------------
+
+
+def _fmt_list(values: Sequence[str]) -> str:
+    return "[" + ", ".join(values) + "]"
+
+
+def format_plan(plan: Plan) -> str:
+    """Render the resolved plan as human-readable text (§6 --dry-run)."""
+    manifest = plan.manifest
+    sources = manifest.sources
+    assertions = manifest.assertions
+    checks = manifest.checks.enabled
+    checks_desc = "all" if checks == "all" else _fmt_list(checks)
+    lines: list[str] = []
+    add = lines.append
+
+    add("== upgrade-verify dry run — resolved plan ==")
+    add("")
+    add(f"manifest:      {plan.manifest_path}")
+    add(f"testing dir:   {plan.testing_dir}")
+    add(f"LXD project:   {plan.project}")
+    if plan.pool:
+        origin = f" (from {plan.pool_source})" if plan.pool_source else ""
+        add(f"LXD pool:      {plan.pool}{origin}")
+    else:
+        add("LXD pool:      (host default — resolved at bootstrap via LXD)")
+    add(f"flavor:        {manifest.flavor or '(none)'}")
+
+    derived = ""
+    if plan.base_release:
+        derived = (f" (base release {plan.base_release}"
+                   + (f", codename {plan.base_codename}" if plan.base_codename
+                      else "") + ")")
+    add(f"image:         {manifest.image}{derived}")
+
+    upgrade = manifest.upgrade
+    add("")
+    kind = upgrade.kind or "(none)"
+    add(f"upgrade (upgrader: {upgrade.upgrader}, kind: {kind}):")
+    if upgrade.upgrader == "local":
+        local = upgrade.local
+        add(f"  local dir:       {local.dir}")
+        add(f"  script:          {local.script}")
+        add(f"  datadir:         {local.datadir}")
+        add(f"  DistUpgrade.cfg: From={_fmt_list(plan.local_from or [])}"
+            f"  To={plan.local_to}")
+    command = " ".join(plan.command.argv)
+    add(f"  command:         {command}")
+    env = "; ".join(f"{key}={value}" for key, value in plan.command.env.items())
+    add(f"  env:             {env or '(none)'}")
+    add(f"  cwd:             {plan.command.cwd or '(container default)'}")
+    add(f"  retries:         {manifest.retries}")
+
+    add("")
+    add("sources (requested — the effective set is resolved at provisioning time):")
+    add(f"  pockets:     enable={_fmt_list(sources.pockets.enable)}"
+        f"  disable={_fmt_list(sources.pockets.disable)}")
+    add(f"  components:  enable={_fmt_list(sources.components.enable)}"
+        f"  disable={_fmt_list(sources.components.disable)}")
+    add(f"  ppas:        {_fmt_list(sources.ppas)}")
+    add(f"  mirror:      {sources.mirror or '(none)'}")
+    add(f"  proxy:       {sources.proxy or '(none)'}")
+    add(f"  replace:     {str(sources.replace).lower()}")
+
+    add("")
+    packages = manifest.packages
+    add(f"packages:      install={_fmt_list(packages.install)}"
+        f"  remove={_fmt_list(packages.remove)}"
+        f"  hold={_fmt_list(packages.hold)}")
+
+    hooks = manifest.hooks
+    add(f"hooks:         after_provision={len(hooks.after_provision)}"
+        f"  after_baseline={len(hooks.after_baseline)}"
+        f"  after_upgrade={len(hooks.after_upgrade)}")
+
+    add(f"checks:        {checks_desc}")
+    add("assertions:")
+    add(f"  expected_target:      {assertions.expected_target or '(none)'}")
+    add(f"  packages_present:     {_fmt_list(assertions.packages_present)}")
+    add(f"  packages_absent:      {_fmt_list(assertions.packages_absent)}")
+    add(f"  essential_preserved:  {str(assertions.essential_preserved).lower()}")
+    add(f"  services_active:      {_fmt_list(assertions.services_active)}")
+    add(f"  commands:             {len(assertions.commands)}")
+
+    timeouts = manifest.timeouts
+    add(f"timeouts:      baseline={format_duration(timeouts.baseline)}"
+        f"  upgrade={format_duration(timeouts.upgrade)}"
+        f"  hook={format_duration(timeouts.hook)}"
+        f"  probe={format_duration(timeouts.probe)}")
+    add(f"retries:       {manifest.retries}")
+
+    add("")
+    add("planned phases:")
+    for number, phase in enumerate(plan.phases, start=1):
+        add(f"  {number}. {phase}")
+
+    if plan.warnings:
+        add("")
+        add("warnings:")
+        for warning in plan.warnings:
+            add(f"  - {warning}")
+
+    add("")
+    add("dry run complete — no LXD resources were touched.")
+    return "\n".join(lines) + "\n"

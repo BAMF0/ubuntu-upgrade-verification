@@ -128,6 +128,16 @@ class TestConfigLocation:
         assert config.config_dir() == tmp_path / "upgrade-verify"
         assert config.config_file() == tmp_path / "upgrade-verify" / "config.toml"
 
+    def test_xdg_config_home_supports_tilde(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("XDG_CONFIG_HOME", "~/xdgcfg")
+        assert config.config_dir() == tmp_path / "xdgcfg" / "upgrade-verify"
+
+    def test_relative_xdg_config_home_is_ignored(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("XDG_CONFIG_HOME", "relative/path")
+        assert config.config_dir() == tmp_path / ".config" / "upgrade-verify"
+
     def test_config_dir_defaults_to_home_config(self, tmp_path, monkeypatch):
         monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
         monkeypatch.setenv("HOME", str(tmp_path))
