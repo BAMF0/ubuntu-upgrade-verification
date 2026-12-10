@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "upgrade-verify"
+version = "0.1.0"
+description = "YAML-manifest-driven CLI that verifies an Ubuntu release upgrade end-to-end inside a disposable LXC container"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pylxd>=2.4",
+    "PyYAML>=6",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+]
+
+[project.scripts]
+upgrade-verify = "upgrade_verify.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
