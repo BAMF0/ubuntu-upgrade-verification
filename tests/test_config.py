@@ -79,6 +79,40 @@ class TestPoolResolution:
         assert config.resolve_pool(None, config_path=file) == "from-env"
 
 
+class TestPoolSourceProvenance:
+    def test_cli_source(self, tmp_path):
+        file = write_config(tmp_path, 'pool = "from-file"\n')
+        assert config.resolve_pool_with_source(
+            "from-cli", env={"UPV_POOL": "from-env"}, config_path=file,
+            host_default="from-host",
+        ) == ("from-cli", config.POOL_SOURCE_CLI)
+
+    def test_env_source(self, tmp_path):
+        file = write_config(tmp_path, 'pool = "from-file"\n')
+        assert config.resolve_pool_with_source(
+            None, env={"UPV_POOL": "from-env"}, config_path=file,
+            host_default="from-host",
+        ) == ("from-env", config.POOL_SOURCE_ENV)
+
+    def test_config_source(self, tmp_path):
+        file = write_config(tmp_path, 'pool = "from-file"\n')
+        assert config.resolve_pool_with_source(
+            None, env={}, config_path=file, host_default="from-host"
+        ) == ("from-file", config.POOL_SOURCE_CONFIG)
+
+    def test_host_source_when_nothing_else(self, tmp_path):
+        file = write_config(tmp_path, "")
+        assert config.resolve_pool_with_source(
+            None, env={}, config_path=file, host_default="from-host"
+        ) == ("from-host", config.POOL_SOURCE_HOST)
+
+    def test_no_source_at_all(self, tmp_path):
+        file = write_config(tmp_path, "")
+        assert config.resolve_pool_with_source(
+            None, env={}, config_path=file, host_default=None
+        ) == (None, None)
+
+
 class TestSocketAutodetect:
     def test_prefers_snap_socket_when_present(self, tmp_path):
         snap = tmp_path / "snap.sock"
@@ -150,3 +184,39 @@ class TestConfigLocation:
 
     def test_default_project_name(self):
         assert config.DEFAULT_PROJECT == "upgrade-verifications"
+
+
+class TestToolState:
+    def test_state_file_lives_in_the_config_dir(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        assert config.state_file() == tmp_path / "upgrade-verify" / "state.json"
+
+    def test_read_state_missing_file_returns_empty(self, tmp_path):
+        assert config.read_state(tmp_path / "nope.json") == {}
+
+    def test_write_and_read_state_round_trip(self, tmp_path):
+        path = tmp_path / "state.json"
+        config.write_state({"probe_cache": {"6.10.3|workshop": {
+            "capable": True, "driver": "zfs"}}}, path)
+        assert config.read_state(path) == {"probe_cache": {
+            "6.10.3|workshop": {"capable": True, "driver": "zfs"}}}
+        # atomic write leaves no temp file behind
+        assert not (tmp_path / "state.json.tmp").exists()
+
+    def test_write_state_creates_parent_directory(self, tmp_path):
+        path = tmp_path / "deep" / "state.json"
+        config.write_state({}, path)
+        assert config.read_state(path) == {}
+
+    def test_read_state_rejects_malformed_json(self, tmp_path):
+        path = tmp_path / "state.json"
+        path.write_text("{not json", encoding="utf-8")
+        with pytest.raises(config.StateError) as excinfo:
+            config.read_state(path)
+        assert "not valid JSON" in str(excinfo.value)
+
+    def test_read_state_rejects_non_object_root(self, tmp_path):
+        path = tmp_path / "state.json"
+        path.write_text("[1, 2]", encoding="utf-8")
+        with pytest.raises(config.StateError):
+            config.read_state(path)

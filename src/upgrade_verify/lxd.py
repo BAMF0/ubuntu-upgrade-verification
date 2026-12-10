@@ -1,0 +1,503 @@
+"""The pylxd wrapper: the only module that talks to LXD.
+
+All quirks of pylxd 2.4.x and this host's LXD 6.10.3 (proposal §1/§4,
+empirically verified) are contained here:
+
+* ``Client(endpoint=<path>, project=P)`` scopes every call to a project;
+  reading another project's resources needs a differently-scoped client
+  (pylxd clobbers any caller-supplied ``project`` query parameter);
+* ``instances.create(wait=True)`` returns a STOPPED instance — callers
+  must :func:`start_instance`;
+* ``instances.all()`` (recursion 0) returns URL-mangled names
+  (``name?project=…``) in every project other than ``default`` —
+  :func:`project_instances` uses ``recursion=1`` (dict metadata, clean
+  names) instead;
+* ``instance.snapshots.all()`` returns names mangled with the project
+  query string (``pre?project=…``) — :func:`list_snapshot_names`
+  de-mangles;
+* ``Instance`` has no ``push_file``; file push is ``files.put``;
+* ``instance.delete()`` fails on a running instance —
+  :func:`delete_instance` stops first;
+* profile writes are ASYNC operations: ``profile.save(wait=True)`` is
+  mandatory, otherwise failures (e.g. an invalid device) pass silently;
+* a raw ``?force=1`` project deletion returns an operation that must be
+  waited on before the project is actually gone.
+
+Every function takes an explicit client object, so unit tests inject a
+fake (``tests/fake_lxd.py``); :func:`connect` is the only place the real
+pylxd ``Client`` is constructed.
+"""
+
+from __future__ import annotations
+
+import datetime
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Sequence
+
+from pylxd import exceptions as pylxd_exceptions
+from pylxd.client import Client as _PylxdClient
+
+from . import config
+
+#: Snapshot names retained per run (proposal §4); taken by increment 6.
+SNAPSHOT_PRE_UPGRADE = "pre-upgrade"
+SNAPSHOT_POST_UPGRADE = "post-upgrade"
+
+#: Scratch resources used by the capability probe (project-scoped and
+#: self-deleting; an empty instance needs no image download).
+PROBE_INSTANCE = "uv-probe"
+PROBE_SNAPSHOT = "capability-check"
+
+#: Instance states that must be stopped before deletion.
+_ACTIVE_STATES = ("Running", "Frozen")
+
+#: Feature flags for the tool project (proposal §4): share the global
+#: image cache, use the host's lxdbr0, keep an isolated default profile.
+PROJECT_FEATURES = {
+    "features.images": "false",
+    "features.networks": "false",
+    "features.profiles": "true",
+}
+PROJECT_DESCRIPTION = "Managed by upgrade-verify; 'upgrade-verify clean' removes it."
+
+
+class LxdError(Exception):
+    """An LXD operation failed (wrapped, with tool-level context)."""
+
+
+# ---------------------------------------------------------------------------
+# Client factory
+# ---------------------------------------------------------------------------
+
+
+def connect(endpoint: str | None = None, project: str | None = None) -> Any:
+    """Return a pylxd client for the LXD unix socket, scoped to ``project``.
+
+    ``endpoint`` defaults to :func:`config.resolve_socket` (snap socket
+    preferred). Raises :class:`LxdError` — never a raw pylxd exception —
+    when no socket exists, the connection fails, or the server does not
+    trust this client.
+    """
+    socket_path = endpoint if endpoint is not None else config.resolve_socket()
+    if socket_path is None:
+        raise LxdError(
+            "no LXD unix socket found (tried "
+            f"{config.SNAP_LXD_SOCKET} and {config.DEB_LXD_SOCKET}); "
+            "is LXD installed?"
+        )
+    try:
+        client = _PylxdClient(endpoint=socket_path, project=project)
+    except pylxd_exceptions.ClientConnectionFailed as exc:
+        raise LxdError(f"cannot connect to LXD at {socket_path}: {exc}") from exc
+    auth = client.host_info.get("auth")
+    if auth != "trusted":
+        raise LxdError(
+            f"LXD at {socket_path} did not trust this client (auth: {auth!r}); "
+            "is your user a member of the 'lxd' group?"
+        )
+    return client
+
+
+def server_version(client: Any) -> str:
+    """The LXD server version (part of the probe-cache key)."""
+    environment = (client.host_info or {}).get("environment", {})
+    return str(environment.get("server_version") or "unknown")
+
+
+# ---------------------------------------------------------------------------
+# Host defaults (client must see the *default* project: connect() without
+# a project argument)
+# ---------------------------------------------------------------------------
+
+
+def _default_profile_devices(client: Any) -> dict[str, Any]:
+    profile = client.profiles.get("default")
+    return dict(profile.devices or {})
+
+
+def host_default_pool(client: Any) -> str:
+    """The host's de-facto default pool (proposal §3).
+
+    The root-disk pool of the ``default`` project's ``default`` profile.
+    ``client`` must see the default project (``connect()`` without a
+    ``project`` argument); pylxd clobbers cross-project query overrides.
+    """
+    root = _default_profile_devices(client).get("root") or {}
+    pool = root.get("pool")
+    if not pool:
+        raise LxdError(
+            "cannot derive the host default storage pool: the default "
+            "project's default profile has no root disk device with a "
+            "'pool' key; pass --pool or set 'pool' in "
+            f"{config.config_file()}"
+        )
+    return str(pool)
+
+
+def host_bridge(client: Any) -> str:
+    """The host bridge used by the default project's default profile.
+
+    Read from the ``eth0`` device's ``network`` (modern LXD form) or
+    ``parent`` (legacy form) key; on this host: ``lxdbr0``.
+    """
+    eth0 = _default_profile_devices(client).get("eth0") or {}
+    bridge = eth0.get("network") or eth0.get("parent")
+    if not bridge:
+        raise LxdError(
+            "cannot derive the host bridge: the default project's default "
+            "profile has no eth0 device with a 'network' or 'parent' key"
+        )
+    return str(bridge)
+
+
+# ---------------------------------------------------------------------------
+# Project lifecycle
+# ---------------------------------------------------------------------------
+
+
+def project_exists(client: Any, project: str) -> bool:
+    return bool(client.projects.exists(project))
+
+
+def ensure_project(client: Any, project: str, pool: str, bridge: str) -> None:
+    """Idempotently bootstrap the tool project (proposal §3/§4).
+
+    Creates the project when missing with :data:`PROJECT_FEATURES`, then
+    configures the project's (initially empty) ``default`` profile:
+    ``root`` disk on ``pool`` and ``eth0`` on the host ``bridge`` (the
+    ``network:`` device form — verified working from a
+    ``features.networks=false`` project; a bare ``parent:`` form fails
+    device validation on this LXD). Does nothing when already correct.
+    """
+    if not client.projects.exists(project):
+        client.projects.create(
+            project, config=PROJECT_FEATURES, description=PROJECT_DESCRIPTION
+        )
+    profile = client.profiles.get("default")
+    desired = {
+        "root": {"type": "disk", "path": "/", "pool": pool},
+        "eth0": {"type": "nic", "name": "eth0", "network": bridge},
+    }
+    if dict(profile.devices or {}) == desired:
+        return
+    profile.devices = desired
+    # save(wait=True) is mandatory: profile writes are async operations
+    # and failures (e.g. invalid devices) are silent otherwise.
+    profile.save(wait=True)
+
+
+def _delete_project_force(client: Any, project: str) -> None:
+    """Raw ``?force=1`` project deletion (pylxd has no force support)."""
+    try:
+        response = client.api.projects[project].delete(params={"force": 1})
+        payload = response.json()
+        if payload.get("type") == "async":
+            client.operations.wait_for_operation(payload["operation"])
+    except pylxd_exceptions.LXDAPIException as exc:
+        raise LxdError(f"cannot force-delete project '{project}': {exc}") from exc
+
+
+def delete_project(client: Any, project: str, *, force: bool = False) -> None:
+    """Delete the project; ``force`` removes any contents with it.
+
+    Without ``force`` the project must be empty ("Only empty projects can
+    be removed"); with ``force`` this maps to ``lxc project delete -f``
+    via the raw API (proposal §4).
+    """
+    if force:
+        _delete_project_force(client, project)
+        return
+    try:
+        client.projects.get(project).delete(wait=True)
+    except pylxd_exceptions.LXDAPIException as exc:
+        if "Only empty projects" in str(exc):
+            raise LxdError(
+                f"cannot delete project '{project}': it still contains "
+                "resources (instances, snapshots or volumes). Remove them "
+                "first, or use 'upgrade-verify clean --force' to delete "
+                "the project and everything in it."
+            ) from exc
+        raise LxdError(f"cannot delete project '{project}': {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Snapshot-capability probe (empirical only; proposal §3)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    """Outcome of the snapshot-capability probe for one pool."""
+
+    pool: str
+    driver: str | None
+    capable: bool
+    #: Human description: what was verified, or why it failed.
+    detail: str
+    #: Served from the (LXD version, pool) cache instead of re-probing.
+    cached: bool = False
+
+
+def pool_driver(client: Any, pool: str) -> str:
+    """The driver of a storage pool; :class:`LxdError` if it is missing."""
+    try:
+        return str(client.storage_pools.get(pool).driver)
+    except pylxd_exceptions.NotFound as exc:
+        raise LxdError(
+            f"storage pool '{pool}' does not exist (see 'lxc storage list')"
+        ) from exc
+    except pylxd_exceptions.LXDAPIException as exc:
+        raise LxdError(f"cannot read storage pool '{pool}': {exc}") from exc
+
+
+def probe_cache_key(client: Any, pool: str) -> str:
+    """Cache key: per (LXD server version, pool)."""
+    return f"{server_version(client)}|{pool}"
+
+
+def _available_pools(client: Any) -> str:
+    """``name(driver)`` comma list for remediation hints; ``""`` on error."""
+    try:
+        return ", ".join(
+            f"{pool.name}({pool_driver(client, pool.name)})"
+            for pool in client.storage_pools.all()
+        )
+    except LxdError:
+        return ""
+
+
+def remediation_message(client: Any, result: ProbeResult) -> str:
+    """The actionable "fail clearly" text for an incapable pool (§3)."""
+    lines = [
+        f"storage pool '{result.pool}' (driver '{result.driver}') cannot "
+        f"snapshot/restore: {result.detail}",
+        "",
+        "Fix: point the tool at a snapshot-capable pool, e.g.",
+        "  upgrade-verify run --pool workshop",
+        f"or persist it:  echo 'pool = \"workshop\"' >> {config.config_file()}",
+    ]
+    available = _available_pools(client)
+    if available:
+        lines.append(f"Available pools: {available}")
+    return "\n".join(lines)
+
+
+def _run_probe(client: Any, pool: str, driver: str) -> ProbeResult:
+    """Empirically snapshot+restore a scratch instance on ``pool``.
+
+    A tiny *empty* instance (``source: {"type": "none"}`` — no image
+    download) with an explicit root disk on ``pool``; snapshot it, check
+    the snapshot is listed, restore it, then delete it. Any failure or
+    error — including failing to clean up the scratch instance — makes
+    the pool incapable.
+    """
+    body = {
+        "name": PROBE_INSTANCE,
+        "devices": {"root": {"type": "disk", "path": "/", "pool": pool}},
+        "source": {"type": "none"},
+    }
+    instance = None
+    error: str | None = None
+    try:
+        instance = client.instances.create(body, wait=True)
+        create_snapshot(instance, PROBE_SNAPSHOT)
+        if PROBE_SNAPSHOT not in list_snapshot_names(instance):
+            raise LxdError(
+                f"snapshot '{PROBE_SNAPSHOT}' is not listed after creation"
+            )
+        restore_snapshot(instance, PROBE_SNAPSHOT)
+    except Exception as exc:  # any probe failure is the fail-clearly path
+        error = f"{type(exc).__name__}: {exc}"
+    if instance is not None:
+        try:
+            delete_instance(instance)
+        except Exception as exc:
+            cleanup = f"cleanup of scratch instance failed: {exc}"
+            error = f"{error}; {cleanup}" if error else cleanup
+    if error:
+        return ProbeResult(pool=pool, driver=driver, capable=False, detail=error)
+    return ProbeResult(
+        pool=pool, driver=driver, capable=True,
+        detail=f"snapshot+restore of scratch instance '{PROBE_INSTANCE}' "
+        "succeeded",
+    )
+
+
+def probe_pool(
+    client: Any,
+    pool: str,
+    *,
+    state_path: str | Path | None = None,
+    force: bool = False,
+) -> ProbeResult:
+    """Probe snapshot capability, cached per (LXD version, pool).
+
+    The result is persisted in the tool state file so later runs reuse it
+    (proposal §3.4). ``force`` re-probes despite a cached entry. A probe
+    failure is returned, not raised — :func:`check_pool_capability` turns
+    it into the fail-clearly error.
+    """
+    driver = pool_driver(client, pool)
+    path = Path(state_path) if state_path is not None else config.state_file()
+    try:
+        state = config.read_state(path)
+    except config.StateError as exc:
+        raise LxdError(f"cannot read the probe cache: {exc}") from exc
+    cache = state.setdefault("probe_cache", {})
+    key = probe_cache_key(client, pool)
+    entry = cache.get(key) if not force else None
+    if isinstance(entry, dict) and isinstance(entry.get("capable"), bool):
+        return ProbeResult(
+            pool=pool,
+            driver=entry.get("driver") or driver,
+            capable=entry["capable"],
+            detail=(
+                f"cached probe from {entry.get('probed_at', 'unknown time')}"
+                + (f": {entry['error']}" if entry.get("error") else "")
+            ),
+            cached=True,
+        )
+    result = _run_probe(client, pool, driver)
+    cache[key] = {
+        "capable": result.capable,
+        "driver": driver,
+        "probed_at": datetime.datetime.now(
+            datetime.timezone.utc
+        ).isoformat(timespec="seconds"),
+        **({"error": result.detail} if not result.capable else {}),
+    }
+    state["probe_cache"] = cache
+    try:
+        config.write_state(state, path)
+    except config.StateError as exc:
+        raise LxdError(f"cannot persist the probe cache: {exc}") from exc
+    return result
+
+
+def check_pool_capability(
+    client: Any,
+    pool: str,
+    *,
+    state_path: str | Path | None = None,
+) -> ProbeResult:
+    """Per-run preflight: cached probe + fail clearly when incapable.
+
+    Returns the (capable) :class:`ProbeResult`; raises :class:`LxdError`
+    with the remediation message (proposal §3.3) when the pool cannot
+    snapshot/restore.
+    """
+    result = probe_pool(client, pool, state_path=state_path)
+    if not result.capable:
+        raise LxdError(remediation_message(client, result))
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Instance lifecycle, snapshots, exec and file push
+# ---------------------------------------------------------------------------
+
+
+def project_instances(client: Any) -> list[Any]:
+    """All instances in the client's project, with clean names.
+
+    (pylxd wart: ``instances.all()`` at recursion 0 returns mangled
+    ``name?project=…`` names in non-default projects; ``recursion=1``
+    returns dict metadata whose ``name`` is clean.)
+    """
+    return list(client.instances.all(recursion=1))
+
+
+def create_instance(
+    client: Any,
+    name: str,
+    source: dict[str, Any],
+    *,
+    devices: dict[str, Any] | None = None,
+    wait: bool = True,
+) -> Any:
+    """Create — but do not start — an instance; returns it STOPPED.
+
+    (pylxd wart: ``instances.create(wait=True)`` does not start the
+    instance; call :func:`start_instance`.)
+    """
+    body: dict[str, Any] = {"name": name, "source": source}
+    if devices is not None:
+        body["devices"] = devices
+    return client.instances.create(body, wait=wait)
+
+
+def start_instance(instance: Any) -> None:
+    instance.start(wait=True)
+
+
+def stop_instance(instance: Any) -> None:
+    instance.stop(wait=True)
+
+
+def instance_status(instance: Any) -> str:
+    """Current status string (``Running``/``Stopped``/…)."""
+    return str(instance.state().status)
+
+
+def delete_instance(instance: Any) -> None:
+    """Delete an instance, stopping it first if running (pylxd wart #5)."""
+    if instance_status(instance) in _ACTIVE_STATES:
+        stop_instance(instance)
+    instance.delete(wait=True)
+
+
+def create_snapshot(instance: Any, name: str, *, wait: bool = True) -> None:
+    """Create a stateless snapshot (proposal §4)."""
+    instance.snapshots.create(name, stateful=False, wait=wait)
+
+
+def restore_snapshot(instance: Any, name: str, *, wait: bool = True) -> None:
+    instance.restore_snapshot(name, wait=wait)
+
+
+def list_snapshot_names(instance: Any) -> list[str]:
+    """Snapshot names, de-mangled (pylxd wart #2).
+
+    ``snapshots.all()`` returns names like ``pre?project=tool-project``;
+    the query string (and any instance-name prefix) are stripped.
+    """
+    return [
+        str(snapshot.name).split("?")[0].split("/")[-1]
+        for snapshot in instance.snapshots.all()
+    ]
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """Captured output of one command run inside an instance."""
+
+    exit_code: int
+    stdout: str
+    stderr: str
+
+
+def _as_text(value: Any) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value if isinstance(value, str) else str(value)
+
+
+def run_command(
+    instance: Any,
+    argv: Sequence[str],
+    *,
+    environment: dict[str, str] | None = None,
+) -> CommandResult:
+    """Run ``argv`` inside the instance as root; capture exit code/output."""
+    result = instance.execute(list(argv), environment=dict(environment or {}))
+    return CommandResult(
+        exit_code=int(result.exit_code),
+        stdout=_as_text(result.stdout),
+        stderr=_as_text(result.stderr),
+    )
+
+
+def push_file(instance: Any, path: str, data: bytes | str) -> None:
+    """Push one file into the instance (pylxd wart #3: ``files.put``)."""
+    instance.files.put(path, data)

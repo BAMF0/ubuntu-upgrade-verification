@@ -6,11 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from upgrade_verify import cli
+from upgrade_verify import cli, config
+from tests import fake_lxd
 from tests.conftest import MINIMAL_MANIFEST_YAML, write_manifest
 
 VERBS = ["run", "status", "restore", "compare", "clean"]
 GLOBAL_FLAGS = ["--dir", "--manifest", "--pool"]
+#: Verbs that are still not-implemented stubs (clean landed in inc. 3).
+STUB_VERBS = ["run", "status", "restore", "compare"]
 
 
 class TestHelp:
@@ -35,8 +38,8 @@ class TestHelp:
 
 
 class TestExitCodes:
-    @pytest.mark.parametrize("verb", VERBS)
-    def test_verbs_are_stubs_exiting_two(self, verb, capsys):
+    @pytest.mark.parametrize("verb", STUB_VERBS)
+    def test_stub_verbs_exit_two(self, verb, capsys):
         assert cli.main([verb]) == cli.EXIT_ERROR
         assert "not implemented" in capsys.readouterr().err
 
@@ -147,8 +150,10 @@ class TestRunDryRun:
         assert cli.main(["run", "--dry-run", "--dir", str(manifest_dir)]) == \
             cli.EXIT_PASS
 
-    def test_lxd_wrapper_module_does_not_exist_yet(self):
-        assert importlib.util.find_spec("upgrade_verify.lxd") is None
+    def test_lxd_wrapper_module_exists_and_is_importable(self):
+        # Increment 3: the pylxd wrapper exists; the dry-run path still
+        # never imports it (see test_dry_run_makes_no_lxd_imports).
+        assert importlib.util.find_spec("upgrade_verify.lxd") is not None
 
     def test_dry_run_honours_project_and_arg_overrides(
         self, manifest_dir, capsys
@@ -206,3 +211,124 @@ class TestRunDryRun:
     def test_run_without_dry_run_is_still_a_stub(self, capsys):
         assert cli.main(["run"]) == cli.EXIT_ERROR
         assert "not implemented" in capsys.readouterr().err
+
+
+class TestCleanVerb:
+    """Unit tests for the scaffolding clean (fake LXD, never a socket)."""
+
+    def _fake_connect(self, monkeypatch, tmp_path, tool_client, host):
+        """Route lxd.connect() to fakes: project-scoped -> tool, no
+        project -> the default-project view of the host. Tool config
+        lookups (config.toml) are pointed at an empty temp dir so the
+        tests never read the user's real ~/.config."""
+        from upgrade_verify import lxd
+
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+
+        def connect(endpoint=None, project=None):
+            return host if project is None else tool_client
+
+        monkeypatch.setattr(lxd, "connect", connect)
+
+    def test_clean_reports_and_removes_the_project(
+        self, tmp_path, manifest_dir, capsys, monkeypatch
+    ):
+        # manifest_dir's manifest declares lxd.project: uv-tests
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        scratch = tool.add_instance("scratch-1", status="Running")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["clean", "--dir", str(manifest_dir)]) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "cleaning LXD project 'uv-tests'" in out
+        assert "- scratch-1 (Running)" in out
+        # the running instance was stopped, then deleted with the project
+        assert ("stop", 30, True, True) in scratch.calls
+        assert ("delete", True) in scratch.calls
+        assert tool.instances_map == {}
+        assert "uv-tests" not in tool.projects.projects
+        assert "project 'uv-tests' deleted." in out
+
+    def test_clean_is_idempotent_when_the_project_is_absent(
+        self, tmp_path, manifest_dir, capsys, monkeypatch
+    ):
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["clean", "--dir", str(manifest_dir)]) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "cleaning LXD project 'uv-tests'" in out
+        assert "project is absent — nothing to clean." in out
+
+    def test_clean_without_manifest_uses_the_default_project(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        tool = fake_lxd.FakeClient(project="upgrade-verifications")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["clean", "--dir", str(tmp_path)]) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "cleaning LXD project 'upgrade-verifications'" in out
+        assert "no manifest found" in out
+
+    def test_clean_force_skips_instance_deletion(
+        self, tmp_path, manifest_dir, capsys, monkeypatch
+    ):
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        scratch = tool.add_instance("scratch-1")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["clean", "--force", "--dir", str(manifest_dir)]) \
+            == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "force-deleting project 'uv-tests'" in out
+        assert tool.force_deletes == [("uv-tests", {"force": 1})]
+        # the raw force path never stopped/deleted instances itself
+        assert ("delete", True) not in scratch.calls
+
+    def test_clean_pool_labels_reflect_true_provenance(
+        self, tmp_path, manifest_dir, capsys, monkeypatch
+    ):
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        monkeypatch.setenv(config.POOL_ENV_VAR, "from-env")
+        assert cli.main(["clean", "--dir", str(manifest_dir)]) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "LXD pool: from-env " \
+               "(from $UPV_POOL environment variable)" in out
+
+    def test_clean_host_default_pool_provenance(
+        self, tmp_path, manifest_dir, capsys, monkeypatch
+    ):
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        monkeypatch.delenv(config.POOL_ENV_VAR, raising=False)
+        assert cli.main(["clean", "--dir", str(manifest_dir)]) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "LXD pool: default (from host default" in out
+
+    def test_clean_lxd_errors_exit_two(
+        self, manifest_dir, capsys, monkeypatch
+    ):
+        from upgrade_verify import lxd
+
+        def connect(endpoint=None, project=None):
+            raise lxd.LxdError("cannot connect to LXD at /nope: boom")
+
+        monkeypatch.setattr(lxd, "connect", connect)
+        assert cli.main(["clean", "--dir", str(manifest_dir)]) == cli.EXIT_ERROR
+        assert "cannot connect to LXD" in capsys.readouterr().err
+
+    def test_clean_invalid_manifest_exits_two(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        write_manifest(tmp_path, 'image: "ubuntu:24.04"\nupgrade: {}\n')
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["clean", "--dir", str(tmp_path)]) == cli.EXIT_ERROR
+        assert "invalid manifest" in capsys.readouterr().err

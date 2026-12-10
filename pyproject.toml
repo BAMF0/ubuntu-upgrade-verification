@@ -26,3 +26,7 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = ["-m", "not smoke"]
+markers = [
+    "smoke: end-to-end test against real LXD (needs lxd group membership); run explicitly with -m smoke",
+]

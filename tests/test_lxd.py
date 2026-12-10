@@ -1,0 +1,416 @@
+"""Unit tests for the pylxd wrapper (:mod:`upgrade_verify.lxd`).
+
+Hermetic: every test runs against the fake pylxd client in
+``tests/fake_lxd.py`` — no LXD, no sockets, no network. The real-LXD
+behaviour is covered by the ``smoke`` marker (tests/test_smoke.py).
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from upgrade_verify import config, lxd
+from tests import fake_lxd
+
+
+def make_tool_client(**kwargs) -> fake_lxd.FakeClient:
+    """A fake client as ``lxd.connect(project=…)`` would return it."""
+    return fake_lxd.FakeClient(project="uv-unit", **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Client factory
+# ---------------------------------------------------------------------------
+
+
+class TestConnect:
+    def test_no_socket_found_is_a_clear_error(self, monkeypatch):
+        monkeypatch.setattr(config, "resolve_socket", lambda **kw: None)
+        with pytest.raises(lxd.LxdError) as excinfo:
+            lxd.connect()
+        assert "no LXD unix socket found" in str(excinfo.value)
+        assert config.SNAP_LXD_SOCKET in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# Host defaults (default-project-scoped client)
+# ---------------------------------------------------------------------------
+
+
+class TestHostDefaults:
+    def test_pool_comes_from_default_profiles_root_disk(self):
+        client = fake_lxd.host_client()
+        assert lxd.host_default_pool(client) == "default"
+
+    def test_missing_root_disk_is_a_clear_error(self):
+        client = fake_lxd.FakeClient(default_profile_devices={})
+        with pytest.raises(lxd.LxdError) as excinfo:
+            lxd.host_default_pool(client)
+        assert "no root disk device" in str(excinfo.value)
+        assert "--pool" in str(excinfo.value)
+
+    def test_bridge_from_network_key(self):
+        assert lxd.host_bridge(fake_lxd.host_client()) == "lxdbr0"
+
+    def test_bridge_from_legacy_parent_key(self):
+        client = fake_lxd.FakeClient(default_profile_devices={
+            "eth0": {"type": "nic", "name": "eth0", "parent": "br0"},
+        })
+        assert lxd.host_bridge(client) == "br0"
+
+    def test_missing_eth0_is_a_clear_error(self):
+        client = fake_lxd.FakeClient(default_profile_devices={})
+        with pytest.raises(lxd.LxdError) as excinfo:
+            lxd.host_bridge(client)
+        assert "no eth0 device" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# Project bootstrap
+# ---------------------------------------------------------------------------
+
+
+class TestEnsureProject:
+    def test_creates_project_with_restricted_features(self):
+        client = make_tool_client()
+        lxd.ensure_project(client, "uv-unit", "workshop", "lxdbr0")
+        assert len(client.projects.create_calls) == 1
+        call = client.projects.create_calls[0]
+        assert call["name"] == "uv-unit"
+        assert call["config"] == {
+            "features.images": "false",
+            "features.networks": "false",
+            "features.profiles": "true",
+        }
+        assert call["description"]
+
+    def test_configures_the_empty_default_profile(self):
+        client = make_tool_client()
+        lxd.ensure_project(client, "uv-unit", "workshop", "lxdbr0")
+        devices = client.default_profile().devices
+        assert devices == {
+            "root": {"type": "disk", "path": "/", "pool": "workshop"},
+            "eth0": {"type": "nic", "name": "eth0", "network": "lxdbr0"},
+        }
+
+    def test_profile_save_waits_for_the_async_operation(self):
+        client = make_tool_client()
+        lxd.ensure_project(client, "uv-unit", "workshop", "lxdbr0")
+        profile = client.default_profile()
+        assert profile.save_count == 1
+        assert profile.save_waits == [True]
+
+    def test_idempotent_when_project_and_profile_already_correct(self):
+        client = make_tool_client()
+        lxd.ensure_project(client, "uv-unit", "workshop", "lxdbr0")
+        created = client.projects.create_calls
+        profile = client.default_profile()
+        lxd.ensure_project(client, "uv-unit", "workshop", "lxdbr0")
+        # No second create, no second save.
+        assert client.projects.create_calls == created
+        assert profile.save_count == 1
+
+    def test_existing_project_is_not_recreated(self):
+        client = make_tool_client()
+        client.add_project("uv-unit")
+        creates = len(client.projects.create_calls)
+        lxd.ensure_project(client, "uv-unit", "workshop", "lxdbr0")
+        assert len(client.projects.create_calls) == creates
+
+    def test_corrects_a_foreign_default_profile(self):
+        client = make_tool_client()
+        client.add_project("uv-unit")
+        client.default_profile().devices = {"root": {"type": "disk", "path": "/",
+                                                     "pool": "default"}}
+        lxd.ensure_project(client, "uv-unit", "workshop", "lxdbr0")
+        assert client.default_profile().devices["root"]["pool"] == "workshop"
+
+
+# ---------------------------------------------------------------------------
+# Snapshot-capability probe
+# ---------------------------------------------------------------------------
+
+
+class TestProbe:
+    def test_cache_miss_probes_and_caches(self, tmp_path):
+        client = make_tool_client()
+        state_path = tmp_path / "state.json"
+        result = lxd.probe_pool(client, "workshop", state_path=state_path)
+        assert result.capable is True
+        assert result.cached is False
+        assert result.driver == "zfs"
+        assert result.detail.startswith("snapshot+restore")
+        # the scratch instance exercised snapshot + restore and is gone
+        assert client.instances.create_calls == [(
+            {
+                "name": lxd.PROBE_INSTANCE,
+                "devices": {"root": {"type": "disk", "path": "/",
+                                     "pool": "workshop"}},
+                "source": {"type": "none"},
+            },
+            True,
+        )]
+        instance = client.instances.created[0]
+        assert ("snapshot-create", lxd.PROBE_SNAPSHOT, False, True) \
+            in instance.calls
+        assert ("restore", lxd.PROBE_SNAPSHOT, True) in instance.calls
+        assert ("delete", True) in instance.calls
+        assert client.instances_map == {}
+        # the result is persisted per (server version, pool)
+        state = config.read_state(state_path)
+        entry = state["probe_cache"][f"{fake_lxd.SERVER_VERSION}|workshop"]
+        assert entry["capable"] is True
+        assert entry["driver"] == "zfs"
+
+    def test_cache_hit_skips_the_probe(self, tmp_path):
+        client = make_tool_client()
+        state_path = tmp_path / "state.json"
+        first = lxd.probe_pool(client, "workshop", state_path=state_path)
+        assert first.cached is False
+        creates = len(client.instances.create_calls)
+        second = lxd.probe_pool(client, "workshop", state_path=state_path)
+        assert second.cached is True
+        assert second.capable is True
+        assert len(client.instances.create_calls) == creates
+
+    def test_force_reprobes_despite_the_cache(self, tmp_path):
+        client = make_tool_client()
+        state_path = tmp_path / "state.json"
+        lxd.probe_pool(client, "workshop", state_path=state_path)
+        creates = len(client.instances.create_calls)
+        result = lxd.probe_pool(client, "workshop", state_path=state_path,
+                                force=True)
+        assert result.cached is False
+        assert len(client.instances.create_calls) == creates + 1
+
+    def test_failing_probe_cleans_up_and_caches_the_failure(self, tmp_path):
+        client = make_tool_client()
+        original = client.instances.create
+
+        def create_fail_snapshot(config, wait=False, target=None):
+            instance = original(config, wait, target)
+            instance.fail_snapshot = True
+            return instance
+
+        client.instances.create = create_fail_snapshot
+        state_path = tmp_path / "state.json"
+        result = lxd.probe_pool(client, "workshop", state_path=state_path)
+        assert result.capable is False
+        assert result.cached is False
+        assert "simulated snapshot failure" in result.detail
+        # the scratch instance is deleted even though the probe failed
+        assert client.instances_map == {}
+        state = config.read_state(state_path)
+        entry = state["probe_cache"][f"{fake_lxd.SERVER_VERSION}|workshop"]
+        assert entry["capable"] is False
+        assert "simulated snapshot failure" in entry["error"]
+
+    def test_failing_probe_caches_inability(self, tmp_path):
+        client = make_tool_client()
+        state_path = tmp_path / "state.json"
+        # seed the cache with an incapable result, as a failed probe would
+        config.write_state(
+            {
+                "probe_cache": {
+                    f"{fake_lxd.SERVER_VERSION}|workshop": {
+                        "capable": False,
+                        "driver": "zfs",
+                        "probed_at": "2026-12-10T00:00:00+00:00",
+                        "error": "snapshots not supported",
+                    }
+                }
+            },
+            state_path,
+        )
+        cached = lxd.probe_pool(client, "workshop", state_path=state_path)
+        assert cached.capable is False
+        assert cached.cached is True
+
+    def test_check_pool_capability_raises_with_remediation(self, tmp_path):
+        client = make_tool_client()
+        state_path = tmp_path / "state.json"
+        config.write_state(
+            {
+                "probe_cache": {
+                    f"{fake_lxd.SERVER_VERSION}|workshop": {
+                        "capable": False,
+                        "driver": "zfs",
+                        "probed_at": "2026-12-10T00:00:00+00:00",
+                        "error": "snapshots not supported",
+                    }
+                }
+            },
+            state_path,
+        )
+        with pytest.raises(lxd.LxdError) as excinfo:
+            lxd.check_pool_capability(client, "workshop", state_path=state_path)
+        message = str(excinfo.value)
+        # the fail-clearly remediation is actionable (proposal §3.3)
+        assert "storage pool 'workshop'" in message
+        assert "driver 'zfs'" in message
+        assert "upgrade-verify run --pool" in message
+        assert "config.toml" in message
+        assert "Available pools: default(dir), workshop(zfs)" in message
+
+    def test_capable_pool_passes_the_preflight(self, tmp_path):
+        client = make_tool_client()
+        state_path = tmp_path / "state.json"
+        result = lxd.check_pool_capability(client, "workshop",
+                                          state_path=state_path)
+        assert result.capable is True
+
+    def test_missing_pool_is_a_clear_error(self, tmp_path):
+        client = make_tool_client()
+        with pytest.raises(lxd.LxdError) as excinfo:
+            lxd.probe_pool(client, "nope", state_path=tmp_path / "state.json")
+        assert "storage pool 'nope' does not exist" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# Instance lifecycle
+# ---------------------------------------------------------------------------
+
+
+class TestInstanceLifecycle:
+    def test_create_instance_body_and_stopped_default(self):
+        client = make_tool_client()
+        instance = lxd.create_instance(
+            client, "c1", {"type": "image", "fingerprint": "abc"},
+            devices={"root": {"type": "disk", "path": "/", "pool": "workshop"}},
+        )
+        assert client.instances.create_calls == [(
+            {
+                "name": "c1",
+                "source": {"type": "image", "fingerprint": "abc"},
+                "devices": {"root": {"type": "disk", "path": "/",
+                                     "pool": "workshop"}},
+            },
+            True,
+        )]
+        assert lxd.instance_status(instance) == "Stopped"
+
+    def test_start_and_stop_wait(self):
+        client = make_tool_client()
+        instance = client.add_instance("c1")
+        lxd.start_instance(instance)
+        assert ("start", 30, True, True) in instance.calls
+        lxd.stop_instance(instance)
+        assert ("stop", 30, True, True) in instance.calls
+
+    def test_delete_stops_a_running_instance_first(self):
+        client = make_tool_client()
+        instance = client.add_instance("c1", status="Running")
+        lxd.delete_instance(instance)
+        actions = [call[0] for call in instance.calls]
+        assert actions == ["state", "stop", "delete"]
+        assert ("delete", True) in instance.calls
+
+    def test_delete_does_not_stop_a_stopped_instance(self):
+        client = make_tool_client()
+        instance = client.add_instance("c1", status="Stopped")
+        lxd.delete_instance(instance)
+        assert ("stop", 30, True, True) not in instance.calls
+        assert ("delete", True) in instance.calls
+
+
+# ---------------------------------------------------------------------------
+# Snapshots
+# ---------------------------------------------------------------------------
+
+
+class TestSnapshots:
+    def test_create_snapshot_is_stateless_and_waits(self):
+        instance = fake_lxd.FakeInstance("c1")
+        lxd.create_snapshot(instance, lxd.SNAPSHOT_PRE_UPGRADE)
+        assert instance.snapshot_names == [lxd.SNAPSHOT_PRE_UPGRADE]
+        assert ("snapshot-create", "pre-upgrade", False, True) in instance.calls
+
+    def test_list_snapshot_names_demangles_pylxd_warts(self):
+        instance = fake_lxd.FakeInstance("c1")
+        instance.snapshot_names = [lxd.SNAPSHOT_PRE_UPGRADE,
+                                   lxd.SNAPSHOT_POST_UPGRADE]
+        # the fake mimics pylxd: "pre-upgrade?project=uv-unit"
+        assert lxd.list_snapshot_names(instance) == ["pre-upgrade",
+                                                    "post-upgrade"]
+
+    def test_restore_snapshot_forwards_name_and_wait(self):
+        instance = fake_lxd.FakeInstance("c1")
+        instance.snapshot_names = ["pre-upgrade"]
+        lxd.restore_snapshot(instance, "pre-upgrade")
+        assert ("restore", "pre-upgrade", True) in instance.calls
+
+    def test_snapshot_name_constants(self):
+        assert lxd.SNAPSHOT_PRE_UPGRADE == "pre-upgrade"
+        assert lxd.SNAPSHOT_POST_UPGRADE == "post-upgrade"
+
+
+# ---------------------------------------------------------------------------
+# Exec and file push
+# ---------------------------------------------------------------------------
+
+
+class TestExecAndFiles:
+    def test_run_command_captures_exit_code_and_output(self):
+        instance = fake_lxd.FakeInstance("c1", exit_code=3, stdout="out\n",
+                                         stderr="err\n")
+        result = lxd.run_command(instance, ["lsb_release", "-cs"],
+                                 environment={"FOO": "bar"})
+        assert result == lxd.CommandResult(exit_code=3, stdout="out\n",
+                                           stderr="err\n")
+        assert instance.execute_calls == [(("lsb_release", "-cs"),
+                                           {"FOO": "bar"})]
+
+    def test_run_command_without_environment_passes_empty_dict(self):
+        instance = fake_lxd.FakeInstance("c1")
+        lxd.run_command(instance, ["true"])
+        assert instance.execute_calls == [(("true",), {})]
+
+    def test_push_file_uses_files_put(self):
+        instance = fake_lxd.FakeInstance("c1")
+        lxd.push_file(instance, "/tmp/marker.txt", b"data\n")
+        assert instance.files.pushed == {"/tmp/marker.txt": b"data\n"}
+
+
+# ---------------------------------------------------------------------------
+# Project deletion
+# ---------------------------------------------------------------------------
+
+
+class TestDeleteProject:
+    def test_plain_delete_waits_on_the_operation(self):
+        client = make_tool_client()
+        project = client.add_project("uv-unit")
+        lxd.delete_project(client, "uv-unit")
+        assert project.delete_calls == [True]
+        assert "uv-unit" not in client.projects.projects
+
+    def test_nonempty_project_hint_points_at_force(self):
+        client = make_tool_client()
+        client.add_project("uv-unit")
+        client.add_instance("leftover")
+        with pytest.raises(lxd.LxdError) as excinfo:
+            lxd.delete_project(client, "uv-unit")
+        message = str(excinfo.value)
+        assert "cannot delete project 'uv-unit'" in message
+        assert "clean --force" in message
+
+    def test_force_delete_uses_raw_api_and_waits(self):
+        client = make_tool_client()
+        client.add_project("uv-unit")
+        client.add_instance("leftover")
+        lxd.delete_project(client, "uv-unit", force=True)
+        assert client.force_deletes == [("uv-unit", {"force": 1})]
+        assert client.operations.waited == ["/1.0/operations/uv-unit-force"]
+
+
+# ---------------------------------------------------------------------------
+# Server version / cache key
+# ---------------------------------------------------------------------------
+
+
+class TestServerVersion:
+    def test_version_comes_from_host_info(self):
+        client = make_tool_client()
+        assert lxd.server_version(client) == fake_lxd.SERVER_VERSION
+        assert lxd.probe_cache_key(client, "workshop") == \
+            f"{fake_lxd.SERVER_VERSION}|workshop"
