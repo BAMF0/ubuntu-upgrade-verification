@@ -9,7 +9,7 @@ import pytest
 
 from upgrade_verify import cli, config
 from tests import fake_lxd
-from tests.conftest import MINIMAL_MANIFEST_YAML, write_manifest
+from tests.conftest import FIXTURES, MINIMAL_MANIFEST_YAML, write_manifest
 
 VERBS = ["run", "status", "restore", "compare", "clean"]
 GLOBAL_FLAGS = ["--dir", "--manifest", "--pool"]
@@ -519,28 +519,45 @@ class TestRunVerb:
         monkeypatch.setattr(lxd, "connect", connect)
 
     def _tool_client(self, project="uv-tests"):
+        fixture = (FIXTURES / "ubuntu.sources").read_text(encoding="utf-8")
         return fake_lxd.FakeClient(
             project=project,
-            # the provisioned container reports noble from /etc/os-release
-            create_instance_kwargs={"stdout": "noble\n"},
+            # every exec reports noble/rc 0; the sources reads (used by
+            # the preconditions phase) return the fixture deb822 file
+            create_instance_kwargs={
+                "stdout": "noble\n",
+                "exec_results": [
+                    fake_lxd.FakeExecResult(0, "noble\n"),  # /etc/os-release
+                    fake_lxd.FakeExecResult(0, fixture),     # sources read
+                    fake_lxd.FakeExecResult(0, fixture),    # sources read-back
+                ],
+            },
         )
 
-    def test_run_provisions_then_aborts_cleanly(
-        self, tmp_path, manifest_dir, capsys, monkeypatch
+    def test_run_walks_the_implemented_phases_then_aborts_cleanly(
+        self, tmp_path, capsys, monkeypatch
     ):
+        # the minimal manifest: every implemented phase is a no-op-ish
+        # happy path against the fake container, so the run walks all
+        # six of them and stops at the first not-yet-implemented phase
+        manifest_dir = tmp_path / "testing"
+        manifest_dir.mkdir()
+        write_manifest(manifest_dir, MINIMAL_MANIFEST_YAML)
+
         tool = self._tool_client()
         self._fake_connect(monkeypatch, tmp_path, tool,
-                           fake_lxd.host_client())
+                            fake_lxd.host_client())
         code = cli.main(["run", "--dir", str(manifest_dir)])
         assert code == cli.EXIT_FAIL
 
         captured = capsys.readouterr()
         out, err = captured.out, captured.err
-        # streamed checklist: provision done, abort at the hooks phase
+        # streamed checklist: the implemented phases done, abort at snapshots
         assert "starting run noble-lts-" in out
         assert "provision container (image: ubuntu:24.04)" in out
-        assert "done" in out
-        assert "aborted at phase 'hooks_after_provision'" in err
+        assert "baseline (apt update && apt full-upgrade)" in out
+        assert "reboot emulation (container stop/start)" in out
+        assert "aborted at phase 'snapshot_pre_upgrade'" in err
         assert "not implemented" in err
         assert "expected at the current stage" in err
 
@@ -549,33 +566,43 @@ class TestRunVerb:
         assert len(runs) == 1
         run_dir = runs[0]
         assert run_dir.name.startswith("noble-lts-")
-        assert (run_dir / "logs").is_dir()
+        assert (run_dir / "logs" / "baseline.log").is_file()
 
-        # coherent state: provision done, abort point failed, rest skipped
+        # coherent state: six phases done, abort point failed, rest skipped
         state = json.loads((run_dir / "state.json").read_text())
         assert state["verdict"] == "aborted"
         assert state["finished_at"]
         assert state["instance"] in tool.instances_map
         assert state["base_codename"] == "noble"  # from /etc/os-release
         assert state["pool"] == "default"  # fake host default (dir pool)
-        assert state["project"] == "uv-tests"
+        assert state["project"] == "upgrade-verifications"  # manifest default
         assert state["manifest"]["sha256"]
+        # the preconditions phase recorded the effective sources set
+        assert state["sources"]["effective"]["pockets"] == [
+            "backports", "release", "security", "updates",
+        ]
         statuses = {p["id"]: p["status"] for p in state["phases"]}
         assert statuses["provision"] == "done"
-        assert statuses["hooks_after_provision"] == "failed"
+        assert statuses["hooks_after_provision"] == "done"
+        assert statuses["preconditions"] == "done"
+        assert statuses["baseline"] == "done"
+        assert statuses["reboot_baseline"] == "done"
+        assert statuses["hooks_after_baseline"] == "done"
+        assert statuses["snapshot_pre_upgrade"] == "failed"
+        assert sum(1 for s in statuses.values() if s == "skipped") == 7
         assert "not implemented" in \
             next(p["error"] for p in state["phases"]
-                 if p["id"] == "hooks_after_provision")
-        assert sum(1 for s in statuses.values() if s == "skipped") == 12
+                 if p["id"] == "snapshot_pre_upgrade")
 
-        # coherent events: running -> done -> failed -> skips -> finished
+        # coherent events: running/done ×6, then the abort + skips
         events = [json.loads(line) for line in
                   (run_dir / "events.jsonl").read_text().splitlines()]
         phase_events = [e for e in events if e["type"] == "phase"]
-        assert [e["status"] for e in phase_events[:3]] == \
-            ["running", "done", "running"]
-        assert phase_events[3]["status"] == "failed"
-        assert [e["status"] for e in phase_events[4:]] == ["skipped"] * 12
+        assert [e["status"] for e in phase_events[:12]] == \
+            ["running", "done"] * 6
+        assert [e["status"] for e in phase_events[12:14]] == \
+            ["running", "failed"]
+        assert [e["status"] for e in phase_events[14:]] == ["skipped"] * 7
         assert events[-1]["type"] == "run"
         assert events[-1]["verdict"] == "aborted"
 

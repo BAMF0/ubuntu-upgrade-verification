@@ -1,7 +1,8 @@
 """Unit tests for the pipeline executor (:mod:`upgrade_verify.pipeline`).
 
-Hermetic: phases run against trivial callables and the provision phase
-runs against the fake pylxd client — no LXD, no sockets.
+Hermetic: phases run against trivial callables, and the provision,
+hooks, preconditions, baseline and reboot phases run against the fake
+pylxd client — no LXD, no sockets.
 """
 
 from __future__ import annotations
@@ -12,9 +13,22 @@ from pathlib import Path
 import pytest
 
 from upgrade_verify import manifest as manifest_module
-from upgrade_verify import pipeline, state as state_module
+from upgrade_verify import pipeline, sources as sources_module
+from upgrade_verify import state as state_module
+from upgrade_verify.manifest import PackagesBlock, SourcesBlock, Toggles
 from tests import fake_lxd
-from tests.conftest import VALID_MANIFEST_YAML, write_manifest
+from tests.conftest import FIXTURES, VALID_MANIFEST_YAML, write_manifest
+
+#: The stock noble-image deb822 file, as `cat` would return it.
+NOBLE_SOURCES = (FIXTURES / "ubuntu.sources").read_text(encoding="utf-8")
+
+
+def render_with(block: SourcesBlock) -> str:
+    """The fixture after the pure engine applied ``block`` (an oracle for
+    the phase's read-back scripting)."""
+    stanzas = sources_module.parse_deb822(NOBLE_SOURCES)
+    sources_module.transform_sources(stanzas, "noble", block)
+    return sources_module.render_deb822(stanzas)
 
 
 # ---------------------------------------------------------------------------
@@ -87,11 +101,23 @@ class TestPhaseSpecs:
         assert by_id["provision"].timeout >= 10 * 60
         assert by_id["verdict"].timeout == 60
 
-    def test_only_provision_has_behaviour_so_far(self, tmp_path: Path):
+    def test_behaviours_registered_through_increment_5(self, tmp_path: Path):
         m = load_manifest(tmp_path)
         specs = pipeline.phase_specs(m)
-        assert specs[0].run is not None  # provision (increment 4)
-        assert all(s.run is None for s in specs[1:])
+        implemented = {s.id for s in specs if s.run is not None}
+        assert implemented == {
+            "provision",
+            "hooks_after_provision", "preconditions", "baseline",
+            "reboot_baseline", "hooks_after_baseline",
+            # generic behaviours registered ahead of their increments:
+            # unreachable until snapshot/upgrade land (increment 6)
+            "hooks_after_upgrade", "reboot_post_upgrade",
+        }
+        # the phases that still stop the run cleanly (increments 6–7)
+        assert [s.id for s in specs if s.run is None] == [
+            "snapshot_pre_upgrade", "upgrade", "snapshot_post_upgrade",
+            "health_probe", "checks", "verdict",
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -382,3 +408,454 @@ class TestProvisionPhase:
         ctx.image = manifest_module.parse_image_ref(m.image)
         with pytest.raises(pipeline.PhaseError):
             pipeline._BEHAVIOURS["provision"](ctx)
+
+
+# ---------------------------------------------------------------------------
+# The hooks runner (phases after_provision / after_baseline / after_upgrade)
+# ---------------------------------------------------------------------------
+
+
+def hooks_env(
+    tmp_path: Path,
+    commands: list[str],
+    *,
+    phase: str = "after_provision",
+    instance_kwargs: dict | None = None,
+):
+    """A context whose manifest wires ``commands`` into one hook phase."""
+    m = load_manifest(tmp_path)
+    setattr(m.hooks, phase, commands)
+    client = fake_lxd.FakeClient(project="uv-unit")
+    instance = client.add_instance("uv-hooks", **(instance_kwargs or {}))
+    store = make_store(tmp_path)
+    ctx = make_context(store, client=client, manifest=m)
+    ctx.state["instance"] = "uv-hooks"
+    return ctx, store, instance
+
+
+class TestHooksPhase:
+    def test_empty_hook_list_completes_without_touching_the_container(
+        self, tmp_path: Path
+    ):
+        ctx, store, instance = hooks_env(tmp_path, [])
+        pipeline._BEHAVIOURS["hooks_after_provision"](ctx)
+        assert instance.execute_calls == []
+        messages = [e["msg"] for e in store.read_events() if e["type"] == "log"]
+        assert "no 'after_provision' hooks configured — nothing to run" in messages
+
+    def test_hooks_run_in_order_and_each_output_is_captured(
+        self, tmp_path: Path
+    ):
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, "one\n"),
+            fake_lxd.FakeExecResult(0, "two\n", "warn"),
+        ]}
+        ctx, store, instance = hooks_env(tmp_path, ["echo one", "echo two"],
+                                           instance_kwargs=instance_kwargs)
+        pipeline._BEHAVIOURS["hooks_after_provision"](ctx)
+        assert [call[0] for call in instance.execute_calls] == [
+            ("sh", "-c", "echo one"), ("sh", "-c", "echo two"),
+        ]
+        assert all(call[1] == {} for call in instance.execute_calls)  # as root, no env
+        first = (store.logs_path / "hooks" / "after_provision.1.log")
+        second = (store.logs_path / "hooks" / "after_provision.2.log")
+        log1 = first.read_text(encoding="utf-8")
+        assert log1.startswith("$ sh -c echo one\n")
+        assert "exit code: 0" in log1
+        assert "one" in log1
+        assert "warn" in second.read_text(encoding="utf-8")
+
+    def test_failing_hook_fails_the_phase_and_names_the_hook(
+        self, tmp_path: Path
+    ):
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, "ok\n"),
+            fake_lxd.FakeExecResult(3, "boom\n", "exploded"),
+        ]}
+        ctx, store, instance = hooks_env(
+            tmp_path, ["echo one", "false", "echo three"],
+            instance_kwargs=instance_kwargs)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["hooks_after_provision"](ctx)
+        message = str(excinfo.value)
+        assert "hook 2/3" in message
+        assert "exit code 3" in message
+        assert "logs/hooks/after_provision.2.log" in message
+        # the third hook never ran, and the failure was captured first
+        assert len(instance.execute_calls) == 2
+        assert "exploded" in (store.logs_path / "hooks" /
+                              "after_provision.2.log").read_text(encoding="utf-8")
+
+    def test_the_runner_is_generic_across_hook_phases(self, tmp_path: Path):
+        ctx, store, instance = hooks_env(
+            tmp_path, ["echo after-baseline"], phase="after_baseline")
+        pipeline._BEHAVIOURS["hooks_after_baseline"](ctx)
+        assert (store.logs_path / "hooks" /
+                "after_baseline.1.log").read_text(encoding="utf-8") \
+            .startswith("$ sh -c echo after-baseline\n")
+
+
+# ---------------------------------------------------------------------------
+# Preconditions: flavour seed → sources → packages
+# ---------------------------------------------------------------------------
+
+
+def preconditions_env(
+    tmp_path: Path,
+    mutator=None,
+    *,
+    instance_kwargs: dict | None = None,
+):
+    """A context with a clean flavour/sources/packages slate (the fixture
+    manifest's values are reset), optionally mutated by ``mutator``."""
+    m = load_manifest(tmp_path)
+    m.flavor = None
+    m.sources = SourcesBlock()
+    m.packages = PackagesBlock()
+    if mutator is not None:
+        mutator(m)
+    client = fake_lxd.FakeClient(project="uv-unit")
+    instance = client.add_instance("uv-inst", **(instance_kwargs or {}))
+    store = make_store(tmp_path)
+    ctx = make_context(store, client=client, manifest=m)
+    ctx.state["instance"] = "uv-inst"
+    ctx.state["base_codename"] = "noble"
+    return ctx, store, instance
+
+
+def exec_argv_and_env(instance):
+    return [(list(call[0]), call[1]) for call in instance.execute_calls]
+
+
+class TestFlavourSeed:
+    def test_built_in_mapping(self):
+        assert pipeline.flavour_seed("ubuntu-desktop") == "ubuntu-desktop"
+        assert pipeline.flavour_seed("ubuntu-server") == "ubuntu-server"
+        assert pipeline.flavour_seed("kubuntu") == "kubuntu-desktop"
+        assert pipeline.flavour_seed("xubuntu") == "xubuntu-desktop"
+        assert pipeline.flavour_seed("lubuntu") == "lubuntu-desktop"
+        assert pipeline.flavour_seed("ubuntu-mate") == "ubuntu-mate-desktop"
+        assert pipeline.flavour_seed("ubuntu-studio") == "ubuntustudio-desktop"
+
+    def test_unknown_flavour_id_is_used_as_the_seed_verbatim(self):
+        assert pipeline.flavour_seed("my-custom-seed") == "my-custom-seed"
+
+    def test_overrides_win_over_the_built_in_mapping(self):
+        assert pipeline.flavour_seed("kubuntu",
+                                     overrides={"kubuntu": "kubuntu-full"}) \
+            == "kubuntu-full"
+
+    def test_seed_install_runs_apt_unattended(self, tmp_path: Path):
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, ""),                    # apt-get update
+            fake_lxd.FakeExecResult(0, "Setting up kubuntu-desktop\n"),
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),        # sources read
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),        # sources read-back
+        ]}
+
+        def set_flavour(m):
+            m.flavor = "kubuntu"
+
+        ctx, store, instance = preconditions_env(
+            tmp_path, set_flavour, instance_kwargs=instance_kwargs)
+        pipeline._BEHAVIOURS["preconditions"](ctx)
+        argvs, envs = zip(*exec_argv_and_env(instance))
+        assert argvs[0] == ["apt-get", "update"]
+        assert argvs[1] == ["apt-get", "-y", "install", "kubuntu-desktop"]
+        assert envs[0] == envs[1] == {"DEBIAN_FRONTEND": "noninteractive"}
+        assert ctx.state["flavor"] == "kubuntu"
+        assert ctx.state["flavor_seed"] == "kubuntu-desktop"
+        flavour_log = (store.logs_path / "flavour.log").read_text(encoding="utf-8")
+        assert flavour_log.count("exit code: 0") == 2
+
+    def test_no_flavour_skips_apt_entirely(self, tmp_path: Path):
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+        ]}
+        ctx, store, instance = preconditions_env(
+            tmp_path, instance_kwargs=instance_kwargs)
+        pipeline._BEHAVIOURS["preconditions"](ctx)
+        argvs, _ = zip(*exec_argv_and_env(instance))
+        assert all(argv[0] == "cat" for argv in argvs)  # only sources reads
+
+
+class TestPreconditionsSources:
+    def test_applies_changes_and_records_requested_and_effective_sets(
+        self, tmp_path: Path
+    ):
+        block = SourcesBlock(pockets=Toggles(disable=["backports"]))
+
+        def set_sources(m):
+            m.sources = block
+
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+            fake_lxd.FakeExecResult(0, render_with(block)),
+        ]}
+        ctx, store, instance = preconditions_env(
+            tmp_path, set_sources, instance_kwargs=instance_kwargs)
+        pipeline._BEHAVIOURS["preconditions"](ctx)
+
+        # the rewritten file was pushed and drops the disabled pocket
+        pushed = instance.files.pushed[sources_module.APT_SOURCES_PATH]
+        assert "noble-backports" not in pushed
+        assert "noble-updates" in pushed
+        # requested + effective sets recorded for the JSON result
+        assert ctx.state["sources"]["requested"]["pockets"]["disable"] \
+            == ["backports"]
+        assert ctx.state["sources"]["effective"]["pockets"] \
+            == ["release", "security", "updates"]
+        assert ctx.state["sources"]["effective"]["components"] == [
+            "main", "multiverse", "restricted", "universe",
+        ]
+        # before/after snapshots of the sources file
+        before = (store.logs_path / "sources.before.txt").read_text(encoding="utf-8")
+        after = (store.logs_path / "sources.after.txt").read_text(encoding="utf-8")
+        assert "noble-backports" in before
+        assert "noble-backports" not in after
+
+    def test_without_requests_nothing_is_written_but_sets_are_recorded(
+        self, tmp_path: Path
+    ):
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+        ]}
+        ctx, store, instance = preconditions_env(
+            tmp_path, instance_kwargs=instance_kwargs)
+        pipeline._BEHAVIOURS["preconditions"](ctx)
+        assert instance.files.pushed == {}
+        assert ctx.state["sources"]["effective"]["pockets"] == [
+            "backports", "release", "security", "updates",
+        ]
+        assert ctx.state["sources"]["requested"]["pockets"]["enable"] == []
+
+    def test_proxy_is_pushed_as_an_apt_conf_snippet(self, tmp_path: Path):
+        def set_proxy(m):
+            m.sources.proxy = "http://proxy.example.com:3128"
+
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+        ]}
+        ctx, store, instance = preconditions_env(
+            tmp_path, set_proxy, instance_kwargs=instance_kwargs)
+        pipeline._BEHAVIOURS["preconditions"](ctx)
+        pushed = instance.files.pushed[sources_module.APT_PROXY_CONF_PATH]
+        assert pushed == sources_module.proxy_conf("http://proxy.example.com:3128")
+
+    def test_ppas_are_added_via_add_apt_repository(self, tmp_path: Path):
+        def set_ppas(m):
+            m.sources.ppas = ["ppa:owner/name"]
+
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),  # sources read
+            fake_lxd.FakeExecResult(0, ""),             # tool probe (present)
+            fake_lxd.FakeExecResult(0, "added"),        # add-apt-repository
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),  # sources read-back
+        ]}
+        ctx, store, instance = preconditions_env(
+            tmp_path, set_ppas, instance_kwargs=instance_kwargs)
+        pipeline._BEHAVIOURS["preconditions"](ctx)
+        argvs, _ = zip(*exec_argv_and_env(instance))
+        assert argvs[2] == ["add-apt-repository", "--yes", "--no-update",
+                            "ppa:owner/name"]
+        sources_log = (store.logs_path / "sources.log").read_text(encoding="utf-8")
+        assert "add-apt-repository" in sources_log
+
+    def test_missing_add_apt_repository_is_installed_first(self, tmp_path: Path):
+        def set_ppas(m):
+            m.sources.ppas = ["ppa:owner/name"]
+
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),  # sources read
+            fake_lxd.FakeExecResult(1, ""),             # tool probe (missing)
+            fake_lxd.FakeExecResult(0, ""),             # apt-get update
+            fake_lxd.FakeExecResult(0, ""),             # install s-p-common
+            fake_lxd.FakeExecResult(0, ""),             # add-apt-repository
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),  # sources read-back
+        ]}
+        ctx, store, instance = preconditions_env(
+            tmp_path, set_ppas, instance_kwargs=instance_kwargs)
+        pipeline._BEHAVIOURS["preconditions"](ctx)
+        argvs, _ = zip(*exec_argv_and_env(instance))
+        assert argvs[3] == sources_module.SOFTWARE_PROPERTIES_INSTALL
+
+    def test_unreadable_sources_file_fails_the_phase(self, tmp_path: Path):
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(1, "", "cat: No such file or directory"),
+        ]}
+        ctx, store, instance = preconditions_env(
+            tmp_path, instance_kwargs=instance_kwargs)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["preconditions"](ctx)
+        assert "cannot read /etc/apt/sources.list.d/ubuntu.sources" \
+            in str(excinfo.value)
+
+    def test_malformed_sources_file_fails_the_phase(self, tmp_path: Path):
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, "this is not a deb822 file\n"),
+        ]}
+        ctx, store, instance = preconditions_env(
+            tmp_path, instance_kwargs=instance_kwargs)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["preconditions"](ctx)
+        assert "cannot apply the requested sources changes" in str(excinfo.value)
+        assert "malformed deb822" in str(excinfo.value)
+
+
+class TestPreconditionsPackages:
+    def test_install_remove_hold_run_in_order_unattended(
+        self, tmp_path: Path
+    ):
+        def set_packages(m):
+            m.packages = PackagesBlock(install=["sl"], remove=["cowsay"],
+                                       hold=["sl"])
+
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+        ]}
+        ctx, store, instance = preconditions_env(
+            tmp_path, set_packages, instance_kwargs=instance_kwargs)
+        pipeline._BEHAVIOURS["preconditions"](ctx)
+        argvs, envs = zip(*exec_argv_and_env(instance))
+        assert list(argvs[2:]) == [
+            ["apt-get", "update"],
+            ["apt-get", "-y", "install", "sl"],
+            ["apt-get", "-y", "remove", "cowsay"],
+            ["apt-mark", "hold", "sl"],
+        ]
+        assert all(env == {"DEBIAN_FRONTEND": "noninteractive"}
+                   for env in envs[2:])
+        packages_log = (store.logs_path / "packages.log").read_text(encoding="utf-8")
+        assert packages_log.count("exit code: 0") == 4
+        assert "$ apt-mark hold sl" in packages_log
+
+    def test_failing_operation_fails_the_phase_with_the_log_pointer(
+        self, tmp_path: Path
+    ):
+        def set_packages(m):
+            m.packages.install = ["nonexistent-package"]
+
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+            fake_lxd.FakeExecResult(0, ""),             # apt-get update
+            fake_lxd.FakeExecResult(100, "", "E: Unable to locate package"),
+        ]}
+        ctx, store, instance = preconditions_env(
+            tmp_path, set_packages, instance_kwargs=instance_kwargs)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["preconditions"](ctx)
+        message = str(excinfo.value)
+        assert "'install' operation failed with exit code 100" in message
+        assert "logs/packages.log" in message
+        assert "Unable to locate package" \
+            in (store.logs_path / "packages.log").read_text(encoding="utf-8")
+
+    def test_no_packages_means_no_apt_calls(self, tmp_path: Path):
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+        ]}
+        ctx, store, instance = preconditions_env(
+            tmp_path, instance_kwargs=instance_kwargs)
+        pipeline._BEHAVIOURS["preconditions"](ctx)
+        argvs, _ = zip(*exec_argv_and_env(instance))
+        assert all(argv[0] == "cat" for argv in argvs)
+
+
+# ---------------------------------------------------------------------------
+# Baseline: apt update + unattended full-upgrade
+# ---------------------------------------------------------------------------
+
+
+class TestBaselinePhase:
+    def _baseline_env(self, tmp_path: Path, **instance_kwargs):
+        m = load_manifest(tmp_path)
+        client = fake_lxd.FakeClient(project="uv-unit")
+        instance = client.add_instance("uv-base", **instance_kwargs)
+        store = make_store(tmp_path)
+        ctx = make_context(store, client=client, manifest=m)
+        ctx.state["instance"] = "uv-base"
+        return ctx, store, instance
+
+    def test_runs_update_then_full_upgrade_unattended(self, tmp_path: Path):
+        ctx, store, instance = self._baseline_env(tmp_path)
+        pipeline._BEHAVIOURS["baseline"](ctx)
+        argvs, envs = zip(*exec_argv_and_env(instance))
+        assert list(argvs) == [["apt-get", "update"],
+                               ["apt-get", "-y", "full-upgrade"]]
+        assert all(env == {"DEBIAN_FRONTEND": "noninteractive"} for env in envs)
+        log = (store.logs_path / "baseline.log").read_text(encoding="utf-8")
+        assert "$ apt-get update" in log
+        assert "$ apt-get -y full-upgrade" in log
+        assert log.count("exit code: 0") == 2
+
+    def test_update_failure_fails_before_full_upgrade_runs(self, tmp_path: Path):
+        ctx, store, instance = self._baseline_env(tmp_path, exit_code=100)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["baseline"](ctx)
+        assert "baseline apt-get update failed with exit code 100" \
+            in str(excinfo.value)
+        assert "logs/baseline.log" in str(excinfo.value)
+        assert len(instance.execute_calls) == 1
+
+    def test_full_upgrade_failure_fails_the_phase(self, tmp_path: Path):
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, "All packages are up to date.\n"),
+            fake_lxd.FakeExecResult(100, "", "E: broken"),
+        ]}
+        ctx, store, instance = self._baseline_env(tmp_path,
+                                                   **instance_kwargs)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["baseline"](ctx)
+        assert "baseline apt-get full-upgrade failed with exit code 100" \
+            in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# Reboot emulation: stop/start, Running, /run cleared
+# ---------------------------------------------------------------------------
+
+
+class TestRebootPhase:
+    def _reboot_env(self, tmp_path: Path, **instance_kwargs):
+        m = load_manifest(tmp_path)
+        client = fake_lxd.FakeClient(project="uv-unit")
+        instance = client.add_instance("uv-reb", status="Running",
+                                       **instance_kwargs)
+        store = make_store(tmp_path)
+        ctx = make_context(store, client=client, manifest=m)
+        ctx.state["instance"] = "uv-reb"
+        return ctx, store, instance
+
+    def test_stop_start_and_run_cleared(self, tmp_path: Path):
+        ctx, store, instance = self._reboot_env(tmp_path)
+        pipeline._BEHAVIOURS["reboot_baseline"](ctx)
+        assert ("stop", 30, True, True) in instance.calls
+        assert ("start", 30, True, True) in instance.calls
+        assert instance._status == "Running"
+        argvs, _ = zip(*exec_argv_and_env(instance))
+        assert list(argvs) == [
+            ["touch", pipeline.REBOOT_MARKER_PATH],
+            ["test", "!", "-e", pipeline.REBOOT_MARKER_PATH],
+        ]
+        log = (store.logs_path / "reboot.log").read_text(encoding="utf-8")
+        assert log.count("exit code: 0") == 2
+        messages = [e["msg"] for e in store.read_events() if e["type"] == "log"]
+        assert "reboot emulation complete — /run cleared" in messages
+
+    def test_uncleared_run_fails_the_phase(self, tmp_path: Path):
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, ""),
+            fake_lxd.FakeExecResult(1, ""),  # marker still there
+        ]}
+        ctx, store, instance = self._reboot_env(tmp_path, **instance_kwargs)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["reboot_baseline"](ctx)
+        assert "/run was not cleared" in str(excinfo.value)
+        # the stop/start cycle still happened before the check failed
+        assert ("stop", 30, True, True) in instance.calls

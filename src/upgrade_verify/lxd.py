@@ -408,6 +408,20 @@ def project_instances(client: Any) -> list[Any]:
     return list(client.instances.all(recursion=1))
 
 
+def get_instance(client: Any, name: str) -> Any:
+    """Fetch one instance of the client's project; :class:`LxdError` if gone."""
+    try:
+        return client.instances.get(name)
+    except pylxd_exceptions.NotFound as exc:
+        raise LxdError(
+            f"instance '{name}' not found in project "
+            f"'{getattr(client, 'project', None) or 'default'}' "
+            "(was it deleted?)"
+        ) from exc
+    except pylxd_exceptions.LXDAPIException as exc:
+        raise LxdError(f"cannot fetch instance '{name}': {exc}") from exc
+
+
 def create_instance(
     client: Any,
     name: str,

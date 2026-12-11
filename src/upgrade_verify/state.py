@@ -6,7 +6,9 @@ One run of the pipeline owns one directory (proposal §5):
 <testing-dir>/runs/<base>-<kind>-<YYYY-MM-DDTHH-MM-SS>/
 ├── state.json     # the run's source of truth, atomically replaced
 ├── events.jsonl   # append-only event log, one JSON object per line
-└── logs/          # per-phase logs (filled by later increments)
+└── logs/          # per-phase logs: baseline.log, flavour.log, packages.log,
+                   # sources.before.txt / sources.after.txt, sources.log,
+                   # hooks/<phase>.<n>.log
 ```
 
 ``state.json`` records the run id, manifest path/hash, start/finish
@@ -257,6 +259,9 @@ def append_event(run_dir: str | Path, event: dict[str, Any]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as stream:
             stream.write(line)
+            # flush so a concurrent `status --watch` sees the event
+            # promptly (increment 4 review follow-up)
+            stream.flush()
     except OSError as exc:
         raise StateError(f"cannot append to {path}: {exc}") from exc
 
@@ -319,6 +324,22 @@ class RunStore:
 
     def write_state(self, state: dict[str, Any]) -> None:
         write_state(self.run_dir, state)
+
+    def write_log(self, relative: str, text: str, *, append: bool = False) -> Path:
+        """Write (or append to) ``<run-dir>/logs/<relative>``.
+
+        Parent directories are created (e.g. ``hooks/``), so phases can
+        drop their logs under one call; returns the written path.
+        """
+        path = self.logs_path / relative
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            mode = "a" if append else "w"
+            with path.open(mode, encoding="utf-8") as stream:
+                stream.write(text)
+        except OSError as exc:
+            raise StateError(f"cannot write {path}: {exc}") from exc
+        return path
 
     def read_state(self) -> dict[str, Any]:
         return read_state(self.run_dir)

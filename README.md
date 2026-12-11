@@ -6,21 +6,26 @@ isolated in its own LXD project. It prints a human-readable summary, writes a
 JSON result, shows a real-time checklist, and supports restoring/comparing
 pre/post states of the upgraded container.
 
-> **Status: increment 4.** The CLI parses all verbs/flags, the tool
+> **Status: increment 5.** The CLI parses all verbs/flags, the tool
 > configuration resolves pool/socket/project, and `run --dry-run`
 > loads, validates and prints a fully resolved plan. The LXD wrapper
 > (`upgrade_verify.lxd`) bootstraps the tool project and probes snapshot
 > capability, and `clean` tears the project down (scaffolding scope:
 > the project's instances, then the project; `--force` force-deletes
-> it). A real `run` now bootstraps LXD, provisions the container,
-> executes the fixed 14-phase pipeline with full run state
+> it). A real `run` bootstraps LXD, provisions the container, executes
+> the fixed 14-phase pipeline with full run state
 > (`state.json` + `events.jsonl` in `runs/<base>-<kind>-<timestamp>/`)
 > and streams a live checklist; `status` / `status --watch` render a
-> run's checklist from that state. The pipeline stops cleanly at the
-> first phase that is not implemented yet (verdict `aborted`, exit
-> code 1) — phases land with later increments. `restore` and `compare`
-> are not implemented yet — each exits with code 2 and a "not
-> implemented" message.
+> run's checklist from that state. Through the baseline reboot
+> emulation the implemented phases are: provisioning, hooks (all three
+> phases), preconditions (flavour seed, deb822 sources with
+> effective-set read-back, packages), the unattended baseline
+> (apt update + apt full-upgrade) and the stop/start reboot emulation.
+> The pipeline stops cleanly at the first phase that is not
+> implemented yet (verdict `aborted`, exit code 1) — snapshots,
+> upgrade, checks and verdict land with later increments. `restore`
+> and `compare` are not implemented yet — each exits with code 2 and a
+> "not implemented" message.
 
 ## Install (development)
 
@@ -77,7 +82,10 @@ live checklist:
 [▶]  1/14  provision container (image: ubuntu:24.04)  running 2.1s
   · creating container 'uv-…' from 'ubuntu:24.04' on pool 'workshop'
 [✓]  1/14  provision container (image: ubuntu:24.04)  done 9.8s
-[✗]  2/14  after_provision hooks (0 commands)  failed
+[✓]  2/14  after_provision hooks (1 command)  done 0.4s
+[▶]  3/14  preconditions (flavour seed, sources, packages)  running 1.2s
+  · sources: effective pockets ['release', 'security', 'updates'], …
+[✗]  7/14  snapshot pre-upgrade  failed
       └ phase not implemented yet — …
 ```
 
@@ -97,15 +105,38 @@ the upgrader for `local` runs) containing:
 - `state.json` — run id, manifest path/sha256, project/pool/instance,
   start/finish times, per-phase `{id, status, started_at, finished_at,
   duration, error}` and the verdict; atomically replaced on every
-  transition;
+  transition. The preconditions phase also records the flavour seed
+  (`flavor_seed`) and the sources record (`sources`: the requested
+  changes and the effective pocket/component set read back from the
+  container);
 - `events.jsonl` — append-only event log (`phase` transitions, `log`
   progress lines, and from increment 6 `substep` lines);
-- `logs/` — per-phase logs (filled by later increments).
+- `logs/` — captured command output per phase: `baseline.log`
+  (apt update + full-upgrade), `flavour.log`, `packages.log`,
+  `sources.log` (PPA additions), `sources.before.txt` /
+  `sources.after.txt` (snapshots of the container's deb822 sources
+  file around the change), `reboot.log`, and one
+  `hooks/<phase>.<n>.log` per hook command.
 
 The provisioned container gets a unique per-run instance name (recorded
 in `state.json`), is created in the tool project on the resolved pool,
 and its base codename is read from the container's `/etc/os-release`
 and recorded in the run state.
+
+The preconditions phase then applies, in order: the flavour's seed
+metapackage (when `flavor` is set; short ids like `kubuntu` map to
+their `-desktop` seed, and an unknown id is used as the package name
+verbatim), the `sources` block against the container's deb822
+`/etc/apt/sources.list.d/ubuntu.sources` (additive pocket/component
+toggles, PPAs via `add-apt-repository`, an apt proxy snippet and the
+authoritative `replace` mode; the file is snapshotted to
+`logs/sources.before.txt` / `sources.after.txt`, and the effective
+pocket/component set is read back into the run state), and finally the
+`packages` block (unattended `apt-get install`/`remove` and
+`apt-mark hold`). The baseline phase follows with `apt-get update` and
+an unattended `apt-get -y full-upgrade`, and the reboot emulation
+stops and starts the container — clearing `/run` (tmpfs), which is
+what satisfies do-release-upgrade's reboot-required guard.
 
 ### Status
 
@@ -179,16 +210,21 @@ Available pools: default(dir), workshop(zfs)
 ```
 
 Unit tests are hermetic — the LXD wrapper is tested against a fake pylxd
-client (`tests/fake_lxd.py`), and the run pipeline/status against fake
-clients and fabricated run directories. The `smoke`-marked tests hit real
-LXD: one bootstraps a *unique temporary* project (never the default
-`upgrade-verifications` project, never the user's other projects), points
-the tool state at a temp directory, asserts the capability probe passes on
-the zfs pool, runs `clean` end-to-end and verifies the host is exactly as
-it found it; the other runs a real `run` that provisions an ubuntu:24.04
-container, streams the checklist, aborts cleanly at the first
-unimplemented phase, and is followed live by a separate
-`status --watch` process. Both are self-cleaning even on failure.
+client (`tests/fake_lxd.py`), the deb822 sources engine against a
+verbatim copy of the stock image's `ubuntu.sources`, and the run
+pipeline/status against fake clients and fabricated run directories.
+The `smoke`-marked tests hit real LXD: one bootstraps a *unique
+temporary* project (never the default `upgrade-verifications` project,
+never the user's other projects), points the tool state at a temp
+directory, asserts the capability probe passes on the zfs pool, runs
+`clean` end-to-end and verifies the host is exactly as it found it;
+the second provisions an ubuntu:24.04 container, streams the checklist
+live via a separate `status --watch` process and aborts cleanly at the
+first unimplemented phase; the third exercises the increment-5 phases
+for real (a no-op hook, a disabled apt pocket with effective-set
+read-back, package install+hold, the unattended baseline and the
+stop/start reboot emulation) before the clean abort. All are
+self-cleaning even on failure and leave the host exactly as found.
 
 ## Configuration
 

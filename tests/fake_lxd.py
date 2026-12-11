@@ -106,6 +106,7 @@ class FakeInstance:
         exit_code: int = 0,
         stdout: str = "",
         stderr: str = "",
+        exec_results: list[FakeExecResult] | None = None,
     ):
         self.name = name
         self.client = client
@@ -115,6 +116,10 @@ class FakeInstance:
         self.exit_code = exit_code
         self.stdout = stdout
         self.stderr = stderr
+        #: Scripted exec results, consumed FIFO; once empty, execute()
+        #: falls back to the fixed exit_code/stdout/stderr defaults (lets
+        #: a test script e.g. two `cat` calls and leave apt calls at 0).
+        self.exec_results: list[FakeExecResult] = list(exec_results or [])
         self.snapshot_names: list[str] = []
         self.snapshots = FakeSnapshotManager(self)
         self.files = FakeFiles(self)
@@ -154,6 +159,8 @@ class FakeInstance:
                 **kwargs: Any) -> FakeExecResult:
         environment = dict(environment or {})
         self.execute_calls.append((tuple(commands), environment))
+        if self.exec_results:
+            return self.exec_results.pop(0)
         return FakeExecResult(self.exit_code, self.stdout, self.stderr)
 
 

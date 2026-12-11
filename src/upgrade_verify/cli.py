@@ -10,13 +10,17 @@ Exit codes: ``0`` pass, ``1`` fail, ``2`` tool/usage error.
 
 Increment 2 implemented ``run --dry-run`` (validated plan, no LXD).
 Increment 3 implemented the scaffolding ``clean`` (project instances,
-then the project; ``--force`` force-deletes it). Increment 4 implements
+then the project; ``--force`` force-deletes it). Increment 4 implemented
 the real ``run`` — bootstrap, provision, pipeline execution with
 run-state (``state.json``/``events.jsonl``) and the live checklist —
 and ``status``/``status --watch`` rendering a run's checklist from its
-state/events. The pipeline stops cleanly at the first phase that is not
-implemented yet (verdict ``aborted``, exit code 1) until increments 5–7
-land; ``restore`` and ``compare`` remain stubs exiting ``2``.
+state/events. Increment 5 fills the pipeline through the baseline reboot
+emulation: hooks (all three phases), preconditions (flavour seed, deb822
+sources, packages), baseline (apt update + unattended full-upgrade) and
+reboot emulation. The pipeline still stops cleanly at the first phase
+that is not implemented yet (verdict ``aborted``, exit code 1) until
+increments 6–7 land (snapshot/upgrade/checks/verdict); ``restore`` and
+``compare`` remain stubs exiting ``2``.
 """
 
 from __future__ import annotations
@@ -537,10 +541,11 @@ def _cmd_clean(args: argparse.Namespace) -> int:
 def dispatch(args: argparse.Namespace) -> int:
     """Execute a parsed verb; return the process exit code.
 
-    Increment 4: ``run --dry-run``, the real ``run`` (pipeline with
-    run-state; stops cleanly at the first not-yet-implemented phase),
-    ``status``/``status --watch`` and the scaffolding ``clean`` are
-    implemented. ``restore`` and ``compare`` remain stubs exiting ``2``.
+    Increment 5: ``run --dry-run``, the real ``run`` (pipeline through
+    the baseline reboot emulation; stops cleanly at the first
+    not-yet-implemented phase), ``status``/``status --watch`` and the
+    scaffolding ``clean`` are implemented. ``restore`` and ``compare``
+    remain stubs exiting ``2``.
     """
     if args.verb == "run":
         if args.dry_run:

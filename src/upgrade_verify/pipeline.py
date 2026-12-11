@@ -6,9 +6,13 @@ them. Behaviour is attached per phase id in :data:`_BEHAVIOURS` — a
 phase without an entry is *not implemented* and stops the run cleanly
 with verdict ``aborted`` (upgrade-verify is built incrementally):
 
-* increment 4 (this module): the executor + ``provision`` (REAL: it
-  creates, starts and inspects a container via :mod:`upgrade_verify.lxd`);
-* increment 5: hooks, preconditions, baseline, reboot emulation;
+* increment 4: the executor + ``provision`` (REAL: it creates, starts
+  and inspects a container via :mod:`upgrade_verify.lxd`);
+* increment 5 (this module): the hooks runner (all three hook phases —
+  generic), ``preconditions`` (flavour seed → deb822 sources →
+  packages), ``baseline`` (apt update + unattended full-upgrade) and
+  reboot emulation (stop/start; registered for both reboot phases since
+  it is one generic behaviour);
 * increment 6: snapshots, upgrade (emitting ``substep`` events — see
   :mod:`upgrade_verify.checklist` for the rendering extension point);
 * increment 7: health probe, checks, verdict/result.json.
@@ -38,6 +42,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import manifest as manifest_module
+from . import sources as sources_module
 from . import state as state_module
 from .manifest import Manifest
 
@@ -183,10 +188,393 @@ def _phase_provision(ctx: PhaseContext) -> None:
     ctx.log(f"base codename: {codename}")
 
 
+# ---------------------------------------------------------------------------
+# Shared phase helpers (container access, captured command logs)
+# ---------------------------------------------------------------------------
+
+
+def _require_instance(ctx: PhaseContext) -> Any:
+    """The run's container (from the run state); :class:`PhaseError` when
+    it was never provisioned or has disappeared from the project."""
+    from . import lxd  # lazy: keep this module importable without pylxd
+
+    name = ctx.state.get("instance")
+    if not name:
+        raise PhaseError(
+            "no container was provisioned for this run — cannot execute "
+            "this phase"
+        )
+    try:
+        return lxd.get_instance(ctx.client, name)
+    except lxd.LxdError as exc:
+        raise PhaseError(str(exc)) from exc
+
+
+def _format_command_log(
+    argv: list[str], env: dict[str, str] | None, result: Any
+) -> str:
+    """One captured command as a log-file section (command, env, exit
+    code, stdout, stderr)."""
+    lines = [f"$ {' '.join(argv)}"]
+    if env:
+        lines.append("env: " + " ".join(f"{key}={value}"
+                                        for key, value in sorted(env.items())))
+    lines.append(f"exit code: {result.exit_code}")
+    lines.append("--- stdout ---")
+    lines.append(result.stdout.rstrip() or "(no output)")
+    lines.append("--- stderr ---")
+    lines.append(result.stderr.rstrip() or "(no output)")
+    return "\n".join(lines) + "\n\n"
+
+
+def _run_logged(
+    ctx: PhaseContext,
+    instance: Any,
+    argv: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    log_name: str,
+    fail_message: str,
+) -> Any:
+    """Run ``argv`` in the container, append the capture to the run's
+    ``logs/<log_name>`` and fail the phase on a non-zero exit code
+    (pointing the error message at the log file)."""
+    from . import lxd
+
+    result = lxd.run_command(instance, argv, environment=env)
+    ctx.store.write_log(log_name, _format_command_log(argv, env, result),
+                        append=True)
+    if result.exit_code != 0:
+        raise PhaseError(
+            f"{fail_message} with exit code {result.exit_code} "
+            f"(output in logs/{log_name})"
+        )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Hooks runner (generic: after_provision / after_baseline / after_upgrade)
+# ---------------------------------------------------------------------------
+
+
+def _make_hook_phase(phase: str) -> Callable[[PhaseContext], None]:
+    """Build the behaviour for one hook phase.
+
+    Each hook command runs inside the container as root via
+    ``sh -c``; its exit code and output are captured to
+    ``logs/hooks/<phase>.<n>.log``. An empty command list finishes the
+    phase immediately; a non-zero hook exit code fails the phase with
+    an error that names the failing hook.
+    """
+
+    def _run_hooks(ctx: PhaseContext) -> None:
+        from . import lxd  # lazy: keep this module importable without pylxd
+
+        commands = list(getattr(ctx.manifest.hooks, phase))
+        if not commands:
+            ctx.log(f"no '{phase}' hooks configured — nothing to run")
+            return
+        instance = _require_instance(ctx)
+        ctx.log(f"running {len(commands)} '{phase}' hook(s)")
+        for number, command in enumerate(commands, start=1):
+            argv = ["sh", "-c", command]
+            result = lxd.run_command(instance, argv)
+            log_name = f"hooks/{phase}.{number}.log"
+            ctx.store.write_log(
+                log_name, _format_command_log(argv, None, result))
+            ctx.log(f"'{phase}' hook {number}/{len(commands)}: "
+                    f"exit code {result.exit_code}")
+            if result.exit_code != 0:
+                raise PhaseError(
+                    f"'{phase}' hook {number}/{len(commands)} "
+                    f"({command!r}) failed with exit code "
+                    f"{result.exit_code} (output in logs/{log_name})"
+                )
+        ctx.log(f"'{phase}' hooks completed")
+
+    return _run_hooks
+
+
+# ---------------------------------------------------------------------------
+# Preconditions: flavour seed → sources → packages
+# ---------------------------------------------------------------------------
+
+#: Built-in flavour → seed metapackage mapping (a small table, per the
+#: spec overridable). Short profile ids map to their ``-desktop`` seed;
+#: an id the table does not know is used as the seed package name
+#: verbatim (``flavor: my-seed`` installs ``my-seed``) — that is the
+#: override path for flavours the table does not cover.
+FLAVOR_SEEDS: dict[str, str] = {
+    "ubuntu-desktop": "ubuntu-desktop",
+    "ubuntu-server": "ubuntu-server",
+    "kubuntu": "kubuntu-desktop",
+    "kubuntu-desktop": "kubuntu-desktop",
+    "xubuntu": "xubuntu-desktop",
+    "xubuntu-desktop": "xubuntu-desktop",
+    "lubuntu": "lubuntu-desktop",
+    "lubuntu-desktop": "lubuntu-desktop",
+    "ubuntu-mate": "ubuntu-mate-desktop",
+    "ubuntu-mate-desktop": "ubuntu-mate-desktop",
+    "ubuntu-budgie": "ubuntu-budgie-desktop",
+    "ubuntu-budgie-desktop": "ubuntu-budgie-desktop",
+    "ubuntu-studio": "ubuntustudio-desktop",
+    "ubuntustudio-desktop": "ubuntustudio-desktop",
+    "ubuntu-unity": "ubuntu-unity-desktop",
+    "ubuntu-unity-desktop": "ubuntu-unity-desktop",
+    "ubuntukylin": "ubuntukylin-desktop",
+    "ubuntucinnamon": "ubuntucinnamon-desktop",
+}
+
+
+def flavour_seed(flavor: str,
+                 overrides: dict[str, str] | None = None) -> str:
+    """Resolve a flavour id to its seed metapackage (see FLAVOR_SEEDS)."""
+    mapping = dict(FLAVOR_SEEDS)
+    if overrides:
+        mapping.update(overrides)
+    return mapping.get(flavor, flavor)
+
+
+def _preconditions_flavour(ctx: PhaseContext, instance: Any) -> None:
+    """Install the flavour's seed metapackage (skipped when no flavour)."""
+    flavor = ctx.manifest.flavor
+    if not flavor:
+        return
+    seed = flavour_seed(flavor)
+    ctx.log(f"flavour '{flavor}': installing seed metapackage '{seed}'")
+    env = {"DEBIAN_FRONTEND": "noninteractive"}
+    _run_logged(ctx, instance, ["apt-get", "update"], env=env,
+                log_name="flavour.log",
+                fail_message=f"flavour '{flavor}': apt-get update failed")
+    _run_logged(ctx, instance, ["apt-get", "-y", "install", seed], env=env,
+                log_name="flavour.log",
+                fail_message=f"flavour '{flavor}': installing the seed "
+                             f"metapackage '{seed}' failed")
+    # recorded for the increment-7 'flavour seed preserved' check
+    ctx.update_state(flavor=flavor, flavor_seed=seed)
+    ctx.log(f"flavour seed '{seed}' installed")
+
+
+def _add_ppas(ctx: PhaseContext, instance: Any) -> None:
+    """Add the manifest's PPAs via add-apt-repository (inside the
+    container; it fetches the signing key). Installs software-properties
+    first when the container lacks the tool."""
+    ppas = ctx.manifest.sources.ppas
+    from . import lxd  # lazy: keep this module importable without pylxd
+
+    probe = lxd.run_command(instance, sources_module.ADD_APT_REPOSITORY_PROBE)
+    if probe.exit_code != 0:
+        ctx.log("sources: add-apt-repository is missing — installing "
+                "software-properties-common")
+        env = {"DEBIAN_FRONTEND": "noninteractive"}
+        _run_logged(ctx, instance, ["apt-get", "update"], env=env,
+                    log_name="sources.log",
+                    fail_message="sources: apt-get update failed")
+        _run_logged(ctx, instance, sources_module.SOFTWARE_PROPERTIES_INSTALL,
+                    env=env, log_name="sources.log",
+                    fail_message="sources: installing "
+                                 "software-properties-common failed")
+    for ppa in ppas:
+        ctx.log(f"sources: adding PPA '{ppa}'")
+        _run_logged(ctx, instance, sources_module.ppa_argv(ppa),
+                    log_name="sources.log",
+                    fail_message=f"sources: adding PPA '{ppa}' failed")
+
+
+def _preconditions_sources(ctx: PhaseContext, instance: Any) -> None:
+    """Apply the manifest's sources block and record the effective set.
+
+    The container's deb822 file is snapshotted to ``logs/sources.before.txt``,
+    the requested pockets/components/mirror/PPAs/proxy are applied, the
+    result is read back into ``logs/sources.after.txt`` and the
+    effective pocket/component set is recorded in the run state (for the
+    JSON result). Without any request nothing is written — the read-back
+    still records the stock effective set.
+    """
+    from . import lxd  # lazy: keep this module importable without pylxd
+
+    codename = ctx.state.get("base_codename")
+    if not codename:
+        raise PhaseError("cannot apply sources changes: the base codename "
+                         "is missing from the run state")
+    block = ctx.manifest.sources
+    path = sources_module.APT_SOURCES_PATH
+
+    def read_sources() -> str:
+        result = lxd.run_command(instance, ["cat", path])
+        if result.exit_code != 0:
+            raise PhaseError(
+                f"cannot read {path} in container "
+                f"'{ctx.state['instance']}' (exit code {result.exit_code})"
+            )
+        return result.stdout
+
+    before = read_sources()
+    ctx.store.write_log("sources.before.txt", before)
+    try:
+        stanzas = sources_module.parse_deb822(before)
+        changed = sources_module.transform_sources(stanzas, codename, block)
+    except sources_module.SourcesError as exc:
+        raise PhaseError(
+            f"cannot apply the requested sources changes: {exc}"
+        ) from exc
+
+    if changed:
+        lxd.push_file(instance, path,
+                      sources_module.render_deb822(stanzas))
+        ctx.log(f"sources: rewrote {path} with the requested changes")
+    elif sources_module.has_requests(block):
+        ctx.log("sources: the requested changes are already in effect — "
+                "nothing to write")
+
+    if block.ppas:
+        _add_ppas(ctx, instance)
+    if block.proxy:
+        lxd.push_file(instance, sources_module.APT_PROXY_CONF_PATH,
+                      sources_module.proxy_conf(block.proxy))
+        ctx.log(f"sources: apt proxy configured in "
+                f"{sources_module.APT_PROXY_CONF_PATH}")
+
+    after = read_sources()
+    ctx.store.write_log("sources.after.txt", after)
+    try:
+        effective = sources_module.effective_sets(
+            sources_module.parse_deb822(after), codename)
+    except sources_module.SourcesError as exc:
+        raise PhaseError(
+            f"cannot read back the effective sources: {exc}"
+        ) from exc
+    ctx.update_state(sources={
+        "requested": sources_module.requested_changes(block),
+        "effective": effective,
+    })
+    ctx.log(f"sources: effective pockets {effective['pockets']}, "
+            f"components {effective['components']}")
+
+
+def _preconditions_packages(ctx: PhaseContext, instance: Any) -> None:
+    """Install / remove / hold the manifest's packages (unattended)."""
+    packages = ctx.manifest.packages
+    operations: list[tuple[str, list[str]]] = []
+    if packages.install:
+        operations.append(
+            ("install", ["apt-get", "-y", "install", *packages.install]))
+    if packages.remove:
+        operations.append(
+            ("remove", ["apt-get", "-y", "remove", *packages.remove]))
+    if packages.hold:
+        operations.append(("hold", ["apt-mark", "hold", *packages.hold]))
+    if not operations:
+        return
+    env = {"DEBIAN_FRONTEND": "noninteractive"}
+    ctx.log("packages: apt-get update (refreshing the lists after the "
+            "sources changes)")
+    _run_logged(ctx, instance, ["apt-get", "update"], env=env,
+                log_name="packages.log",
+                fail_message="packages: apt-get update failed")
+    for label, argv in operations:
+        ctx.log(f"packages: {' '.join(argv)}")
+        _run_logged(ctx, instance, argv, env=env, log_name="packages.log",
+                    fail_message=f"packages: '{label}' operation failed")
+    ctx.log("packages operations completed")
+
+
+def _phase_preconditions(ctx: PhaseContext) -> None:
+    """Flavour seed → sources → packages (the spec's fixed order)."""
+    instance = _require_instance(ctx)
+    _preconditions_flavour(ctx, instance)
+    _preconditions_sources(ctx, instance)
+    _preconditions_packages(ctx, instance)
+
+
+# ---------------------------------------------------------------------------
+# Baseline: apt update + unattended full-upgrade
+# ---------------------------------------------------------------------------
+
+
+def _phase_baseline(ctx: PhaseContext) -> None:
+    """Bring the container fully up to date before the upgrade.
+
+    ``apt-get update`` then ``apt-get -y full-upgrade`` with
+    ``DEBIAN_FRONTEND=noninteractive``, both captured to
+    ``logs/baseline.log``; the phase timeout (``timeouts.baseline``)
+    bounds the pair. (This clears do-release-upgrade's
+    upgradable-packages guard; the reboot emulation after it clears the
+    reboot-required one.)
+    """
+    instance = _require_instance(ctx)
+    env = {"DEBIAN_FRONTEND": "noninteractive"}
+    ctx.log("baseline: apt-get update")
+    _run_logged(ctx, instance, ["apt-get", "update"], env=env,
+                log_name="baseline.log",
+                fail_message="baseline apt-get update failed")
+    ctx.log("baseline: apt-get -y full-upgrade (unattended)")
+    _run_logged(ctx, instance, ["apt-get", "-y", "full-upgrade"], env=env,
+                log_name="baseline.log",
+                fail_message="baseline apt-get full-upgrade failed")
+    ctx.log("baseline complete — the system is up to date")
+
+
+# ---------------------------------------------------------------------------
+# Reboot emulation: stop/start the container
+# ---------------------------------------------------------------------------
+
+#: Marker file proving the stop/start cycle cleared ``/run`` (tmpfs):
+#: created before the stop, expected gone after the start — exactly the
+#: mechanism that satisfies do-release-upgrade's reboot-required guard.
+REBOOT_MARKER_PATH = "/run/upgrade-verify-reboot-check"
+
+
+def _phase_reboot(ctx: PhaseContext) -> None:
+    """Reboot emulation: stop, then start the container, then confirm it
+    is Running and ``/run`` was cleared."""
+    from . import lxd  # lazy: keep this module importable without pylxd
+
+    instance = _require_instance(ctx)
+    name = ctx.state["instance"]
+    ctx.log(f"reboot emulation: creating the marker {REBOOT_MARKER_PATH}")
+    _run_logged(ctx, instance, ["touch", REBOOT_MARKER_PATH],
+                log_name="reboot.log",
+                fail_message="reboot emulation: creating the /run marker "
+                             "failed")
+    ctx.log(f"reboot emulation: stopping container '{name}'")
+    lxd.stop_instance(instance)
+    ctx.log(f"reboot emulation: starting container '{name}'")
+    lxd.start_instance(instance)
+    status = lxd.instance_status(instance)
+    if status != "Running":
+        raise PhaseError(
+            f"reboot emulation: container '{name}' did not return to "
+            f"Running after the stop/start cycle (status: {status})"
+        )
+    ctx.log(f"reboot emulation: container '{name}' is running — "
+            "checking /run was cleared")
+    argv = ["test", "!", "-e", REBOOT_MARKER_PATH]
+    result = lxd.run_command(instance, argv)
+    ctx.store.write_log(
+        "reboot.log", _format_command_log(argv, None, result), append=True)
+    if result.exit_code != 0:
+        raise PhaseError(
+            "reboot emulation: /run was not cleared by the stop/start "
+            f"cycle ({REBOOT_MARKER_PATH} still exists) — the container "
+            "was not actually restarted"
+        )
+    ctx.log("reboot emulation complete — /run cleared")
+
+
 #: Phase id -> behaviour. Phases without an entry stop the run cleanly
 #: (verdict ``aborted``) until their increment registers them here.
 _BEHAVIOURS: dict[str, Callable[[PhaseContext], None]] = {
     "provision": _phase_provision,
+    "hooks_after_provision": _make_hook_phase("after_provision"),
+    "preconditions": _phase_preconditions,
+    "baseline": _phase_baseline,
+    "reboot_baseline": _phase_reboot,
+    "hooks_after_baseline": _make_hook_phase("after_baseline"),
+    # Generic behaviours already registered for their phases: they are
+    # unreachable until the snapshot/upgrade phases land (increment 6).
+    "hooks_after_upgrade": _make_hook_phase("after_upgrade"),
+    "reboot_post_upgrade": _phase_reboot,
 }
 
 

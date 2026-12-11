@@ -17,6 +17,13 @@ membership). The default ``pytest -q`` run deselects them.
   ``aborted``); separate ``status`` / ``status --watch`` invocations
   render the run from its state.json/events.jsonl — the watch runs
   concurrently with the run process.
+* ``test_run_preconditions_baseline_and_reboot`` (increment 5): a real
+  ``run`` walks the implemented phases — after_provision hooks, a
+  deb822 sources change with effective-set read-back, package
+  install+hold, the unattended baseline (apt update + full-upgrade,
+  may download packages) and the stop/start reboot emulation — then
+  aborts cleanly at the snapshot phase; the container is left in a
+  clean apt state with /run cleared.
 """
 
 from __future__ import annotations
@@ -171,9 +178,12 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         assert run_dir.name.startswith("noble-lts-")
 
         # -- a second process watches the live run ----------------------
+        # (the run now walks the implemented phases through a REAL
+        # baseline — apt update + full-upgrade — so the watch must be
+        # prepared to follow it for minutes)
         watch = subprocess.run(
             _cli_argv("status", "--watch", "--dir", str(testing_dir)),
-            capture_output=True, text=True, timeout=240,
+            capture_output=True, text=True, timeout=1500,
         )
         assert watch.returncode == 0, watch.stderr
         watch_out = watch.stdout
@@ -184,14 +194,14 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         assert "verdict: aborted" in watch_out
 
         # -- the run finished with the clean, self-reported abort -------
-        run_rc = run_proc.wait(timeout=120)
+        run_rc = run_proc.wait(timeout=1500)
         run_out, run_err = run_proc.communicate()
         assert run_rc == cli.EXIT_FAIL
         assert "[✓]  1/14  provision container (image: ubuntu:24.04)" \
             in run_out
         assert "done" in run_out
         assert "base codename: noble" in run_out
-        assert "aborted at phase 'hooks_after_provision'" in run_err
+        assert "aborted at phase 'snapshot_pre_upgrade'" in run_err
         assert "not implemented" in run_err
         assert "expected at the current stage" in run_err
 
@@ -206,13 +216,21 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         assert state["pool"] == POOL
         assert state["project"] == project
         assert state["manifest"]["sha256"]
+        # the bare manifest's sources are untouched, but the effective
+        # set is still read back and recorded
+        assert state["sources"]["effective"]["pockets"] == [
+            "backports", "release", "security", "updates",
+        ]
         statuses = {p["id"]: p["status"] for p in state["phases"]}
-        assert statuses["provision"] == "done"
-        assert statuses["hooks_after_provision"] == "failed"
+        for implemented in ("provision", "hooks_after_provision",
+                            "preconditions", "baseline", "reboot_baseline",
+                            "hooks_after_baseline"):
+            assert statuses[implemented] == "done", implemented
+        assert statuses["snapshot_pre_upgrade"] == "failed"
         assert statuses["upgrade"] == "skipped"
-        assert sum(1 for s in statuses.values() if s == "skipped") == 12
+        assert sum(1 for s in statuses.values() if s == "skipped") == 7
         failed_entry = next(p for p in state["phases"]
-                            if p["id"] == "hooks_after_provision")
+                            if p["id"] == "snapshot_pre_upgrade")
         assert "not implemented" in failed_entry["error"]
         assert (run_dir / "logs").is_dir()
 
@@ -224,11 +242,12 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         assert events[-1]["type"] == "run"
         assert events[-1]["verdict"] == "aborted"
         phase_events = [e for e in events if e["type"] == "phase"]
-        assert [e["status"] for e in phase_events] == [
-            "running", "done",           # provision
-            "running", "failed",         # after_provision hooks
-            *["skipped"] * 12,           # the rest
-        ]
+        assert [e["status"] for e in phase_events[:12]] == \
+            ["running", "done"] * 6                 # the implemented phases
+        assert [e["status"] for e in phase_events[12:14]] == \
+            ["running", "failed"]                   # snapshot (not implemented)
+        assert [e["status"] for e in phase_events[14:]] == \
+            ["skipped"] * 7                         # the rest
 
         # -- the container really exists and runs in the temp project ---
         instances = lxd.project_instances(tool_client)
@@ -246,6 +265,160 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         assert "[✓]  1/14  provision container (image: ubuntu:24.04)" \
             in status.stdout
         assert "verdict: aborted" in status.stdout
+    finally:
+        # self-cleaning safety net for any failure above
+        if lxd.project_exists(tool_client, project):
+            lxd.delete_project(tool_client, project, force=True)
+
+    after = sorted(p.name for p in host_client.projects.all())
+    assert after == before, "host must be left exactly as found"
+
+
+@pytest.mark.smoke
+def test_run_preconditions_baseline_and_reboot(tmp_path, monkeypatch):
+    """Increment 5 end-to-end against real LXD.
+
+    ``run`` (subprocess) provisions ubuntu:24.04 in a unique temp
+    project on the zfs pool, runs a no-op after_provision hook (which
+    also drops a marker into /run), disables the backports pocket in
+    the container's deb822 sources, installs and holds a package, runs
+    the unattended baseline (apt update + apt full-upgrade — this may
+    download packages), performs the stop/start reboot emulation, runs
+    an after_baseline hook, and then aborts cleanly at the snapshot
+    phase (not implemented until increment 6). The run's state must be
+    coherent, the logs complete, the container in a clean apt state
+    with /run cleared by the reboot.
+    """
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv(config.POOL_ENV_VAR, POOL)
+    project = f"uv-smoke-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+    testing_dir = tmp_path / "testing"
+    testing_dir.mkdir()
+    (testing_dir / "upgrade-test.yaml").write_text(
+        f"lxd:\n"
+        f"  project: {project}\n"
+        'image: "ubuntu:24.04"\n'
+        "upgrade:\n"
+        "  kind: lts\n"
+        "  upgrader: published\n"
+        "hooks:\n"
+        "  after_provision:\n"
+        "    - \"echo provision-hook-ok; touch /run/uv-smoke-hook-marker\"\n"
+        "  after_baseline:\n"
+        "    - \"echo baseline-hook-ok\"\n"
+        "sources:\n"
+        "  pockets:\n"
+        "    disable: [backports]\n"
+        "packages:\n"
+        "  install: [sl]\n"
+        "  hold: [sl]\n",
+        encoding="utf-8",
+    )
+
+    host_client = lxd.connect()
+    before = sorted(p.name for p in host_client.projects.all())
+    tool_client = lxd.connect(project=project)
+
+    try:
+        # -- the run, as its own process (baseline may download) -----
+        run = subprocess.run(
+            _cli_argv("run", "--dir", str(testing_dir)),
+            capture_output=True, text=True, timeout=1500,
+        )
+        assert run.returncode == cli.EXIT_FAIL  # aborted, not failed
+        assert "aborted at phase 'snapshot_pre_upgrade'" in run.stderr
+        assert "not implemented" in run.stderr
+        # the implemented phases all completed on the live checklist
+        assert "[✓]  1/14  provision container (image: ubuntu:24.04)" \
+            in run.stdout
+        assert "[✓]  2/14  after_provision hooks (1 command)" in run.stdout
+        assert "[✓]  3/14  preconditions (flavour seed, sources, " \
+            "packages)" in run.stdout
+        assert "[✓]  4/14  baseline (apt update && apt full-upgrade)" \
+            in run.stdout
+        assert "[✓]  5/14  reboot emulation (container stop/start)" \
+            in run.stdout
+        assert "[✓]  6/14  after_baseline hooks (1 command)" in run.stdout
+        assert "base codename: noble" in run.stdout
+
+        # -- coherent run state ----------------------------------------
+        runs = sorted(p for p in (testing_dir / "runs").iterdir())
+        assert len(runs) == 1
+        run_dir = runs[0]
+        assert run_dir.name.startswith("noble-lts-")
+        state = json.loads((run_dir / "state.json").read_text())
+        assert state["run_id"] == run_dir.name
+        assert state["verdict"] == "aborted"
+        assert state["finished_at"]
+        assert state["base_codename"] == "noble"
+        assert state["instance"].startswith("uv-")
+        # requested + effective sources sets recorded for the result JSON
+        assert state["sources"]["requested"]["pockets"]["disable"] \
+            == ["backports"]
+        assert state["sources"]["effective"]["pockets"] \
+            == ["release", "security", "updates"]
+        assert state["sources"]["effective"]["components"] == [
+            "main", "multiverse", "restricted", "universe",
+        ]
+        statuses = {p["id"]: p["status"] for p in state["phases"]}
+        for implemented in ("provision", "hooks_after_provision",
+                            "preconditions", "baseline", "reboot_baseline",
+                            "hooks_after_baseline"):
+            assert statuses[implemented] == "done", implemented
+        assert statuses["snapshot_pre_upgrade"] == "failed"
+        assert "not implemented" in next(
+            p["error"] for p in state["phases"]
+            if p["id"] == "snapshot_pre_upgrade")
+        assert sum(1 for s in statuses.values() if s == "skipped") == 7
+
+        events = [json.loads(line) for line in
+                  (run_dir / "events.jsonl").read_text().splitlines()]
+        assert events[-1] == {"ts": events[-1]["ts"], "type": "run",
+                              "status": "finished", "verdict": "aborted"}
+
+        # -- per-phase logs ---------------------------------------------
+        logs = run_dir / "logs"
+        hook1 = (logs / "hooks" / "after_provision.1.log").read_text()
+        assert "provision-hook-ok" in hook1
+        assert "exit code: 0" in hook1
+        assert "baseline-hook-ok" in \
+            (logs / "hooks" / "after_baseline.1.log").read_text()
+        sources_before = (logs / "sources.before.txt").read_text()
+        sources_after = (logs / "sources.after.txt").read_text()
+        assert "noble-backports" in sources_before
+        assert "noble-backports" not in sources_after
+        assert "noble-security" in sources_after  # untouched stanza intact
+        packages_log = (logs / "packages.log").read_text()
+        assert "$ apt-get -y install sl" in packages_log
+        assert "$ apt-mark hold sl" in packages_log
+        baseline_log = (logs / "baseline.log").read_text()
+        assert "$ apt-get update" in baseline_log
+        assert "$ apt-get -y full-upgrade" in baseline_log
+        assert baseline_log.count("exit code: 0") == 2
+        assert (logs / "reboot.log").is_file()
+
+        # -- the container really is in the expected state -------------
+        instances = lxd.project_instances(tool_client)
+        assert len(instances) == 1
+        instance = instances[0]
+        assert instance.name == state["instance"]
+        assert lxd.instance_status(instance) == "Running"
+
+        def in_container(command: str) -> lxd.CommandResult:
+            return lxd.run_command(instance, ["sh", "-c", command])
+
+        # the hook's /run marker was cleared by the reboot emulation
+        assert in_container("test ! -e /run/uv-smoke-hook-marker"
+                            ).exit_code == 0
+        # the requested package is installed and held (a held package's
+        # want-flag is 'hold', so dpkg-query reports 'hold ok installed')
+        assert in_container("dpkg-query -W -f='${Status}' sl"
+                            ).stdout.strip() == "hold ok installed"
+        assert in_container("apt-mark showhold").stdout.strip() == "sl"
+        # clean apt/dpkg state after the baseline
+        assert in_container("dpkg --audit").stdout.strip() == ""
+        assert in_container("apt-get check").exit_code == 0
     finally:
         # self-cleaning safety net for any failure above
         if lxd.project_exists(tool_client, project):
