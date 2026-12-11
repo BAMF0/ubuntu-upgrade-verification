@@ -18,9 +18,6 @@ from tests.conftest import (
 
 VERBS = ["run", "status", "restore", "compare", "clean"]
 GLOBAL_FLAGS = ["--dir", "--manifest", "--pool"]
-#: Verbs that are still not-implemented stubs (clean landed in inc. 3;
-#: run and status landed in inc. 4; compare landed in inc. 7).
-STUB_VERBS = ["restore"]
 
 
 class TestHelp:
@@ -49,13 +46,23 @@ class TestHelp:
         assert "--watch" in out
         assert "RUN" in out
 
+    def test_restore_help_lists_the_snapshot_selector_and_run_argument(
+        self, capsys
+    ):
+        assert cli.main(["restore", "--help"]) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "{pre,post}" in out
+        assert "RUN" in out
+
+    def test_clean_help_lists_all_force_dry_run_and_run_argument(self, capsys):
+        assert cli.main(["clean", "--help"]) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        for flag in ("--all", "--force", "--dry-run"):
+            assert flag in out
+        assert "RUN" in out
+
 
 class TestExitCodes:
-    @pytest.mark.parametrize("verb", STUB_VERBS)
-    def test_stub_verbs_exit_two(self, verb, capsys):
-        assert cli.main([verb]) == cli.EXIT_ERROR
-        assert "not implemented" in capsys.readouterr().err
-
     def test_missing_verb_is_usage_error(self, capsys):
         assert cli.main([]) == cli.EXIT_ERROR
         assert "required" in capsys.readouterr().err
@@ -66,6 +73,14 @@ class TestExitCodes:
 
     def test_unknown_flag_is_usage_error(self, capsys):
         assert cli.main(["run", "--bogus"]) == cli.EXIT_ERROR
+
+    def test_restore_requires_the_snapshot_selector(self, capsys):
+        assert cli.main(["restore"]) == cli.EXIT_ERROR
+        assert "required" in capsys.readouterr().err
+
+    def test_restore_rejects_an_unknown_selector(self, capsys):
+        assert cli.main(["restore", "sideways"]) == cli.EXIT_ERROR
+        assert "invalid choice" in capsys.readouterr().err
 
 
 class TestParsing:
@@ -233,7 +248,12 @@ class TestRunDryRun:
 
 
 class TestCleanVerb:
-    """Unit tests for the scaffolding clean (fake LXD, never a socket)."""
+    """Unit tests for the complete clean (fake LXD, never a socket).
+
+    Increment 8: bare ``clean`` is run-scoped (default: the newest
+    run), ``--all``/``--force`` tear the whole tool project down, and
+    ``--dry-run`` lists without removing.
+    """
 
     def _fake_connect(self, monkeypatch, tmp_path, tool_client, host):
         """Route lxd.connect() to fakes: project-scoped -> tool, no
@@ -249,7 +269,43 @@ class TestCleanVerb:
 
         monkeypatch.setattr(lxd, "connect", connect)
 
-    def test_clean_reports_and_removes_the_project(
+    def _cleanable_run(self, testing_dir, name="noble-lts-2026-12-11T09-45-00",
+                       *, project="uv-tests", instance="uv-run01"):
+        """A finished run whose state records a container + snapshots."""
+        from upgrade_verify import state as run_state
+
+        run_dir = testing_dir / "runs" / name
+        run_dir.mkdir(parents=True)
+        run_state.write_state(run_dir, {
+            "schema_version": 1,
+            "run_id": name,
+            "project": project,
+            "pool": "workshop",
+            "instance": instance,
+            "started_at": "2026-12-11T09:45:13+00:00",
+            "finished_at": "2026-12-11T09:59:00+00:00",
+            "current_phase": "verdict",
+            "phases": [],
+            "verdict": "pass",
+            "snapshots": {
+                "pre": {"name": "pre-upgrade",
+                        "created_at": "2026-12-11T09:50:00+00:00"},
+                "post": {"name": "post-upgrade",
+                         "created_at": "2026-12-11T09:55:00+00:00"},
+            },
+        })
+        return run_dir
+
+    def _run_container(self, tool, name="uv-run01", *, running=True,
+                       snapshots=("pre-upgrade", "post-upgrade")):
+        instance = tool.add_instance(
+            name, status="Running" if running else "Stopped")
+        instance.snapshot_names = list(snapshots)
+        return instance
+
+    # -- project scope: --all / --force ---------------------------------
+
+    def test_clean_all_reports_and_removes_the_project(
         self, tmp_path, manifest_dir, capsys, monkeypatch
     ):
         # manifest_dir's manifest declares lxd.project: uv-tests
@@ -258,10 +314,11 @@ class TestCleanVerb:
         scratch = tool.add_instance("scratch-1", status="Running")
         self._fake_connect(monkeypatch, tmp_path, tool,
                            fake_lxd.host_client())
-        assert cli.main(["clean", "--dir", str(manifest_dir)]) == cli.EXIT_PASS
+        assert cli.main(["clean", "--all", "--dir", str(manifest_dir)]) == \
+            cli.EXIT_PASS
         out = capsys.readouterr().out
         assert "cleaning LXD project 'uv-tests'" in out
-        assert "- scratch-1 (Running)" in out
+        assert "- container 'scratch-1' (Running)" in out
         # the running instance was stopped, then deleted with the project
         assert ("stop", 30, True, True) in scratch.calls
         assert ("delete", True) in scratch.calls
@@ -269,24 +326,26 @@ class TestCleanVerb:
         assert "uv-tests" not in tool.projects.projects
         assert "project 'uv-tests' deleted." in out
 
-    def test_clean_is_idempotent_when_the_project_is_absent(
+    def test_clean_all_is_idempotent_when_the_project_is_absent(
         self, tmp_path, manifest_dir, capsys, monkeypatch
     ):
         tool = fake_lxd.FakeClient(project="uv-tests")
         self._fake_connect(monkeypatch, tmp_path, tool,
                            fake_lxd.host_client())
-        assert cli.main(["clean", "--dir", str(manifest_dir)]) == cli.EXIT_PASS
+        assert cli.main(["clean", "--all", "--dir", str(manifest_dir)]) == \
+            cli.EXIT_PASS
         out = capsys.readouterr().out
         assert "cleaning LXD project 'uv-tests'" in out
         assert "project is absent — nothing to clean." in out
 
-    def test_clean_without_manifest_uses_the_default_project(
+    def test_clean_all_without_manifest_uses_the_default_project(
         self, tmp_path, capsys, monkeypatch
     ):
         tool = fake_lxd.FakeClient(project="upgrade-verifications")
         self._fake_connect(monkeypatch, tmp_path, tool,
                            fake_lxd.host_client())
-        assert cli.main(["clean", "--dir", str(tmp_path)]) == cli.EXIT_PASS
+        assert cli.main(["clean", "--all", "--dir", str(tmp_path)]) == \
+            cli.EXIT_PASS
         out = capsys.readouterr().out
         assert "cleaning LXD project 'upgrade-verifications'" in out
         assert "no manifest found" in out
@@ -307,26 +366,83 @@ class TestCleanVerb:
         # the raw force path never stopped/deleted instances itself
         assert ("delete", True) not in scratch.calls
 
+    def test_clean_all_dry_run_changes_nothing(
+        self, tmp_path, manifest_dir, capsys, monkeypatch
+    ):
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        scratch = self._run_container(tool, "scratch-1")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(
+            ["clean", "--all", "--dry-run", "--dir", str(manifest_dir)]
+        ) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "would remove (1):" in out
+        assert "- container 'scratch-1' (Running) with snapshots: " \
+            "pre-upgrade, post-upgrade" in out
+        assert "dry run — nothing is removed." in out
+        assert "would be deleted afterwards" in out
+        # nothing was actually removed
+        assert tool.instances_map == {"scratch-1": scratch}
+        assert "uv-tests" in tool.projects.projects
+        assert scratch.calls == [("state",)]  # only the status read
+
+    def test_clean_force_dry_run_lists_the_force_deletion(
+        self, tmp_path, manifest_dir, capsys, monkeypatch
+    ):
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        self._run_container(tool, "scratch-1")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(
+            ["clean", "--force", "--dry-run", "--dir", str(manifest_dir)]
+        ) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "would be force-deleted" in out
+        assert tool.force_deletes == []
+        assert tool.instances_map
+
     def test_clean_pool_labels_reflect_true_provenance(
         self, tmp_path, manifest_dir, capsys, monkeypatch
     ):
         tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
         self._fake_connect(monkeypatch, tmp_path, tool,
                            fake_lxd.host_client())
         monkeypatch.setenv(config.POOL_ENV_VAR, "from-env")
-        assert cli.main(["clean", "--dir", str(manifest_dir)]) == cli.EXIT_PASS
+        assert cli.main(["clean", "--all", "--dir", str(manifest_dir)]) == \
+            cli.EXIT_PASS
         out = capsys.readouterr().out
         assert "LXD pool: from-env " \
                "(from $UPV_POOL environment variable)" in out
+
+    def test_clean_pool_line_needs_no_project_absence_prefix(
+        self, tmp_path, manifest_dir, capsys, monkeypatch
+    ):
+        # increment 3 review follow-up: the pool provenance line is
+        # printed with the resources that exist — not when the project
+        # is absent
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        monkeypatch.setenv(config.POOL_ENV_VAR, "from-env")
+        assert cli.main(["clean", "--all", "--dir", str(manifest_dir)]) == \
+            cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "LXD pool" not in out
 
     def test_clean_host_default_pool_provenance(
         self, tmp_path, manifest_dir, capsys, monkeypatch
     ):
         tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
         self._fake_connect(monkeypatch, tmp_path, tool,
                            fake_lxd.host_client())
         monkeypatch.delenv(config.POOL_ENV_VAR, raising=False)
-        assert cli.main(["clean", "--dir", str(manifest_dir)]) == cli.EXIT_PASS
+        assert cli.main(["clean", "--all", "--dir", str(manifest_dir)]) == \
+            cli.EXIT_PASS
         out = capsys.readouterr().out
         assert "LXD pool: default (from host default" in out
 
@@ -339,7 +455,8 @@ class TestCleanVerb:
             raise lxd.LxdError("cannot connect to LXD at /nope: boom")
 
         monkeypatch.setattr(lxd, "connect", connect)
-        assert cli.main(["clean", "--dir", str(manifest_dir)]) == cli.EXIT_ERROR
+        assert cli.main(["clean", "--all", "--dir", str(manifest_dir)]) == \
+            cli.EXIT_ERROR
         assert "cannot connect to LXD" in capsys.readouterr().err
 
     def test_clean_invalid_manifest_exits_two(
@@ -349,8 +466,218 @@ class TestCleanVerb:
         tool = fake_lxd.FakeClient(project="uv-tests")
         self._fake_connect(monkeypatch, tmp_path, tool,
                            fake_lxd.host_client())
-        assert cli.main(["clean", "--dir", str(tmp_path)]) == cli.EXIT_ERROR
+        assert cli.main(["clean", "--all", "--dir", str(tmp_path)]) == \
+            cli.EXIT_ERROR
         assert "invalid manifest" in capsys.readouterr().err
+
+    # -- flag conflicts ---------------------------------------------------
+
+    def test_clean_all_with_run_argument_is_rejected(
+        self, tmp_path, manifest_dir, capsys, monkeypatch
+    ):
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(
+            ["clean", "--all", "--dir", str(manifest_dir), "some-run"]
+        ) == cli.EXIT_ERROR
+        assert "cannot be combined with a RUN argument" \
+            in capsys.readouterr().err
+
+    def test_clean_force_with_run_argument_is_rejected(
+        self, tmp_path, manifest_dir, capsys, monkeypatch
+    ):
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(
+            ["clean", "--force", "--dir", str(manifest_dir), "some-run"]
+        ) == cli.EXIT_ERROR
+        assert "cannot be combined with a RUN argument" \
+            in capsys.readouterr().err
+
+    # -- run scope (the default) ------------------------------------------
+
+    def test_clean_removes_the_newest_run_container_and_the_empty_project(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        self._cleanable_run(testing_dir, "noble-lts-2026-12-11T09-45-00",
+                            instance="uv-old")
+        self._cleanable_run(testing_dir, "noble-devel-2026-12-11T10-30-00",
+                            instance="uv-new")
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        container = self._run_container(tool, "uv-new")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        # no RUN argument: the NEWEST run is the target
+        assert cli.main(["clean", "--dir", str(testing_dir)]) == \
+            cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "cleaning run noble-devel-2026-12-11T10-30-00 " \
+            "(LXD project 'uv-tests')" in out
+        assert "removing container 'uv-new' (Running) with snapshots: " \
+            "pre-upgrade, post-upgrade" in out
+        assert ("stop", 30, True, True) in container.calls
+        assert ("delete", True) in container.calls
+        assert tool.instances_map == {}
+        assert "deleting the now-empty project 'uv-tests'" in out
+        assert "project 'uv-tests' deleted." in out
+
+    def test_clean_run_argument_targets_that_run(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        self._cleanable_run(testing_dir, "noble-lts-2026-12-11T09-45-00",
+                            instance="uv-old")
+        self._cleanable_run(testing_dir, "noble-devel-2026-12-11T10-30-00",
+                            instance="uv-new")
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        old = self._run_container(tool, "uv-old")
+        new = self._run_container(tool, "uv-new")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["clean", "--dir", str(testing_dir), "noble-lts"]) \
+            == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "cleaning run noble-lts-2026-12-11T09-45-00" in out
+        assert ("delete", True) in old.calls
+        assert ("delete", True) not in new.calls
+        # the newer run's container keeps the project alive
+        assert "still contains 1 instance(s): uv-new — kept" in out
+        assert "uv-tests" in tool.projects.projects
+
+    def test_clean_run_keeps_the_project_when_other_instances_remain(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        self._cleanable_run(testing_dir, instance="uv-run01")
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        self._run_container(tool, "uv-run01")
+        tool.add_instance("orphan-1")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["clean", "--dir", str(testing_dir)]) == \
+            cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "container 'uv-run01' removed" in out
+        assert "still contains 1 instance(s): orphan-1 — kept" in out
+        assert "uv-tests" in tool.projects.projects
+
+    def test_clean_run_is_idempotent_when_the_container_is_gone(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        run_dir = self._cleanable_run(testing_dir, instance="uv-run01")
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["clean", "--dir", str(testing_dir)]) == \
+            cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "container 'uv-run01' is already gone" in out
+        # the (now empty) project is still torn down
+        assert "project 'uv-tests' deleted." in out
+        # and the run's artifacts on disk are untouched
+        assert run_dir.joinpath("state.json").is_file()
+
+    def test_clean_run_is_idempotent_when_the_project_is_absent(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        self._cleanable_run(testing_dir, instance="uv-run01")
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["clean", "--dir", str(testing_dir)]) == \
+            cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "cleaning run noble-lts-2026-12-11T09-45-00" in out
+        assert "project is absent — nothing to clean." in out
+
+    def test_clean_run_dry_run_changes_nothing(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        self._cleanable_run(testing_dir, instance="uv-run01")
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        container = self._run_container(tool, "uv-run01")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["clean", "--dry-run", "--dir", str(testing_dir)]) \
+            == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "dry run — would remove:" in out
+        assert "- container 'uv-run01' (Running) with snapshots: " \
+            "pre-upgrade, post-upgrade" in out
+        assert "project 'uv-tests' would be deleted (empty afterwards)" \
+            in out
+        assert "dry run — nothing is removed." in out
+        assert tool.instances_map == {"uv-run01": container}
+        assert "uv-tests" in tool.projects.projects
+        assert container.calls == [("state",)]
+
+    def test_clean_run_dry_run_keeps_the_project_verdict_honest(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        self._cleanable_run(testing_dir, instance="uv-run01")
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        self._run_container(tool, "uv-run01")
+        tool.add_instance("orphan-1")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["clean", "--dry-run", "--dir", str(testing_dir)]) \
+            == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "still contains 1 instance(s): orphan-1 — kept" in out
+        assert "would be deleted" not in out
+
+    def test_clean_without_runs_hints_at_all(
+        self, tmp_path, manifest_dir, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "empty-testing"
+        testing_dir.mkdir()
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["clean", "--dir", str(testing_dir)]) == \
+            cli.EXIT_ERROR
+        err = capsys.readouterr().err
+        assert "no runs found" in err
+        assert "clean --all" in err
+
+    def test_clean_run_without_a_recorded_project_exits_two(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        from upgrade_verify import state as run_state
+
+        testing_dir = tmp_path / "testing"
+        run_dir = testing_dir / "runs" / "noble-lts-2026-12-11T09-45-00"
+        run_dir.mkdir(parents=True)
+        run_state.write_state(run_dir, {
+            "run_id": run_dir.name, "instance": "uv-x",
+            "finished_at": "2026-12-11T09:59:00+00:00", "phases": [],
+        })
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["clean", "--dir", str(testing_dir)]) == \
+            cli.EXIT_ERROR
+        assert "records no LXD project" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
@@ -931,3 +1258,382 @@ class TestCompareVerb:
         assert cli.main(["compare", "--dir", str(testing_dir)]) == \
             cli.EXIT_ERROR
         assert "no runs found" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# restore: switch a run's container to its recorded pre/post snapshot
+# ---------------------------------------------------------------------------
+
+
+def fabricate_restorable_run(
+    testing_dir: Path,
+    name: str = "noble-lts-2026-12-11T09-45-00",
+    *,
+    project: str = "uv-tests",
+    instance: str | None = "uv-run01",
+    snapshots: dict | None = None,
+    finished: bool = True,
+) -> Path:
+    """A finished run whose state records a container and both
+    snapshots (the restore verb's inputs)."""
+    from upgrade_verify import state as run_state
+
+    run_dir = testing_dir / "runs" / name
+    run_dir.mkdir(parents=True)
+    if snapshots is None:
+        snapshots = {
+            "pre": {"name": "pre-upgrade",
+                    "created_at": "2026-12-11T09:50:00+00:00"},
+            "post": {"name": "post-upgrade",
+                     "created_at": "2026-12-11T09:55:00+00:00"},
+        }
+    run_state.write_state(run_dir, {
+        "schema_version": 1,
+        "run_id": name,
+        "project": project,
+        "pool": "workshop",
+        "instance": instance,
+        "started_at": "2026-12-11T09:45:13+00:00",
+        "finished_at": "2026-12-11T09:59:00+00:00" if finished else None,
+        "current_phase": "verdict",
+        "phases": [],
+        "verdict": "pass" if finished else None,
+        "snapshots": snapshots,
+    })
+    return run_dir
+
+
+class TestRestoreVerb:
+    """restore {pre|post} against fabricated runs + fake LXD."""
+
+    def _fake_connect(self, monkeypatch, tmp_path, tool_client):
+        from upgrade_verify import lxd
+
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+        monkeypatch.setattr(
+            lxd, "connect",
+            lambda endpoint=None, project=None: tool_client)
+
+    def _container(self, tool, name="uv-run01", *, running=True,
+                   snapshots=("pre-upgrade", "post-upgrade"),
+                   restore_errors=None):
+        instance = tool.add_instance(
+            name, status="Running" if running else "Stopped",
+            restore_errors=restore_errors)
+        instance.snapshot_names = list(snapshots)
+        return instance
+
+    def test_restore_pre_switches_to_the_pre_upgrade_snapshot(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        run_dir = fabricate_restorable_run(testing_dir)
+        before = (run_dir / "state.json").read_bytes()
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        container = self._container(tool)
+        self._fake_connect(monkeypatch, tmp_path, tool)
+        assert cli.main(["restore", "pre", "--dir", str(testing_dir)]) == \
+            cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "restored container 'uv-run01' to snapshot 'pre-upgrade' " \
+            "(pre-upgrade, run noble-lts-2026-12-11T09-45-00)" in out
+        assert ("restore", "pre-upgrade", True) in container.calls
+        assert "LXD restarted it" in out  # the container was Running
+        # non-destructive: the run's state is untouched
+        assert (run_dir / "state.json").read_bytes() == before
+
+    def test_restore_post_uses_the_post_upgrade_snapshot(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        fabricate_restorable_run(testing_dir)
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        container = self._container(tool)
+        self._fake_connect(monkeypatch, tmp_path, tool)
+        assert cli.main(["restore", "post", "--dir", str(testing_dir)]) == \
+            cli.EXIT_PASS
+        assert ("restore", "post-upgrade", True) in container.calls
+        out = capsys.readouterr().out
+        assert "to snapshot 'post-upgrade' (post-upgrade" in out
+
+    def test_restore_of_a_stopped_container_prints_no_restart_note(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        fabricate_restorable_run(testing_dir)
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        self._container(tool, running=False)
+        self._fake_connect(monkeypatch, tmp_path, tool)
+        assert cli.main(["restore", "pre", "--dir", str(testing_dir)]) == \
+            cli.EXIT_PASS
+        assert "restarted" not in capsys.readouterr().out
+
+    def test_restore_defaults_to_the_newest_run(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        fabricate_restorable_run(testing_dir, "noble-lts-2026-12-11T09-45-00",
+                                 instance="uv-old")
+        fabricate_restorable_run(testing_dir, "noble-devel-2026-12-11T10-30-00",
+                                 instance="uv-new")
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        old = self._container(tool, "uv-old")
+        new = self._container(tool, "uv-new")
+        self._fake_connect(monkeypatch, tmp_path, tool)
+        assert cli.main(["restore", "pre", "--dir", str(testing_dir)]) == \
+            cli.EXIT_PASS
+        assert ("restore", "pre-upgrade", True) in new.calls
+        assert ("restore", "pre-upgrade", True) not in old.calls
+
+    def test_restore_run_argument_selects_by_prefix(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        fabricate_restorable_run(testing_dir, "noble-lts-2026-12-11T09-45-00",
+                                 instance="uv-old")
+        fabricate_restorable_run(testing_dir, "noble-devel-2026-12-11T10-30-00",
+                                 instance="uv-new")
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        old = self._container(tool, "uv-old")
+        self._container(tool, "uv-new")
+        self._fake_connect(monkeypatch, tmp_path, tool)
+        assert cli.main(
+            ["restore", "pre", "--dir", str(testing_dir), "noble-lts"]
+        ) == cli.EXIT_PASS
+        assert ("restore", "pre-upgrade", True) in old.calls
+        out = capsys.readouterr().out
+        assert "run noble-lts-2026-12-11T09-45-00" in out
+
+    def test_restore_refuses_while_the_run_is_in_flight(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        from upgrade_verify import lxd
+
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        fabricate_restorable_run(testing_dir, finished=False)
+        # the refusal must happen before any LXD contact at all
+        def connect(endpoint=None, project=None):
+            raise AssertionError("connect must not be called")
+
+        monkeypatch.setattr(lxd, "connect", connect)
+        assert cli.main(["restore", "pre", "--dir", str(testing_dir)]) == \
+            cli.EXIT_ERROR
+        err = capsys.readouterr().err
+        assert "still in flight" in err
+        assert "wait for it to finish" in err
+
+    def test_restore_rejects_a_run_without_that_snapshot(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        # the run failed between the two snapshots: only 'pre' exists
+        fabricate_restorable_run(testing_dir, snapshots={
+            "pre": {"name": "pre-upgrade",
+                    "created_at": "2026-12-11T09:50:00+00:00"},
+        })
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        self._container(tool, snapshots=("pre-upgrade",))
+        self._fake_connect(monkeypatch, tmp_path, tool)
+        assert cli.main(["restore", "post", "--dir", str(testing_dir)]) == \
+            cli.EXIT_ERROR
+        err = capsys.readouterr().err
+        assert "records no post-upgrade snapshot" in err
+        assert "snapshot phase never completed" in err
+
+    def test_restore_rejects_a_run_without_a_container(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        fabricate_restorable_run(testing_dir, instance=None)
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        self._fake_connect(monkeypatch, tmp_path, tool)
+        assert cli.main(["restore", "pre", "--dir", str(testing_dir)]) == \
+            cli.EXIT_ERROR
+        assert "provisioned no container" in capsys.readouterr().err
+
+    def test_restore_clear_error_when_the_container_is_gone(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        # e.g. after 'clean': the run records the container, LXD no
+        # longer has it
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        fabricate_restorable_run(testing_dir)
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        self._fake_connect(monkeypatch, tmp_path, tool)
+        assert cli.main(["restore", "pre", "--dir", str(testing_dir)]) == \
+            cli.EXIT_ERROR
+        err = capsys.readouterr().err
+        assert "instance 'uv-run01' not found in project 'uv-tests'" in err
+        assert "was it deleted" in err
+
+    def test_restore_clear_error_when_the_snapshot_is_gone(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        fabricate_restorable_run(testing_dir)
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        self._container(tool, snapshots=("pre-upgrade",))
+        self._fake_connect(monkeypatch, tmp_path, tool)
+        assert cli.main(["restore", "post", "--dir", str(testing_dir)]) == \
+            cli.EXIT_ERROR
+        err = capsys.readouterr().err
+        assert "snapshot 'post-upgrade' does not exist on container " \
+            "'uv-run01'" in err
+        assert "available: pre-upgrade" in err
+
+    def test_restore_no_runs_exits_two(self, tmp_path, capsys):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        assert cli.main(["restore", "pre", "--dir", str(testing_dir)]) == \
+            cli.EXIT_ERROR
+        assert "no runs found" in capsys.readouterr().err
+
+    # -- copy-on-write pools (zfs) cannot roll back past a newer
+    #    snapshot; the real-LXD wording is stable since LXD 4.0 -------
+
+    ZFS_LINEAGE_ERROR = (
+        'Failed restoring snapshot rootfs: Snapshot "pre-upgrade" cannot '
+        "be restored due to subsequent snapshot(s). Set "
+        "zfs.remove_snapshots to override"
+    )
+
+    def test_restore_pre_refused_past_a_newer_snapshot(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        fabricate_restorable_run(testing_dir)
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        self._container(tool, restore_errors=[self.ZFS_LINEAGE_ERROR])
+        self._fake_connect(monkeypatch, tmp_path, tool)
+        assert cli.main(["restore", "pre", "--dir", str(testing_dir)]) == \
+            cli.EXIT_ERROR
+        err = capsys.readouterr().err
+        assert "cannot be restored due to subsequent snapshot" in err
+        assert "--remove-newer-snapshots" in err
+        assert "snapshot(s) on the container: post-upgrade" in err
+        # without the flag nothing was deleted
+        instance = tool.instances_map["uv-run01"]
+        assert ("snapshot-delete", "post-upgrade", True) not in instance.calls
+        assert instance.snapshot_names == ["pre-upgrade", "post-upgrade"]
+
+    def test_restore_refusal_names_snapshots_the_run_did_not_record(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        # a snapshot created by hand also blocks a zfs rollback: the
+        # refusal must name it too (not just the run's recorded one)
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        fabricate_restorable_run(testing_dir)
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        instance = self._container(
+            tool,
+            snapshots=("pre-upgrade", "post-upgrade", "manual-snap"),
+            restore_errors=[self.ZFS_LINEAGE_ERROR],
+        )
+        self._fake_connect(monkeypatch, tmp_path, tool)
+        assert cli.main(["restore", "pre", "--dir", str(testing_dir)]) == \
+            cli.EXIT_ERROR
+        err = capsys.readouterr().err
+        assert ("snapshot(s) on the container: post-upgrade, "
+                "manual-snap") in err
+        assert "remove any other listed snapshot manually" in err
+        # the refused restore deleted nothing
+        assert instance.snapshot_names == \
+            ["pre-upgrade", "post-upgrade", "manual-snap"]
+
+    def test_restore_pre_with_remove_newer_snapshots_deletes_post_first(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        fabricate_restorable_run(testing_dir)
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        container = self._container(tool)
+        self._fake_connect(monkeypatch, tmp_path, tool)
+        assert cli.main(
+            ["restore", "pre", "--remove-newer-snapshots",
+             "--dir", str(testing_dir)]
+        ) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "removing newer snapshot(s) post-upgrade" in out
+        assert ("snapshot-delete", "post-upgrade", True) in container.calls
+        assert ("restore", "pre-upgrade", True) in container.calls
+        assert container.snapshot_names == ["pre-upgrade"]
+
+    def test_restore_post_with_remove_newer_snapshots_deletes_nothing(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        fabricate_restorable_run(testing_dir)
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        container = self._container(tool)
+        self._fake_connect(monkeypatch, tmp_path, tool)
+        assert cli.main(
+            ["restore", "post", "--remove-newer-snapshots",
+             "--dir", str(testing_dir)]
+        ) == cli.EXIT_PASS
+        # post-upgrade IS the newest snapshot: nothing to remove
+        assert not [c for c in container.calls if c[0] == "snapshot-delete"]
+        assert ("restore", "post-upgrade", True) in container.calls
+        assert container.snapshot_names == ["pre-upgrade", "post-upgrade"]
+
+    def test_restore_pre_with_flag_when_post_is_already_gone(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        fabricate_restorable_run(testing_dir)
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        container = self._container(tool, snapshots=("pre-upgrade",))
+        self._fake_connect(monkeypatch, tmp_path, tool)
+        assert cli.main(
+            ["restore", "pre", "--remove-newer-snapshots",
+             "--dir", str(testing_dir)]
+        ) == cli.EXIT_PASS
+        assert ("restore", "pre-upgrade", True) in container.calls
+
+    def test_restore_of_a_run_without_a_recorded_project_exits_two(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        from upgrade_verify import state as run_state
+
+        testing_dir = tmp_path / "testing"
+        run_dir = testing_dir / "runs" / "noble-lts-2026-12-11T09-45-00"
+        run_dir.mkdir(parents=True)
+        run_state.write_state(run_dir, {
+            "run_id": run_dir.name, "instance": "uv-x",
+            "finished_at": "2026-12-11T09:59:00+00:00", "phases": [],
+            "snapshots": {"pre": {"name": "pre-upgrade"}},
+        })
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        self._fake_connect(monkeypatch, tmp_path, tool)
+        assert cli.main(["restore", "pre", "--dir", str(testing_dir)]) == \
+            cli.EXIT_ERROR
+        assert "records no LXD project" in capsys.readouterr().err
+

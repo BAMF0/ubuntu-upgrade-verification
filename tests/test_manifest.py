@@ -584,6 +584,17 @@ class TestChecksEnabled:
             + ", ".join(mf.CHECK_IDS) + ")"
         ]
 
+    def test_empty_list_is_rejected(self, tmp_path):
+        # Increment 7 review (false confidence): a zero-check run must
+        # not silently report 'pass' — an empty list fails validation.
+        errors = load_invalid(
+            tmp_path, self.BASE + "checks:\n  enabled: []\n"
+        )
+        assert len(errors) == 1
+        assert errors[0].path == "checks.enabled"
+        assert "an empty list enables no checks" in errors[0].message
+        assert "'pass' without verifying anything" in errors[0].message
+
 
 # ---------------------------------------------------------------------------
 # Pure parsers

@@ -4,8 +4,10 @@ Verbs (proposal §6): ``run``, ``status``, ``restore``, ``compare``,
 ``clean``. Global flags: ``--dir``, ``--manifest``, ``--pool``; ``run``
 additionally accepts ``--dry-run``, ``--project`` and ``--arg``,
 ``status`` accepts ``--watch`` plus an optional ``RUN`` argument,
-``compare`` accepts ``--json`` plus an optional ``RUN`` argument, and
-``clean`` accepts ``--force``.
+``restore`` takes a required ``{pre,post}`` snapshot selector plus an
+optional ``RUN`` argument, ``compare`` accepts ``--json`` plus an
+optional ``RUN`` argument, and ``clean`` accepts ``--all``,
+``--force``, ``--dry-run`` plus an optional ``RUN`` argument.
 
 Exit codes: ``0`` pass, ``1`` fail, ``2`` tool/usage error.
 
@@ -26,8 +28,14 @@ checks+assertions and the verdict phase — a finished ``run`` writes
 ``result.json`` into the run dir, prints the human-readable summary and
 exits 0/1 (``no_upgrade`` still exits 0), and ``compare`` diffs a run's
 collected ``states/pre.json`` vs ``states/post.json`` (``--json`` for
-the machine-readable form). ``restore`` remains a stub exiting ``2``
-until increment 8.
+the machine-readable form). Increment 8 completes the CLI surface:
+``restore {pre,post}`` switches a finished run's container to its
+recorded pre/post-upgrade snapshot (refusing while the run is in
+flight, clear errors when the container or snapshot is gone), and
+``clean`` gains its final shape — run-scoped by default (the newest
+run's container plus, when the project becomes empty, the project),
+``--all`` for the whole tool project, ``--force`` for a raw project
+force-delete and ``--dry-run`` to list without removing.
 """
 
 from __future__ import annotations
@@ -39,6 +47,7 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 from . import config, manifest
 
@@ -147,13 +156,56 @@ def build_parser() -> argparse.ArgumentParser:
                  "the testing directory)",
         )
 
+    def configure_restore(restore_parser: argparse.ArgumentParser) -> None:
+        restore_parser.add_argument(
+            "which",
+            choices=["pre", "post"],
+            metavar="{pre,post}",
+            help="which snapshot to switch the run's container to",
+        )
+        restore_parser.add_argument(
+            "--remove-newer-snapshots",
+            action="store_true",
+            help="delete the run's snapshots newer than the restore "
+                 "target first — required by copy-on-write pools "
+                 "(e.g. zfs), which cannot roll back past a newer "
+                 "snapshot",
+        )
+        restore_parser.add_argument(
+            "run",
+            nargs="?",
+            default=None,
+            metavar="RUN",
+            help="run id or directory name (default: the newest run in "
+                 "the testing directory)",
+        )
+
     def configure_clean(clean_parser: argparse.ArgumentParser) -> None:
+        clean_parser.add_argument(
+            "--all",
+            action="store_true",
+            help="remove every run's container and the whole tool "
+                 "project (all its instances and snapshots)",
+        )
         clean_parser.add_argument(
             "--force",
             action="store_true",
             help="force-delete the LXD project even if it still "
                  "contains resources (instances and snapshots go with "
                  "it; maps to 'lxc project delete -f')",
+        )
+        clean_parser.add_argument(
+            "--dry-run",
+            action="store_true",
+            help="list what would be removed without changing anything",
+        )
+        clean_parser.add_argument(
+            "run",
+            nargs="?",
+            default=None,
+            metavar="RUN",
+            help="clean only this run's container and snapshots "
+                 "(default: the newest run in the testing directory)",
         )
 
     def configure_compare(compare_parser: argparse.ArgumentParser) -> None:
@@ -176,7 +228,11 @@ def build_parser() -> argparse.ArgumentParser:
         "status", "show a run's checklist (phases, timings, verdict)",
         configure_status,
     )
-    add_verb("restore", "restore a run's container to its pre/post-upgrade snapshot")
+    add_verb(
+        "restore",
+        "restore a run's container to its pre/post-upgrade snapshot",
+        configure_restore,
+    )
     add_verb(
         "compare",
         "diff a run's pre/post-upgrade states (packages, os-release, sources)",
@@ -540,11 +596,288 @@ def _clean_project_name(
     return loaded.manifest.lxd.project, loaded.path
 
 
-def _cmd_clean(args: argparse.Namespace) -> int:
-    """Scaffolding teardown (increment 3): instances, then the project."""
-    from . import lxd  # lazy: dry runs and non-clean verbs stay pylxd-free
+def _describe_instance(instance: Any) -> str:
+    """One line describing what removing ``instance`` removes: the
+    container with its status and its snapshots (instance deletion in
+    LXD removes the snapshots with it)."""
+    from . import lxd  # lazy: keep the CLI importable without pylxd
+
+    text = f"container '{instance.name}' ({lxd.instance_status(instance)})"
+    snapshots = lxd.list_snapshot_names(instance)
+    if snapshots:
+        text += f" with snapshots: {', '.join(snapshots)}"
+    return text
+
+
+# ---------------------------------------------------------------------------
+# restore: switch a run's container to its pre/post-upgrade snapshot
+# ---------------------------------------------------------------------------
+
+
+#: The LXD error a copy-on-write pool (zfs) raises when asked to roll
+#: back past a newer snapshot (wording stable since LXD 4.0; verified
+#: against this host's 6.10.3).
+_SUBSEQUENT_SNAPSHOTS_MARKER = "cannot be restored due to subsequent snapshot"
+
+
+def _newer_snapshot_names(
+    state: dict[str, Any], which: str, available: list[str]
+) -> list[str]:
+    """The run's recorded snapshot names newer than the ``which`` side.
+
+    By pipeline construction the pre-upgrade snapshot is older than
+    the post-upgrade one, so restoring ``pre`` has ``post`` as its
+    "newer" set and restoring ``post`` has none. Only names still
+    present on the container are returned.
+    """
+    if which != "pre":
+        return []
+    snapshots = state.get("snapshots") or {}
+    name = ((snapshots.get("post") or {}).get("name")) or ""
+    return [name] if name in available else []
+
+
+def _cmd_restore(args: argparse.Namespace) -> int:
+    """Restore a run's container to its pre- or post-upgrade snapshot
+    (increment 8).
+
+    The snapshot names are the ones the run's snapshot phases recorded
+    in its ``state.json`` (``snapshots.pre``/``snapshots.post``), so the
+    run directory is the only input — no manifest is read. Refuses while
+    the run is still in flight, and reports clear errors when the run
+    never took the snapshot, or when the container/snapshot no longer
+    exists (e.g. after ``clean``). The run's artifacts and state are
+    never modified — restore only touches LXD.
+
+    Copy-on-write pools (zfs) cannot roll back past a newer snapshot:
+    without ``--remove-newer-snapshots`` such a restore is refused with
+    an actionable error; with it, the run's newer snapshots are deleted
+    first (the only alternative would be the host-shared pool config
+    ``zfs.remove_snapshots``, which the tool never touches).
+    """
+    from . import lxd  # lazy: non-LXD verbs stay pylxd-free
+    from . import state as run_state
 
     testing_dir = Path(args.dir) if args.dir else Path.cwd()
+    try:
+        run_dir = run_state.resolve_run(testing_dir, args.run)
+        state = run_state.read_state(run_dir)
+    except run_state.StateError as exc:
+        print(f"upgrade-verify: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    run_id = state.get("run_id") or run_dir.name
+
+    if not state.get("finished_at"):
+        print(
+            f"upgrade-verify: run {run_id} is still in flight — wait for "
+            "it to finish before restoring a snapshot",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    record = (state.get("snapshots") or {}).get(args.which) or {}
+    snapshot_name = record.get("name")
+    if not snapshot_name:
+        print(
+            f"upgrade-verify: run {run_id} records no {args.which}-upgrade "
+            "snapshot — its snapshot phase never completed",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    instance_name = state.get("instance")
+    if not instance_name:
+        print(
+            f"upgrade-verify: run {run_id} provisioned no container — "
+            "nothing to restore",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    project = state.get("project")
+    if not project:
+        print(
+            f"upgrade-verify: run {run_id} records no LXD project — "
+            "cannot locate its container",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+
+    try:
+        client = lxd.connect(project=project)
+        instance = lxd.get_instance(client, instance_name)
+        available = lxd.list_snapshot_names(instance)
+        if snapshot_name not in available:
+            raise lxd.LxdError(
+                f"snapshot '{snapshot_name}' does not exist on container "
+                f"'{instance_name}' (available: "
+                f"{', '.join(available) or 'none'}) — it may have been "
+                "removed"
+            )
+        if args.remove_newer_snapshots:
+            newer = _newer_snapshot_names(state, args.which, available)
+            if newer:
+                print(f"removing newer snapshot(s) {', '.join(newer)} — a "
+                      "copy-on-write pool cannot roll back past them")
+                for name in newer:
+                    lxd.delete_snapshot(instance, name)
+        lxd.restore_snapshot(instance, snapshot_name)
+    except lxd.LxdError as exc:
+        if _SUBSEQUENT_SNAPSHOTS_MARKER in str(exc):
+            newer = _newer_snapshot_names(state, args.which, available)
+            # The refusal proves a snapshot newer than the target
+            # exists, but the run's records name only its own — a
+            # snapshot created by hand also blocks the rollback. List
+            # everything else on the container so no blocker goes
+            # unnamed; the flag deletes only what the run recorded.
+            others = [name for name in available
+                      if name != snapshot_name and name not in newer]
+            listed = ", ".join([*newer, *others])
+            suffix = (f" (snapshot(s) on the container: {listed})"
+                      if listed else "")
+            manual = ("; only snapshots the run recorded are deleted "
+                      "automatically — remove any other listed "
+                      "snapshot manually" if others else "")
+            print(f"upgrade-verify: {exc}", file=sys.stderr)
+            print(
+                "the storage pool cannot roll back to "
+                f"'{snapshot_name}' while newer snapshot(s) "
+                f"exist{suffix}. Re-run with --remove-newer-snapshots "
+                f"to delete them first{manual} (the run's recorded "
+                "states stay on disk), or restore the newest snapshot "
+                "instead.",
+                file=sys.stderr,
+            )
+        else:
+            print(f"upgrade-verify: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(f"restored container '{instance_name}' to snapshot "
+          f"'{snapshot_name}' ({args.which}-upgrade, run {run_id})")
+    if lxd.instance_status(instance) == "Running":
+        print("note: the container was Running — LXD restarted it with "
+              "the restore, wiping /run (tmpfs)")
+    return EXIT_PASS
+
+
+# ---------------------------------------------------------------------------
+# clean: run-scoped teardown (default), whole-project teardown (--all),
+# raw force deletion (--force), listing only (--dry-run)
+# ---------------------------------------------------------------------------
+
+
+def _clean_run_scope(
+    args: argparse.Namespace, testing_dir: Path
+) -> int:
+    """Remove one run's container (and, with it, its snapshots).
+
+    The target run defaults to the newest one in the testing directory
+    (the same resolution as ``status``/``restore``/``compare``); its
+    container name and LXD project come from the run's own state — the
+    manifest is not consulted. Idempotent: a container or project that
+    is already gone is reported, not an error. Afterwards the project
+    is deleted when it has become empty (spec: "clean removes resources
+    and deletes the project once empty"); otherwise it is kept and the
+    remaining instances are named.
+    """
+    from . import lxd
+    from . import state as run_state
+
+    if not run_state.list_runs(testing_dir):
+        print(
+            f"upgrade-verify: no runs found under "
+            f"{run_state.runs_dir(testing_dir)} — nothing to clean at "
+            "run scope; use 'upgrade-verify clean --all' to remove the "
+            "whole tool project",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    try:
+        run_dir = run_state.resolve_run(testing_dir, args.run)
+        state = run_state.read_state(run_dir)
+    except run_state.StateError as exc:
+        print(f"upgrade-verify: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    run_id = state.get("run_id") or run_dir.name
+    project = state.get("project")
+    if not project:
+        print(
+            f"upgrade-verify: run {run_id} records no LXD project — "
+            "cannot clean its container",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    instance_name = state.get("instance")
+
+    print(f"cleaning run {run_id} (LXD project '{project}')")
+    try:
+        client = lxd.connect(project=project)
+    except lxd.LxdError as exc:
+        print(f"upgrade-verify: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    if not lxd.project_exists(client, project):
+        print("project is absent — nothing to clean.")
+        return EXIT_PASS
+
+    target = None
+    if instance_name:
+        target = next(
+            (entry for entry in lxd.project_instances(client)
+             if entry.name == instance_name),
+            None,
+        )
+    if instance_name is None:
+        print("the run provisioned no container — nothing to remove")
+    elif target is None:
+        print(f"container '{instance_name}' is already gone")
+    elif args.dry_run:
+        print("dry run — would remove:")
+        print(f"  - {_describe_instance(target)}")
+    else:
+        print(f"removing {_describe_instance(target)}")
+        try:
+            lxd.delete_instance(target)
+        except lxd.LxdError as exc:
+            print(f"upgrade-verify: {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        print(f"container '{instance_name}' removed")
+
+    # project teardown: delete the project once it is empty
+    if args.dry_run:
+        remaining = [
+            entry for entry in lxd.project_instances(client)
+            if not instance_name or entry.name != instance_name
+        ]
+    else:
+        remaining = lxd.project_instances(client)
+    if not remaining:
+        if args.dry_run:
+            print(f"project '{project}' would be deleted "
+                  "(empty afterwards)")
+            print("dry run — nothing is removed.")
+        else:
+            print(f"deleting the now-empty project '{project}'…")
+            try:
+                lxd.delete_project(client, project)
+            except lxd.LxdError as exc:
+                print(f"upgrade-verify: {exc}", file=sys.stderr)
+                return EXIT_ERROR
+            print(f"project '{project}' deleted.")
+    else:
+        names = ", ".join(entry.name for entry in remaining)
+        print(f"project '{project}' still contains "
+              f"{len(remaining)} instance(s): {names} — kept")
+    return EXIT_PASS
+
+
+def _clean_project_scope(
+    args: argparse.Namespace, testing_dir: Path
+) -> int:
+    """Whole-project teardown (increment 3's scaffolding ``clean``,
+    completed): delete every instance in the tool project — snapshots
+    go with their instances — then the now-empty project. ``--force``
+    skips the per-instance deletion and issues a raw ``?force=1``
+    project deletion (like ``lxc project delete -f``); ``--dry-run``
+    lists what would be removed and changes nothing. Idempotent: an
+    absent project is reported, not an error."""
+    from . import lxd  # lazy: dry runs and non-clean verbs stay pylxd-free
+
     try:
         project, manifest_path = _clean_project_name(testing_dir, args.manifest)
     except manifest.ManifestLoadError as exc:
@@ -563,25 +896,38 @@ def _cmd_clean(args: argparse.Namespace) -> int:
             host_error: str | None = None
         except lxd.LxdError as exc:
             host_pool, host_error = None, str(exc)
-        pool, pool_source = _resolve_pool(args.pool, host_default=host_pool)
         origin = (
             f" (from {manifest_path})" if manifest_path
             else " (default project name — no manifest found)"
         )
         print(f"cleaning LXD project '{project}'{origin}")
-        if pool:
-            print(f"LXD pool: {pool} (from {pool_source})")
-        elif host_error:
-            print(f"LXD pool: unresolved (host default unavailable: {host_error})")
         if not lxd.project_exists(client, project):
             print("project is absent — nothing to clean.")
             return EXIT_PASS
+        # The pool line is informational; it belongs with the resources
+        # that exist (increment 3 review follow-up).
+        pool, pool_source = _resolve_pool(args.pool, host_default=host_pool)
+        if pool:
+            print(f"LXD pool: {pool} (from {pool_source})")
+        elif host_error:
+            print(f"LXD pool: unresolved (host default unavailable: "
+                  f"{host_error})")
         instances = lxd.project_instances(client)
-        print(f"instances to remove ({len(instances)}):")
+        label = ("would remove" if args.dry_run
+                 else "instances to remove")
+        print(f"{label} ({len(instances)}):")
         for instance in instances:
-            print(f"  - {instance.name} ({lxd.instance_status(instance)})")
+            print(f"  - {_describe_instance(instance)}")
         if not instances:
             print("  (none)")
+        if args.dry_run:
+            print("dry run — nothing is removed.")
+            if args.force:
+                print(f"project '{project}' would be force-deleted "
+                      "(all contents removed with it)")
+            else:
+                print(f"project '{project}' would be deleted afterwards")
+            return EXIT_PASS
         if args.force:
             print(f"force-deleting project '{project}' "
                   "(all contents are removed with it)…")
@@ -598,6 +944,29 @@ def _cmd_clean(args: argparse.Namespace) -> int:
     except lxd.LxdError as exc:
         print(f"upgrade-verify: {exc}", file=sys.stderr)
         return EXIT_ERROR
+
+
+def _cmd_clean(args: argparse.Namespace) -> int:
+    """``clean`` dispatch (increment 8): run-scoped by default
+    (the newest run), ``--all``/``--force`` for the whole project.
+
+    ``--force`` is a *project-level* escape hatch (there is no force
+    variant of a single-instance delete), and ``--all`` removes every
+    run — neither can be combined with a ``RUN`` argument, which is
+    rejected rather than silently ignored.
+    """
+    if args.run and (args.all or args.force):
+        flag = "--all" if args.all else "--force"
+        print(
+            f"upgrade-verify: {flag} removes every run in the tool "
+            "project — it cannot be combined with a RUN argument",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    testing_dir = Path(args.dir) if args.dir else Path.cwd()
+    if not args.all and not args.force:
+        return _clean_run_scope(args, testing_dir)
+    return _clean_project_scope(args, testing_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -637,10 +1006,10 @@ def _cmd_compare(args: argparse.Namespace) -> int:
 def dispatch(args: argparse.Namespace) -> int:
     """Execute a parsed verb; return the process exit code.
 
-    Increment 7: ``run`` (full pipeline, result.json + summary),
-    ``status``/``status --watch``, ``compare`` and the scaffolding
-    ``clean`` are implemented. ``restore`` remains a stub exiting ``2``
-    until increment 8.
+    Increment 8: every verb is implemented — ``run`` (full pipeline,
+    result.json + summary), ``status``/``status --watch``,
+    ``restore {pre,post}``, ``compare`` and the complete ``clean``
+    (run-scoped default, ``--all``, ``--force``, ``--dry-run``).
     """
     if args.verb == "run":
         if args.dry_run:
@@ -648,12 +1017,15 @@ def dispatch(args: argparse.Namespace) -> int:
         return _cmd_run(args)
     if args.verb == "status":
         return _cmd_status(args)
+    if args.verb == "restore":
+        return _cmd_restore(args)
     if args.verb == "compare":
         return _cmd_compare(args)
     if args.verb == "clean":
         return _cmd_clean(args)
-    print(f"upgrade-verify: '{args.verb}' is not implemented yet", file=sys.stderr)
-    return EXIT_ERROR
+    raise AssertionError(  # pragma: no cover — argparse rejects others
+        f"unhandled verb {args.verb!r}"
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

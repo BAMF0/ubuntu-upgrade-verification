@@ -112,6 +112,19 @@ class TestReleaseChanged:
             PRE, POST, intended=None, expected_target=None, strict=False)
         assert result.status == "pass"
 
+    def test_missing_pre_codename_warns_it_cannot_confirm_the_change(self):
+        # Increment 7 review (false confidence): without a pre-upgrade
+        # codename the change cannot be confirmed — WARN, never PASS.
+        pre_unknown = state(codename="", release="24.04",
+                             sources=NOBLE_SOURCES)
+        pre_unknown["os_release"].pop("VERSION_CODENAME")
+        result = checks.check_release_changed(
+            pre_unknown, POST, intended="resolute", expected_target=None,
+            strict=False)
+        assert result.status == "warn"
+        assert "cannot confirm the release changed" in result.detail
+        assert "26.04 (resolute)" in result.detail
+
 
 # ---------------------------------------------------------------------------
 # Check 2: sources_rewritten
@@ -504,3 +517,14 @@ class TestVerdictCombination:
         assert checks.verdict_from([entry], []) == "fail"
         ok = checks.CheckResult("release_changed", "pass", "fine")
         assert checks.verdict_from([{"status": "pass"}], [ok]) == "pass"
+
+    def test_missing_status_fails_loudly(self):
+        # Increment 7 review: a corrupted check record (no status at
+        # all) must fail the verdict, never slip through as non-fail.
+        assert checks.verdict_from([{"id": "x", "detail": ""}], []) == "fail"
+        assert checks.verdict_from([], [{"id": "y"}]) == "fail"
+
+    def test_unknown_status_fails_loudly(self):
+        corrupt = {"id": "x", "status": "bogus", "detail": ""}
+        assert checks.verdict_from([corrupt], []) == "fail"
+        assert checks.verdict_from([SimpleNamespace()], []) == "fail"

@@ -339,6 +339,37 @@ class TestSnapshots:
         lxd.restore_snapshot(instance, "pre-upgrade")
         assert ("restore", "pre-upgrade", True) in instance.calls
 
+    def test_restore_snapshot_failure_is_wrapped_in_lxd_error(self):
+        # increment 8: the raw pylxd failure — notably the
+        # copy-on-write pools' refusal to roll back past a newer
+        # snapshot — must surface as LxdError, never a raw exception
+        instance = fake_lxd.FakeInstance("c1", restore_errors=[
+            'Snapshot "pre-upgrade" cannot be restored due to '
+            "subsequent snapshot(s). Set zfs.remove_snapshots to override"
+        ])
+        instance.snapshot_names = ["pre-upgrade"]
+        with pytest.raises(lxd.LxdError) as excinfo:
+            lxd.restore_snapshot(instance, "pre-upgrade")
+        message = str(excinfo.value)
+        assert "cannot restore snapshot 'pre-upgrade' on instance 'c1'" \
+            in message
+        assert "cannot be restored due to subsequent snapshot" in message
+
+    def test_delete_snapshot_removes_the_snapshot(self):
+        instance = fake_lxd.FakeInstance("c1")
+        instance.snapshot_names = ["pre-upgrade", "post-upgrade"]
+        lxd.delete_snapshot(instance, "post-upgrade")
+        assert instance.snapshot_names == ["pre-upgrade"]
+        assert ("snapshot-delete", "post-upgrade", True) in instance.calls
+
+    def test_delete_missing_snapshot_raises_lxd_error(self):
+        instance = fake_lxd.FakeInstance("c1")
+        instance.snapshot_names = ["pre-upgrade"]
+        with pytest.raises(lxd.LxdError) as excinfo:
+            lxd.delete_snapshot(instance, "post-upgrade")
+        assert "cannot delete snapshot 'post-upgrade' of instance 'c1'" \
+            in str(excinfo.value)
+
     def test_snapshot_name_constants(self):
         assert lxd.SNAPSHOT_PRE_UPGRADE == "pre-upgrade"
         assert lxd.SNAPSHOT_POST_UPGRADE == "post-upgrade"

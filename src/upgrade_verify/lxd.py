@@ -18,6 +18,12 @@ empirically verified) are contained here:
 * ``Instance`` has no ``push_file``; file push is ``files.put``;
 * ``instance.delete()`` fails on a running instance —
   :func:`delete_instance` stops first;
+* restoring a snapshot on a copy-on-write pool (zfs) is refused while
+  newer snapshots of the same instance exist — the only server-side
+  override is the host-shared pool config ``zfs.remove_snapshots``,
+  which the tool never touches; the ``restore`` verb offers
+  ``--remove-newer-snapshots`` instead (:func:`restore_snapshot`
+  wraps the raw failure);
 * profile writes are ASYNC operations: ``profile.save(wait=True)`` is
   mandatory, otherwise failures (e.g. an invalid device) pass silently;
 * a raw ``?force=1`` project deletion returns an operation that must be
@@ -467,7 +473,34 @@ def create_snapshot(instance: Any, name: str, *, wait: bool = True) -> None:
 
 
 def restore_snapshot(instance: Any, name: str, *, wait: bool = True) -> None:
-    instance.restore_snapshot(name, wait=wait)
+    """Restore a snapshot (proposal §4).
+
+    The raw LXD failure is wrapped in :class:`LxdError` — notably the
+    copy-on-write pools' refusal to roll back past a newer snapshot
+    ("…cannot be restored due to subsequent snapshot(s)…"), which the
+    ``restore`` verb turns into an actionable error (the server-side
+    override is the host-shared pool config ``zfs.remove_snapshots``,
+    which the tool never touches).
+    """
+    try:
+        instance.restore_snapshot(name, wait=wait)
+    except pylxd_exceptions.LXDAPIException as exc:
+        raise LxdError(
+            f"cannot restore snapshot '{name}' on instance "
+            f"'{instance.name}': {exc}"
+        ) from exc
+
+
+def delete_snapshot(instance: Any, name: str, *, wait: bool = True) -> None:
+    """Delete one of ``instance``'s snapshots; :class:`LxdError` when
+    it is missing or the deletion fails."""
+    try:
+        instance.snapshots.get(name).delete(wait=wait)
+    except pylxd_exceptions.LXDAPIException as exc:
+        raise LxdError(
+            f"cannot delete snapshot '{name}' of instance "
+            f"'{instance.name}': {exc}"
+        ) from exc
 
 
 def list_snapshot_names(instance: Any) -> list[str]:

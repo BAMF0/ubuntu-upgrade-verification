@@ -97,10 +97,24 @@ class FakeSnapshotManager:
             for name in self.instance.snapshot_names
         ]
 
-    def get(self, name: str) -> Any:
+    def get(self, name: str) -> "FakeSnapshot":
         if name not in self.instance.snapshot_names:
             raise not_found("snapshot not found")
-        return SimpleNamespace(name=name)
+        return FakeSnapshot(self.instance, name)
+
+
+class FakeSnapshot:
+    """Mimics the pylxd ``Snapshot`` delete surface."""
+
+    def __init__(self, instance: "FakeInstance", name: str):
+        self.instance = instance
+        self.name = name
+
+    def delete(self, wait: bool = False) -> None:
+        self.instance.calls.append(("snapshot-delete", self.name, wait))
+        if self.name not in self.instance.snapshot_names:
+            raise not_found("snapshot not found")
+        self.instance.snapshot_names.remove(self.name)
 
 
 class FakeInstance:
@@ -116,6 +130,7 @@ class FakeInstance:
         stderr: str = "",
         exec_results: list[FakeExecResult] | None = None,
         stored_files: dict[str, bytes] | None = None,
+        restore_errors: list[str] | None = None,
     ):
         self.name = name
         self.client = client
@@ -129,6 +144,11 @@ class FakeInstance:
         #: falls back to the fixed exit_code/stdout/stderr defaults (lets
         #: a test script e.g. two `cat` calls and leave apt calls at 0).
         self.exec_results: list[FakeExecResult] = list(exec_results or [])
+        #: Scripted restore failures, consumed FIFO (one per
+        #: restore_snapshot call); empty list means restores succeed —
+        #: lets a test simulate a copy-on-write pool's refusal to roll
+        #: back past a newer snapshot for the first restore only.
+        self.restore_errors: list[str] = list(restore_errors or [])
         self.snapshot_names: list[str] = []
         self.snapshots = FakeSnapshotManager(self)
         self.files = FakeFiles(self)
@@ -166,6 +186,8 @@ class FakeInstance:
                          stateful: bool = False) -> None:
         if snapshot_name not in self.snapshot_names:
             raise not_found("snapshot not found")
+        if self.restore_errors:
+            raise api_error(self.restore_errors.pop(0))
         self.calls.append(("restore", snapshot_name, wait))
 
     def execute(self, commands: Any, environment: Any = None,

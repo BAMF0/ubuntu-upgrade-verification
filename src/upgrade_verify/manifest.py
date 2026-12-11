@@ -816,6 +816,15 @@ def _validate_document(
                    f"'{enabled}' is invalid (use 'all' or a list of check ids)")
             enabled = "all"
     elif isinstance(enabled, list):
+        # A zero-check run must not silently report 'pass' (increment 7
+        # review): an empty list enables no verification at all.
+        if not enabled:
+            _issue(
+                errors, "checks.enabled",
+                "an empty list enables no checks — the run would report "
+                "'pass' without verifying anything (use 'all' or list at "
+                "least one check id)",
+            )
         enabled = _str_list(enabled, "checks.enabled", errors) or []
         for item in enabled:
             if item not in CHECK_IDS:

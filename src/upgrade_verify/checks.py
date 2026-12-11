@@ -93,7 +93,9 @@ def check_release_changed(
     the intended target from the final attempt's ``Upgrading from X to
     Y`` marker. ``expected_target`` (if set) is enforced when
     ``strict``, otherwise a mismatch only downgrades the check to a
-    warning.
+    warning. A pre-upgrade ``os-release`` without a codename cannot
+    confirm the change either — the check warns instead of passing
+    (increment 7 review: no silent PASS on missing evidence).
     """
     pre_os = pre.get("os_release") or {}
     post_os = post.get("os_release") or {}
@@ -112,6 +114,15 @@ def check_release_changed(
             "release_changed", STATUS_FAIL,
             f"the release did not change: the container still reports "
             f"{result} (base {base})",
+        )
+    if not pre_codename:
+        # Increment 7 review (false confidence): without a pre-upgrade
+        # codename the change cannot be confirmed — never a silent PASS.
+        return CheckResult(
+            "release_changed", STATUS_WARN,
+            "cannot confirm the release changed: the pre-upgrade "
+            "os-release does not record a codename; the post-upgrade "
+            f"release is {result}",
         )
     status = STATUS_PASS
     details = [f"base {base} -> {result}"]
@@ -493,9 +504,17 @@ def run_checks(
 
 
 def _entry_status(entry: Any) -> str:
+    """The entry's status, defaulting to ``fail`` when it is missing or
+    not one of the known statuses (increment 7 review: a corrupted check
+    record must fail loudly, never slip through as non-fail)."""
     if isinstance(entry, dict):
-        return str(entry.get("status") or "")
-    return str(getattr(entry, "status", ""))
+        status = entry.get("status")
+    else:
+        status = getattr(entry, "status", None)
+    status = str(status or "")
+    if status in (STATUS_PASS, STATUS_FAIL, STATUS_WARN, STATUS_SKIPPED):
+        return status
+    return STATUS_FAIL
 
 
 def verdict_from(checks: list[Any], assertions: list[Any]) -> str:
@@ -504,8 +523,10 @@ def verdict_from(checks: list[Any], assertions: list[Any]) -> str:
     Accepts :class:`CheckResult`/:class:`AssertionResult` objects or the
     plain dicts recorded in the run state (the verdict phase re-reads
     them from state.json). ``warn`` and ``skipped`` entries are
-    acceptable; the ``no_upgrade``/``aborted`` verdicts are decided
-    earlier (the upgrade phase / the executor) and never here.
+    acceptable; an entry whose status is missing or unknown counts as
+    ``fail`` (a corrupted record fails loudly). The ``no_upgrade``/
+    ``aborted`` verdicts are decided earlier (the upgrade phase / the
+    executor) and never here.
     """
     for entry in list(checks) + list(assertions):
         if _entry_status(entry) == STATUS_FAIL:

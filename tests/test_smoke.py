@@ -20,8 +20,9 @@ marker lines (§2.4) and exits 0, or sleeps to force a per-attempt
 timeout. A REAL release-upgrade smoke lives in the separate opt-in
 script ``tests/real_upgrade_smoke.py`` (not collected by pytest).
 
-* ``test_bootstrap_probe_and_clean`` (increment 3): project bootstrap,
-  snapshot-capability probe, scaffolding ``clean``.
+* ``test_bootstrap_probe_and_clean`` (increment 3; clean updated to
+  ``--all`` in increment 8): project bootstrap, snapshot-capability
+  probe, whole-project ``clean --all``.
 * ``test_run_provisions_and_status_watches`` (increment 4): a real
   ``run`` provisions an ubuntu:24.04 container, streams the checklist,
   and — with increment 7 in place — completes all fourteen phases with
@@ -50,6 +51,13 @@ script ``tests/real_upgrade_smoke.py`` (not collected by pytest).
   naming the failing assertion; the ``compare`` verb then diffs the
   run's collected pre/post states (os-release and sources rewritten by
   the stub, package set unchanged).
+* ``test_restore_and_clean`` (increment 8): ``restore pre``/``post``
+  switch the finished run's container between its snapshots (the
+  stub's release identity reverts to noble and reapplies to resolute;
+  a post-run marker vanishes with the restore), then the run-scoped
+  ``clean`` default removes the run's container and the now-empty
+  project — idempotently on a second call, and with a clear error from
+  ``restore`` once the container is gone.
 """
 
 from __future__ import annotations
@@ -226,10 +234,64 @@ def test_bootstrap_probe_and_clean(tmp_path, monkeypatch, capsys):
                             source={"type": "none"})
         assert len(lxd.project_instances(tool_client)) == 1
 
-        # run the clean verb end-to-end against a manifest naming the
-        # temp project; the pool comes from $UPV_POOL
+        # -- increment 8: restore against the zfs (copy-on-write) pool --
+        # Two snapshots on the scratch instance and a fabricated run
+        # state pointing the restore verb at it. LXD refuses to roll a
+        # zfs volume back past a newer snapshot: the refusal must be a
+        # clear error naming the flag, and with the flag the newer
+        # snapshot is deleted and the restore succeeds.
+        from upgrade_verify import state as run_state
+
+        scratch = lxd.get_instance(tool_client, "uv-smoke-scratch")
+        lxd.create_snapshot(scratch, "pre-upgrade")
+        lxd.create_snapshot(scratch, "post-upgrade")
         testing_dir = tmp_path / "testing"
         testing_dir.mkdir()
+        run_dir = testing_dir / "runs" / "noble-lts-2026-12-11T09-00-00"
+        run_dir.mkdir(parents=True)
+        run_state.write_state(run_dir, {
+            "run_id": run_dir.name,
+            "project": project,
+            "pool": POOL,
+            "instance": "uv-smoke-scratch",
+            "started_at": "2026-12-11T09:45:00+00:00",
+            "finished_at": "2026-12-11T09:59:00+00:00",
+            "phases": [],
+            "verdict": "pass",
+            "snapshots": {
+                "pre": {"name": "pre-upgrade",
+                        "created_at": "2026-12-11T09:50:00+00:00"},
+                "post": {"name": "post-upgrade",
+                         "created_at": "2026-12-11T09:55:00+00:00"},
+            },
+        })
+        assert cli.main(["restore", "pre", "--dir", str(testing_dir)]) == \
+            cli.EXIT_ERROR
+        captured = capsys.readouterr()
+        assert "cannot be restored due to subsequent snapshot" \
+            in captured.err
+        assert "--remove-newer-snapshots" in captured.err
+        assert "snapshot(s) on the container: post-upgrade" in captured.err
+        # nothing was deleted by the refused restore
+        assert lxd.list_snapshot_names(scratch) == \
+            ["pre-upgrade", "post-upgrade"]
+        assert cli.main(
+            ["restore", "pre", "--remove-newer-snapshots",
+             "--dir", str(testing_dir)]
+        ) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "removing newer snapshot(s) post-upgrade" in out
+        assert "restored container 'uv-smoke-scratch' to snapshot " \
+            "'pre-upgrade'" in out
+        assert lxd.list_snapshot_names(scratch) == ["pre-upgrade"]
+        # the run's recorded artifacts are untouched by restore
+        assert json.loads((run_dir / "state.json").read_text())[
+            "snapshots"]["post"]["name"] == "post-upgrade"
+
+        # run the clean verb end-to-end against a manifest naming the
+        # temp project; the pool comes from $UPV_POOL. Increment 8:
+        # the project-wide teardown is 'clean --all' (bare clean is
+        # run-scoped and would only target the fabricated run above).
         (testing_dir / "upgrade-test.yaml").write_text(
             f"lxd:\n  project: {project}\n"
             'image: "ubuntu:24.04"\n'
@@ -239,16 +301,19 @@ def test_bootstrap_probe_and_clean(tmp_path, monkeypatch, capsys):
             encoding="utf-8",
         )
         monkeypatch.setenv(config.POOL_ENV_VAR, POOL)
-        assert cli.main(["clean", "--dir", str(testing_dir)]) == cli.EXIT_PASS
+        assert cli.main(["clean", "--all", "--dir", str(testing_dir)]) == \
+            cli.EXIT_PASS
         out = capsys.readouterr().out
         assert f"cleaning LXD project '{project}'" in out
         assert "uv-smoke-scratch" in out
+        assert "with snapshots: pre-upgrade" in out
         assert f"LXD pool: {POOL} (from ${config.POOL_ENV_VAR} environment " \
                "variable)" in out
         assert not lxd.project_exists(tool_client, project)
 
         # idempotent: a second clean exits 0 and reports the absence
-        assert cli.main(["clean", "--dir", str(testing_dir)]) == cli.EXIT_PASS
+        assert cli.main(["clean", "--all", "--dir", str(testing_dir)]) == \
+            cli.EXIT_PASS
         out2 = capsys.readouterr().out
         assert "nothing to clean" in out2
     finally:
@@ -972,6 +1037,157 @@ def test_run_failing_variant_and_compare(tmp_path, monkeypatch):
         # self-cleaning safety net for any failure above
         if lxd.project_exists(tool_client, project):
             lxd.delete_project(tool_client, project, force=True)
+
+    after = sorted(p.name for p in host_client.projects.all())
+    assert after == before, "host must be left exactly as found"
+
+
+@pytest.mark.smoke
+def test_restore_and_clean(tmp_path, monkeypatch):
+    """Increment 8 end-to-end against real LXD: ``restore`` + ``clean``.
+
+    A full stub-upgrade run finishes with verdict ``pass``, leaving a
+    running container with both snapshots. This test uses the ``dir``
+    pool on purpose: it restores any snapshot regardless of newer ones
+    existing, so the container can genuinely be switched BOTH ways —
+    ``restore pre`` reverts the stub's release identity (os-release
+    and apt suites back to noble; a post-run marker vanishes) and
+    ``restore post`` reapplies the resolute identity. (The zfs pool
+    cannot roll back past a newer snapshot — that constraint and the
+    ``--remove-newer-snapshots`` escape hatch are covered against real
+    LXD in ``test_bootstrap_probe_and_clean``.)
+
+    ``clean`` (run-scoped, defaulting to the newest run) then removes
+    the run's container — with its snapshots — and deletes the
+    now-empty project; the run's artifacts on disk survive. A second
+    ``clean`` is idempotent (project absent), and a ``restore``
+    afterwards fails with a clear error (container gone).
+    """
+
+    def run_tool(*args: str, timeout: int) -> subprocess.CompletedProcess:
+        """Invoke the CLI as its own process, asserting a timely exit."""
+        return subprocess.run(
+            _cli_argv(*args), capture_output=True, text=True,
+            timeout=timeout,
+        )
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    # the dir pool: slower snapshots, but restorable in any direction
+    # (the zfs POOL cannot roll back past the newer post-upgrade one)
+    monkeypatch.setenv(config.POOL_ENV_VAR, "default")
+    project = _smoke_project()
+
+    testing_dir = tmp_path / "testing"
+    testing_dir.mkdir()
+    write_run_manifest(
+        testing_dir, project,
+        hooks_after_baseline=[stub_hook(ok_mode=True)],
+    )
+
+    host_client = lxd.connect()
+    before = sorted(p.name for p in host_client.projects.all())
+    tool_client = lxd.connect(project=project)
+    try:
+        # -- a finished run: container running, both snapshots -------
+        run = run_tool("run", "--dir", str(testing_dir), timeout=1500)
+        assert run.returncode == cli.EXIT_PASS, run.stderr
+        assert "verdict: pass" in run.stdout
+        run_dir = sorted(p for p in (testing_dir / "runs").iterdir())[0]
+        state = json.loads((run_dir / "state.json").read_text())
+        assert state["verdict"] == "pass"
+        instance_name = state["instance"]
+        assert state["snapshots"]["pre"]["name"] == "pre-upgrade"
+        assert state["snapshots"]["post"]["name"] == "post-upgrade"
+
+        instances = lxd.project_instances(tool_client)
+        assert len(instances) == 1
+        instance = instances[0]
+        assert instance.name == instance_name
+        assert lxd.instance_status(instance) == "Running"
+        snapshot_names = lxd.list_snapshot_names(instance)
+        assert "pre-upgrade" in snapshot_names
+        assert "post-upgrade" in snapshot_names
+
+        def in_container(command: str, timeout: float = 60) -> lxd.CommandResult:
+            """Exec with retry: right after a snapshot restore LXD
+            restarts the container, so execs fail transiently (the
+            runbook's mid-start behaviour) until it settles."""
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    return lxd.run_command(instance, ["sh", "-c", command])
+                except Exception:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(1.0)
+
+        def codename() -> str:
+            return in_container(
+                ". /etc/os-release && echo $VERSION_CODENAME").stdout.strip()
+
+        # the stub's post-upgrade identity is in place; drop a marker
+        # that postdates BOTH snapshots (it must not survive a restore)
+        assert codename() == "resolute"
+        assert in_container("echo post-run > /uv-restore-marker"
+                            ).exit_code == 0
+
+        # -- restore pre: the data actually reverts --------------------
+        restore_pre = run_tool("restore", "pre", "--dir", str(testing_dir),
+                               timeout=300)
+        assert restore_pre.returncode == cli.EXIT_PASS, restore_pre.stderr
+        assert (f"restored container '{instance_name}' to snapshot "
+                "'pre-upgrade' (pre-upgrade, run "
+                f"{run_dir.name})") in restore_pre.stdout
+        assert "LXD restarted it" in restore_pre.stdout
+        assert codename() == "noble"
+        sources = in_container(
+            "cat /etc/apt/sources.list.d/ubuntu.sources").stdout
+        assert "noble-updates" in sources
+        assert "resolute" not in sources
+        # the post-run marker (written after both snapshots) is gone
+        assert in_container("test ! -e /uv-restore-marker"
+                            ).exit_code == 0
+
+        # -- restore post: the data reapplies -------------------------
+        restore_post = run_tool("restore", "post", "--dir", str(testing_dir),
+                                timeout=300)
+        assert restore_post.returncode == cli.EXIT_PASS, restore_post.stderr
+        assert (f"restored container '{instance_name}' to snapshot "
+                "'post-upgrade'") in restore_post.stdout
+        assert codename() == "resolute"
+        assert "resolute-updates" in in_container(
+            "cat /etc/apt/sources.list.d/ubuntu.sources").stdout
+
+        # -- clean (run-scoped default): the run's container + the
+        #    now-empty project ----------------------------------------
+        clean = run_tool("clean", "--dir", str(testing_dir), timeout=300)
+        assert clean.returncode == cli.EXIT_PASS, clean.stderr
+        clean_out = clean.stdout
+        assert (f"cleaning run {run_dir.name} "
+                f"(LXD project '{project}')") in clean_out
+        assert (f"removing container '{instance_name}' (Running) with "
+                "snapshots: pre-upgrade, post-upgrade") in clean_out
+        assert f"deleting the now-empty project '{project}'" in clean_out
+        assert not lxd.project_exists(tool_client, project)
+        # the run's artifacts on disk survive clean
+        assert (run_dir / "state.json").is_file()
+        assert (run_dir / "result.json").is_file()
+
+        # -- idempotent: the project is already gone ------------------
+        clean_again = run_tool("clean", "--dir", str(testing_dir),
+                               timeout=300)
+        assert clean_again.returncode == cli.EXIT_PASS, clean_again.stderr
+        assert "project is absent — nothing to clean." in clean_again.stdout
+
+        # -- restore after clean: a clear error, not a traceback ------
+        restore_gone = run_tool("restore", "pre", "--dir", str(testing_dir),
+                                timeout=300)
+        assert restore_gone.returncode == cli.EXIT_ERROR
+        assert f"instance '{instance_name}' not found in project" \
+            in restore_gone.stderr
+    finally:
+        # self-cleaning safety net for any failure above
+        _force_delete_project_with_retries(tool_client, project)
 
     after = sorted(p.name for p in host_client.projects.all())
     assert after == before, "host must be left exactly as found"
