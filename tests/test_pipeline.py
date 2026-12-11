@@ -7,6 +7,7 @@ pylxd client — no LXD, no sockets.
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
@@ -17,7 +18,12 @@ from upgrade_verify import pipeline, sources as sources_module
 from upgrade_verify import state as state_module
 from upgrade_verify.manifest import PackagesBlock, SourcesBlock, Toggles
 from tests import fake_lxd
-from tests.conftest import FIXTURES, VALID_MANIFEST_YAML, write_manifest
+from tests.conftest import (
+    FIXTURES,
+    VALID_MANIFEST_YAML,
+    collector_output,
+    write_manifest,
+)
 
 #: The stock noble-image deb822 file, as `cat` would return it.
 NOBLE_SOURCES = (FIXTURES / "ubuntu.sources").read_text(encoding="utf-8")
@@ -102,26 +108,30 @@ class TestPhaseSpecs:
         )
         assert by_id["hooks_after_provision"].timeout == m.timeouts.hook
         assert by_id["hooks_after_baseline"].timeout == m.timeouts.hook
-        assert by_id["health_probe"].timeout == m.timeouts.probe
+        # same pattern for the health probe: the phase's own poll loop
+        # enforces timeouts.probe; the executor join sits above it
+        assert by_id["health_probe"].timeout == (
+            m.timeouts.probe + manifest_module.PROBE_PHASE_OVERHEAD
+        )
         # phases without a manifest timeout get sensible defaults
         assert by_id["provision"].timeout >= 10 * 60
         assert by_id["verdict"].timeout == 60
 
-    def test_behaviours_registered_through_increment_6(self, tmp_path: Path):
+    def test_all_fourteen_phases_have_behaviours(self, tmp_path: Path):
+        """Increment 7 completes the pipeline: every phase of the fixed
+        14-phase order is implemented (nothing stops with verdict
+        ``aborted`` any more)."""
         m = load_manifest(tmp_path)
         specs = pipeline.phase_specs(m)
-        implemented = {s.id for s in specs if s.run is not None}
-        assert implemented == {
-            "provision",
-            "hooks_after_provision", "preconditions", "baseline",
-            "reboot_baseline", "hooks_after_baseline",
+        assert [s.id for s in specs] == [
+            "provision", "hooks_after_provision", "preconditions",
+            "baseline", "reboot_baseline", "hooks_after_baseline",
             "snapshot_pre_upgrade", "upgrade", "snapshot_post_upgrade",
-            "hooks_after_upgrade", "reboot_post_upgrade",
-        }
-        # the phases that still stop the run cleanly (increment 7)
-        assert [s.id for s in specs if s.run is None] == [
-            "health_probe", "checks", "verdict",
+            "hooks_after_upgrade", "reboot_post_upgrade", "health_probe",
+            "checks", "verdict",
         ]
+        assert all(s.run is not None for s in specs)
+        assert set(pipeline._BEHAVIOURS) == {s.id for s in specs}
 
 
 # ---------------------------------------------------------------------------
@@ -433,7 +443,11 @@ class TestProvisionPhase:
         self, tmp_path: Path
     ):
         client = fake_lxd.FakeClient(
-            project="uv-unit", create_instance_kwargs={"stdout": "noble\n"}
+            project="uv-unit",
+            create_instance_kwargs={"exec_results": [
+                fake_lxd.FakeExecResult(0, "noble\n"),   # os-release
+                fake_lxd.FakeExecResult(0, "amd64\n"),   # architecture
+            ]},
         )
         store = make_store(tmp_path)
         m = load_manifest(tmp_path)
@@ -451,20 +465,41 @@ class TestProvisionPhase:
             "server": "https://cloud-images.ubuntu.com/releases/",
             "alias": "24.04",
         }
-        # ... started, and asked for its base codename
+        # ... started, and asked for its base codename + architecture
         instance = client.instances.created[0]
         assert ("start", 30, True, True) in instance.calls
         argv = instance.execute_calls[0][0]
         assert "os-release" in " ".join(argv)
+        assert list(instance.execute_calls[1][0]) == \
+            ["dpkg", "--print-architecture"]
         # unique name recorded in state before anything else
         assert ctx.state["instance"] == body["name"]
-        # base codename read from /etc/os-release
+        # base codename read from /etc/os-release; arch actually used
         assert ctx.state["base_codename"] == "noble"
+        assert ctx.state["arch"] == "amd64"
         # progress lines were journalled
         messages = [e["msg"] for e in store.read_events()
                     if e["type"] == "log"]
         assert any("creating container" in msg for msg in messages)
-        assert "base codename: noble" in messages
+        assert "base codename: noble (architecture amd64)" in messages
+
+    def test_arch_read_failure_is_tolerated(self, tmp_path: Path):
+        """The arch is metadata, not a gate: a failing read records
+        ``arch: None`` and the phase still completes."""
+        client = fake_lxd.FakeClient(
+            project="uv-unit",
+            create_instance_kwargs={"exec_results": [
+                fake_lxd.FakeExecResult(0, "noble\n"),
+                fake_lxd.FakeExecResult(127, "", "dpkg-query: not found"),
+            ]},
+        )
+        store = make_store(tmp_path)
+        m = load_manifest(tmp_path)
+        ctx = make_context(store, client=client, manifest=m)
+        ctx.image = manifest_module.parse_image_ref(m.image)
+        pipeline._BEHAVIOURS["provision"](ctx)
+        assert ctx.state["base_codename"] == "noble"
+        assert ctx.state["arch"] is None
 
     def test_instance_names_are_unique_per_run(self, tmp_path: Path):
         names = set()
@@ -1024,7 +1059,10 @@ class TestSnapshotPhase:
         return ctx, store, instance
 
     def test_pre_snapshot_creates_and_records(self, tmp_path: Path):
-        ctx, store, instance = self._snapshot_env(tmp_path)
+        # the pre phase first collects the container state
+        ctx, store, instance = self._snapshot_env(tmp_path, exec_results=[
+            fake_lxd.FakeExecResult(0, collector_output()),
+        ])
         pipeline._BEHAVIOURS["snapshot_pre_upgrade"](ctx)
         assert instance.snapshot_names == ["pre-upgrade"]
         assert ("snapshot-create", "pre-upgrade", False, True) \
@@ -1032,15 +1070,38 @@ class TestSnapshotPhase:
         assert ctx.state["snapshots"]["pre"]["name"] == "pre-upgrade"
         # the restore/compare reference is what later increments resolve
         assert store.read_state()["snapshots"]["pre"]["created_at"]
+        # the collected pre-state landed in states/pre.json
+        pre = json.loads((store.run_dir / "states" / "pre.json")
+                         .read_text(encoding="utf-8"))
+        assert pre["os_release"]["VERSION_CODENAME"] == "noble"
+        assert pre["os_release"]["VERSION_ID"] == "24.04"
+        assert pre["packages"]["sl"]["version"] == "1.0.0"
+        assert pre["essential"] == ["bash"]
+        assert "noble-updates" in pre["sources"]
+
+    def test_pre_snapshot_collection_failure_fails_the_phase(
+        self, tmp_path: Path
+    ):
+        ctx, store, instance = self._snapshot_env(tmp_path, exec_results=[
+            fake_lxd.FakeExecResult(1, "", "dpkg-query: boom"),
+        ])
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["snapshot_pre_upgrade"](ctx)
+        assert "collecting the container state failed" in str(excinfo.value)
+        assert instance.snapshot_names == []  # nothing was snapshotted
 
     def test_post_snapshot_creates_and_records(self, tmp_path: Path):
         ctx, store, instance = self._snapshot_env(tmp_path)
         pipeline._BEHAVIOURS["snapshot_post_upgrade"](ctx)
         assert instance.snapshot_names == ["post-upgrade"]
         assert ctx.state["snapshots"]["post"]["name"] == "post-upgrade"
+        # the post phase collects nothing (the checks phase does)
+        assert instance.execute_calls == []
 
     def test_pre_and_post_snapshots_coexist_in_one_run(self, tmp_path: Path):
-        ctx, store, instance = self._snapshot_env(tmp_path)
+        ctx, store, instance = self._snapshot_env(tmp_path, exec_results=[
+            fake_lxd.FakeExecResult(0, collector_output()),
+        ])
         pipeline._BEHAVIOURS["snapshot_pre_upgrade"](ctx)
         pipeline._BEHAVIOURS["snapshot_post_upgrade"](ctx)
         assert sorted(instance.snapshot_names) == ["post-upgrade",
@@ -1049,7 +1110,9 @@ class TestSnapshotPhase:
 
     def test_snapshot_failure_fails_the_phase(self, tmp_path: Path):
         ctx, store, instance = self._snapshot_env(
-            tmp_path, fail_snapshot=True)
+            tmp_path, fail_snapshot=True, exec_results=[
+                fake_lxd.FakeExecResult(0, collector_output()),
+            ])
         with pytest.raises(pipeline.PhaseError) as excinfo:
             pipeline._BEHAVIOURS["snapshot_pre_upgrade"](ctx)
         assert "cannot create snapshot 'pre-upgrade'" in str(excinfo.value)
@@ -1613,3 +1676,326 @@ class TestUpgradeNoOpDetection:
             pipeline.VERDICT_FAIL
         assert "preflight failed with exit code 2" \
             in ctx.state["phases"][0]["error"]
+
+
+# ---------------------------------------------------------------------------
+# Increment 7: health probe, checks (+ assertions), verdict
+# ---------------------------------------------------------------------------
+
+#: A manifest for the checks/verdict phases: one command assertion whose
+#: script lets the test pass/fail it on demand.
+CHECKS_MANIFEST_YAML = (
+    'image: "ubuntu:24.04"\n'
+    "upgrade:\n"
+    "  kind: lts\n"
+    "  upgrader: published\n"
+    "timeouts:\n"
+    "  probe: 1s\n"
+    "assertions:\n"
+    "  packages_present: [bash]\n"
+    "  commands:\n"
+    "    - run: \"echo probe-ok\"\n"
+    "      expect_rc: 0\n"
+)
+
+
+def checks_env(
+    tmp_path: Path,
+    manifest_yaml: str = CHECKS_MANIFEST_YAML,
+    *,
+    instance_kwargs: dict | None = None,
+):
+    """A context + fake running container for the increment-7 phases.
+
+    The run state is seeded with everything the earlier phases would
+    have recorded: phases (all done — both reboots), a passing health
+    probe, the flavour seed, the upgrade record and states/pre.json on
+    disk. The final attempt's main.log is seeded on the run's logs dir.
+    """
+    write_manifest(tmp_path, manifest_yaml)
+    m = manifest_module.load_manifest(tmp_path).manifest
+    client = fake_lxd.FakeClient(project="uv-unit")
+    instance = client.add_instance("uv-inc7", status="Running",
+                                   **(instance_kwargs or {}))
+    store = make_store(tmp_path)
+    ctx = make_context(store, client=client, manifest=m)
+    ctx.state["instance"] = "uv-inc7"
+    ctx.state["base_codename"] = "noble"
+    ctx.state["arch"] = "amd64"
+    ctx.state["phases"] = [
+        {"id": phase_id, "title": phase_id, "status": "done",
+         "started_at": None, "finished_at": None, "duration": 1.0,
+         "error": None}
+        for phase_id in ("provision", "hooks_after_provision",
+                         "preconditions", "baseline", "reboot_baseline",
+                         "hooks_after_baseline", "snapshot_pre_upgrade",
+                         "upgrade", "snapshot_post_upgrade",
+                         "hooks_after_upgrade", "reboot_post_upgrade",
+                         "health_probe", "checks", "verdict")
+    ]
+    ctx.state["health_probe"] = {
+        "status": "pass", "system_state": "running", "pid1": "systemd",
+        "detail": "container Running; shell reachable; systemd system "
+                  "state: running",
+    }
+    ctx.state["flavor"] = None
+    ctx.state["upgrade"] = {"attempts_used": 1, "retried": False,
+                            "exit_code": 0}
+    compare_module = __import__("upgrade_verify.compare", fromlist=["x"])
+    pre = compare_module.parse_collected_output(collector_output())
+    store.write_json("states/pre.json", pre)
+    main_log = ("2026-12-11 09:00:01,101 INFO release-upgrader version "
+                "'1' started\n"
+                "2026-12-11 09:00:01,401 DEBUG Upgrading from noble "
+                "to resolute\n")
+    store.write_log("attempt-1/main.log", main_log)
+    return ctx, store, instance, m
+
+
+class TestHealthProbePhase:
+    def _probe_env(self, tmp_path: Path, **instance_kwargs):
+        m = load_manifest(tmp_path)
+        client = fake_lxd.FakeClient(project="uv-unit")
+        instance = client.add_instance("uv-hp", status="Running",
+                                       **instance_kwargs)
+        store = make_store(tmp_path)
+        ctx = make_context(store, client=client, manifest=m)
+        ctx.state["instance"] = "uv-hp"
+        return ctx, store, instance
+
+    def test_pass_on_first_poll_records_the_result(self, tmp_path: Path):
+        ctx, store, instance = self._probe_env(tmp_path, exec_results=[
+            fake_lxd.FakeExecResult(0, "systemd\n---\nrunning\n"),
+        ])
+        pipeline._BEHAVIOURS["health_probe"](ctx)
+        probe = ctx.state["health_probe"]
+        assert probe["status"] == "pass"
+        assert probe["system_state"] == "running"
+        assert probe["pid1"] == "systemd"
+        assert "shell reachable" in probe["detail"]
+        # the health_probe check's input is exactly this record
+        assert store.read_state()["health_probe"]["status"] == "pass"
+
+    def test_degraded_is_accepted_after_polling(self, tmp_path: Path):
+        # a container still booting reports "starting" first: the probe
+        # polls (degraded is acceptable — failed non-essential units are
+        # normal in containers and must not over-assert a failure)
+        ctx, store, instance = self._probe_env(tmp_path, exec_results=[
+            fake_lxd.FakeExecResult(0, "systemd\n---\nstarting\n"),
+            fake_lxd.FakeExecResult(1, "systemd\n---\ndegraded\n"),
+        ])
+        pipeline._BEHAVIOURS["health_probe"](ctx)
+        assert ctx.state["health_probe"]["system_state"] == "degraded"
+
+    def test_not_running_fails_the_phase(self, tmp_path: Path):
+        ctx, store, instance = self._probe_env(tmp_path)
+        instance._status = "Stopped"
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["health_probe"](ctx)
+        assert "is not Running after the post-upgrade reboot" \
+            in str(excinfo.value)
+        assert "health_probe" not in ctx.state
+
+    def test_never_coming_up_fails_within_the_probe_budget(
+        self, tmp_path: Path
+    ):
+        # every poll reports "starting": bounded by timeouts.probe (1s
+        # in this manifest), never the executor's safety net
+        m = load_manifest(tmp_path, CHECKS_MANIFEST_YAML)
+        client = fake_lxd.FakeClient(project="uv-unit")
+        instance = client.add_instance(
+            "uv-hp2", status="Running",
+            stdout="systemd\n---\nstarting\n")
+        store = make_store(tmp_path)
+        ctx = make_context(store, client=client, manifest=m)
+        ctx.state["instance"] = "uv-hp2"
+        started = time.monotonic()
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["health_probe"](ctx)
+        assert time.monotonic() - started < 5
+        assert "did not come up within 1s" in str(excinfo.value)
+        assert "starting" in str(excinfo.value)
+
+    def test_cancelled_probe_returns_without_raising(self, tmp_path: Path):
+        ctx, store, instance = self._probe_env(tmp_path)
+        ctx.cancel_event.set()
+        pipeline._BEHAVIOURS["health_probe"](ctx)
+        assert "health_probe" not in ctx.state
+
+
+class TestChecksPhase:
+    def test_all_checks_pass_and_are_recorded(self, tmp_path: Path):
+        post = collector_output(codename="resolute", release="26.04",
+                                package_versions={"bash": "5.4-1"})
+        ctx, store, instance, m = checks_env(tmp_path, instance_kwargs={
+            "exec_results": [
+                fake_lxd.FakeExecResult(0, post),    # post-state collect
+                fake_lxd.FakeExecResult(0, ""),      # dpkg --audit
+                fake_lxd.FakeExecResult(0, "probe-ok\n"),  # command assert
+            ]})
+        pipeline._BEHAVIOURS["checks"](ctx)
+
+        checks = {c["id"]: c for c in ctx.state["checks"]}
+        assert list(checks) == list(manifest_module.CHECK_IDS)
+        assert all(c["status"] == "pass" for c in checks.values())
+        # spot-check the details the checks reasoned from
+        assert "noble" in checks["release_changed"]["detail"]
+        assert "resolute" in checks["release_changed"]["detail"]
+        assert "matches the target the upgrader intended" \
+            in checks["release_changed"]["detail"]
+        assert checks["sources_rewritten"]["status"] == "pass"
+        # states/post.json was written; assertions recorded individually
+        post_state = json.loads((store.run_dir / "states" / "post.json")
+                                .read_text(encoding="utf-8"))
+        assert post_state["os_release"]["VERSION_CODENAME"] == "resolute"
+        assertion_ids = [a["id"] for a in ctx.state["assertions"]]
+        assert assertion_ids == ["packages_present[0]",
+                                 "essential_preserved", "commands[0]"]
+        assert all(a["status"] == "pass"
+                   for a in ctx.state["assertions"])
+        # a passing checks phase is done — the verdict phase decides
+        assert ctx.state.get("verdict") is None
+
+    def test_failing_checks_are_recorded_not_raised(self, tmp_path: Path):
+        # the stub-equivalent container did NOT change release: the
+        # release/sources checks fail, but the phase completes and the
+        # failures are recorded for the verdict phase.
+        ctx, store, instance, m = checks_env(tmp_path, instance_kwargs={
+            "exec_results": [
+                fake_lxd.FakeExecResult(0, collector_output()),
+                fake_lxd.FakeExecResult(0, "bash with problems!"),  # audit
+                fake_lxd.FakeExecResult(0, "probe-ok\n"),
+            ]})
+        pipeline._BEHAVIOURS["checks"](ctx)
+        checks = {c["id"]: c for c in ctx.state["checks"]}
+        assert checks["release_changed"]["status"] == "fail"
+        assert "did not change" in checks["release_changed"]["detail"]
+        assert checks["sources_rewritten"]["status"] == "fail"
+        assert checks["packages_clean"]["status"] == "fail"
+        assert "dpkg --audit reported" in checks["packages_clean"]["detail"]
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert any(m.startswith("checks completed — failing")
+                   for m in messages)
+
+    def test_missing_pre_state_fails_the_phase(self, tmp_path: Path):
+        ctx, store, instance, m = checks_env(tmp_path, instance_kwargs={
+            "exec_results": [
+                fake_lxd.FakeExecResult(0, collector_output()),
+            ]})
+        (store.run_dir / "states" / "pre.json").unlink()
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["checks"](ctx)
+        assert "cannot evaluate the checks" in str(excinfo.value)
+
+    def test_post_state_collection_failure_fails_the_phase(
+        self, tmp_path: Path
+    ):
+        ctx, store, instance, m = checks_env(tmp_path, instance_kwargs={
+            "exec_results": [fake_lxd.FakeExecResult(1, "", "boom")],
+        })
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["checks"](ctx)
+        assert "collecting the container state failed" in str(excinfo.value)
+
+    def test_missing_final_main_log_fails_the_log_check(
+        self, tmp_path: Path
+    ):
+        ctx, store, instance, m = checks_env(tmp_path, instance_kwargs={
+            "exec_results": [
+                fake_lxd.FakeExecResult(0, collector_output(
+                    codename="resolute", release="26.04")),
+                fake_lxd.FakeExecResult(0, ""),
+                fake_lxd.FakeExecResult(0, "probe-ok\n"),
+            ]})
+        (store.logs_path / "attempt-1" / "main.log").unlink()
+        pipeline._BEHAVIOURS["checks"](ctx)
+        checks = {c["id"]: c for c in ctx.state["checks"]}
+        assert checks["upgrade_log_clean"]["status"] == "fail"
+        assert "no main.log was archived" in checks["upgrade_log_clean"]["detail"]
+
+    def test_disabled_checks_are_recorded_as_skipped(self, tmp_path: Path):
+        manifest_yaml = CHECKS_MANIFEST_YAML + (
+            "checks:\n  enabled: [release_changed, assertions_pass]\n"
+        )
+        ctx, store, instance, m = checks_env(
+            tmp_path, manifest_yaml, instance_kwargs={
+                "exec_results": [
+                    fake_lxd.FakeExecResult(0, collector_output(
+                        codename="resolute", release="26.04")),
+                    fake_lxd.FakeExecResult(0, ""),
+                    fake_lxd.FakeExecResult(0, "probe-ok\n"),
+                ]})
+        pipeline._BEHAVIOURS["checks"](ctx)
+        checks = {c["id"]: c for c in ctx.state["checks"]}
+        assert checks["release_changed"]["status"] == "pass"
+        assert checks["assertions_pass"]["status"] == "pass"
+        for disabled in ("sources_rewritten", "packages_clean", "reboots_ok",
+                         "health_probe", "upgrade_log_clean",
+                         "flavor_seed_preserved"):
+            assert checks[disabled]["status"] == "skipped"
+
+
+class TestVerdictPhase:
+    def test_all_passing_yields_pass(self, tmp_path: Path):
+        ctx, store, instance, m = checks_env(tmp_path)
+        ctx.state["checks"] = [
+            {"id": cid, "status": "pass", "detail": "ok"}
+            for cid in manifest_module.CHECK_IDS
+        ]
+        ctx.state["assertions"] = [
+            {"id": "essential_preserved", "status": "pass", "detail": "ok"}
+        ]
+        pipeline._BEHAVIOURS["verdict"](ctx)
+        assert ctx.state["verdict"] == "pass"
+        assert store.read_state()["verdict"] == "pass"
+
+    def test_one_failing_check_yields_fail(self, tmp_path: Path):
+        ctx, store, instance, m = checks_env(tmp_path)
+        ctx.state["checks"] = [
+            {"id": "release_changed", "status": "pass", "detail": "ok"},
+            {"id": "sources_rewritten", "status": "fail", "detail": "stale"},
+        ]
+        ctx.state["assertions"] = []
+        pipeline._BEHAVIOURS["verdict"](ctx)
+        assert ctx.state["verdict"] == "fail"
+
+    def test_warn_and_skipped_do_not_fail_the_verdict(self, tmp_path: Path):
+        ctx, store, instance, m = checks_env(tmp_path)
+        ctx.state["checks"] = [
+            {"id": "release_changed", "status": "warn", "detail": "mismatch"},
+            {"id": "sources_rewritten", "status": "pass", "detail": "ok"},
+            {"id": "packages_clean", "status": "skipped", "detail": "off"},
+        ]
+        ctx.state["assertions"] = [
+            {"id": "essential_preserved", "status": "skipped",
+             "detail": "disabled"},
+        ]
+        pipeline._BEHAVIOURS["verdict"](ctx)
+        assert ctx.state["verdict"] == "pass"
+
+    def test_failing_assertion_yields_fail(self, tmp_path: Path):
+        ctx, store, instance, m = checks_env(tmp_path)
+        ctx.state["checks"] = []
+        ctx.state["assertions"] = [
+            {"id": "commands[0]", "status": "fail", "detail": "rc 1"},
+        ]
+        pipeline._BEHAVIOURS["verdict"](ctx)
+        assert ctx.state["verdict"] == "fail"
+
+    def test_the_executor_honours_the_verdict_phase_decision(
+        self, tmp_path: Path
+    ):
+        """A full pass through Pipeline.execute(): the verdict phase's
+        recorded verdict wins over the default all-phases-done 'pass'
+        (the executor's documented increment-7 contract)."""
+        ctx, store, instance, m = checks_env(tmp_path)
+        ctx.state["checks"] = [
+            {"id": "release_changed", "status": "fail", "detail": "stale"},
+        ]
+        ctx.state["assertions"] = []
+        specs = [pipeline.PhaseSpec(
+            id="verdict", title="verdict", timeout=None,
+            run=pipeline._BEHAVIOURS["verdict"])]
+        assert pipeline.Pipeline(ctx, specs).execute() == \
+            pipeline.VERDICT_FAIL

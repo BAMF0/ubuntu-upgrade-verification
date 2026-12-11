@@ -146,6 +146,20 @@ class TestIncrementalParser:
         assert parser.flush() == []
 
 
+def test_intended_target_reads_the_last_upgrading_marker():
+    """Check #1's reference: the target the upgrader intended, from the
+    final attempt's archived main.log."""
+    log = ("2026-12-11 09:00:01,401 DEBUG Upgrading from noble to "
+           "resolute\n")
+    assert logparse.intended_target(log) == "resolute"
+    assert logparse.intended_target("no marker here\n") is None
+    assert logparse.intended_target("") is None
+    # the LAST marker wins (a re-run inside one log)
+    twice = log + ("2026-12-11 09:10:01,401 DEBUG Upgrading from noble "
+                   "to plucky\n")
+    assert logparse.intended_target(twice) == "plucky"
+
+
 def test_fixture_files_exist():
     for name in ("main.log", "main-failure.log"):
         assert (Path(FIXTURES) / name).is_file()

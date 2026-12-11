@@ -105,6 +105,25 @@ def extract_error_lines(text: str) -> list[str]:
             if _LEVEL_RE.match(line) is not None]
 
 
+#: The ``Upgrading from X to Y`` marker (a sub-step AND the record of the
+#: target the upgrader intended — the release check's reference).
+_UPGRADING_RE = re.compile(r"Upgrading from (?P<from>\S+) to (?P<to>\S+)")
+
+
+def intended_target(text: str) -> str | None:
+    """The codename the upgrader intended to reach, or ``None``.
+
+    The ``to`` codename of the LAST ``Upgrading from X to Y`` marker in
+    the final attempt's archived ``main.log`` (both subjects log it;
+    verified in the checkout's Controller). Used by the release check
+    to compare the intended target against the resulting release.
+    """
+    match = None
+    for match in _UPGRADING_RE.finditer(text):
+        pass
+    return match.group("to") if match is not None else None
+
+
 class IncrementalParser:
     """Feeds text chunks in, yields complete-line sub-steps.
 

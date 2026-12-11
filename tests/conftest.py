@@ -72,6 +72,39 @@ def write_manifest(
     return path
 
 
+def collector_output(
+    *,
+    codename: str = "noble",
+    release: str = "24.04",
+    package_versions: dict[str, str] | None = None,
+    essential: tuple[str, ...] = ("bash",),
+    manual: tuple[str, ...] = ("bash", "sl"),
+) -> str:
+    """A scripted :data:`upgrade_verify.compare.COLLECT_SCRIPT` output
+    for the fake container's exec (the pre/post state collectors)."""
+    packages = {"bash": "5.2-1", "sl": "1.0.0"}
+    packages.update(package_versions or {})
+    lines = [
+        "uv:os-release",
+        f'PRETTY_NAME="Ubuntu {release} LTS"',
+        f"VERSION_ID={release}",
+        f"VERSION_CODENAME={codename}",
+        "ID=ubuntu",
+        "uv:packages",
+    ]
+    for name, version in packages.items():
+        lines.append(f"ii |{name}|{version}")
+    lines.append("uv:essential")
+    lines.extend(f"{name}|yes" for name in essential)
+    lines.append("notessential|no")
+    lines.append("uv:manual")
+    lines.extend(manual)
+    lines.append("uv:sources")
+    lines.append("### /etc/apt/sources.list.d/ubuntu.sources")
+    lines.append(f"Suites: {codename} {codename}-updates {codename}-security")
+    return "\n".join(lines) + "\n"
+
+
 @pytest.fixture
 def manifest_dir(tmp_path: Path) -> Path:
     """A testing directory containing the valid fixture manifest."""

@@ -3,7 +3,8 @@
 Verbs (proposal §6): ``run``, ``status``, ``restore``, ``compare``,
 ``clean``. Global flags: ``--dir``, ``--manifest``, ``--pool``; ``run``
 additionally accepts ``--dry-run``, ``--project`` and ``--arg``,
-``status`` accepts ``--watch`` plus an optional ``RUN`` argument, and
+``status`` accepts ``--watch`` plus an optional ``RUN`` argument,
+``compare`` accepts ``--json`` plus an optional ``RUN`` argument, and
 ``clean`` accepts ``--force``.
 
 Exit codes: ``0`` pass, ``1`` fail, ``2`` tool/usage error.
@@ -17,19 +18,23 @@ and ``status``/``status --watch`` rendering a run's checklist from its
 state/events. Increment 5 filled the pipeline through the baseline reboot
 emulation: hooks (all three phases), preconditions (flavour seed, deb822
 sources, packages), baseline (apt update + unattended full-upgrade) and
-reboot emulation. Increment 6 adds the pre/post-upgrade snapshots and the
-upgrade phase (detached runner + poll loop, per-attempt log archiving,
-retries from the pre-upgrade snapshot, ``no_upgrade`` clean stop). The
-pipeline still stops cleanly at the first phase that is not implemented
-yet (verdict ``aborted``, exit code 1) — the health probe, checks and
-verdict (increment 7); ``restore`` and ``compare`` remain stubs exiting
-``2``.
+reboot emulation. Increment 6 added the pre/post-upgrade snapshots and
+the upgrade phase (detached runner + poll loop, per-attempt log
+archiving, retries from the pre-upgrade snapshot, ``no_upgrade`` clean
+stop). Increment 7 completes the pipeline: the health probe, the
+checks+assertions and the verdict phase — a finished ``run`` writes
+``result.json`` into the run dir, prints the human-readable summary and
+exits 0/1 (``no_upgrade`` still exits 0), and ``compare`` diffs a run's
+collected ``states/pre.json`` vs ``states/post.json`` (``--json`` for
+the machine-readable form). ``restore`` remains a stub exiting ``2``
+until increment 8.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import sys
 import time
 from collections.abc import Callable, Sequence
@@ -151,13 +156,32 @@ def build_parser() -> argparse.ArgumentParser:
                  "it; maps to 'lxc project delete -f')",
         )
 
+    def configure_compare(compare_parser: argparse.ArgumentParser) -> None:
+        compare_parser.add_argument(
+            "--json",
+            action="store_true",
+            help="print the pre/post diff as JSON instead of text",
+        )
+        compare_parser.add_argument(
+            "run",
+            nargs="?",
+            default=None,
+            metavar="RUN",
+            help="run id or directory name (default: the newest run in "
+                 "the testing directory)",
+        )
+
     add_verb("run", "run an upgrade verification", configure_run)
     add_verb(
         "status", "show a run's checklist (phases, timings, verdict)",
         configure_status,
     )
     add_verb("restore", "restore a run's container to its pre/post-upgrade snapshot")
-    add_verb("compare", "diff a run's pre/post-upgrade states")
+    add_verb(
+        "compare",
+        "diff a run's pre/post-upgrade states (packages, os-release, sources)",
+        configure_compare,
+    )
     add_verb(
         "clean",
         "remove the tool's LXD project (instances, snapshots, project)",
@@ -241,11 +265,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
     snapshot capability) happens before the run directory is created —
     failures there are tool errors (exit 2, nothing recorded). The run
     directory, ``state.json`` and ``events.jsonl`` then track the
-    pipeline live. A phase that is not implemented yet stops the run
-    cleanly with verdict ``aborted`` (exit 1) — expected at the current
-    stage of implementation. The upgrade phase's no-op detection ends
-    the run with verdict ``no_upgrade`` and exit code 0 (environmental,
-    not a failure).
+    pipeline live. With increment 7 every phase is implemented: a run
+    that reaches the verdict phase gets its checks+assertions recorded
+    and exits 0 (``pass``) or 1 (``fail``); ``result.json`` and the
+    human-readable summary are written from the completed run state —
+    uniformly, so an early phase failure or the upgrade phase's
+    ``no_upgrade`` clean stop still produce both (the no-op keeps
+    exiting 0: environmental, not a failure).
     """
     # The manifest is loaded and validated BEFORE any LXD/pipeline
     # import (increment 5 review follow-up): a missing or invalid
@@ -253,7 +279,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     loaded = _load_manifest(args)
     if loaded is None:
         return EXIT_ERROR
-    from . import checklist, lxd, pipeline  # lazy: dry runs stay pylxd-free
+    from . import checklist, lxd, pipeline, report  # lazy: dry runs stay pylxd-free
     from . import state as run_state
 
     try:
@@ -318,6 +344,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         "base_codename": plan.base_codename,
         "upgrade_kind": kind,
         "upgrader": resolved_manifest.upgrade.upgrader,
+        "lxd_version": lxd.server_version(client),
         "started_at": run_state.now_iso(),
         "finished_at": None,
         "current_phase": None,
@@ -356,16 +383,27 @@ def _cmd_run(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return EXIT_ERROR
 
-    # -- summary -----------------------------------------------------------
+    # -- result.json + human-readable summary ------------------------------
+    # The verdict phase recorded the checks' verdict in the run state;
+    # both artifacts are materialized here from the COMPLETED state
+    # (finished_at set) — uniformly for pass, fail, no_upgrade and the
+    # defensive aborted path, so every finished run has a result.json.
     print()
     print(f"run directory: {run_dir}", flush=True)
-    stop_phase = run_state_dict.get("current_phase")
-    stopped = next(
-        (entry for entry in run_state_dict.get("phases", [])
-         if entry.get("id") == stop_phase),
-        None,
-    )
+    result: dict | None = None
+    try:
+        result = report.build_result(run_state_dict, run_dir)
+        report.write_result(store, result)
+    except run_state.StateError as exc:
+        print(f"upgrade-verify: cannot write result.json: {exc}",
+              file=sys.stderr)
     if verdict == pipeline.VERDICT_ABORTED:
+        stop_phase = run_state_dict.get("current_phase")
+        stopped = next(
+            (entry for entry in run_state_dict.get("phases", [])
+             if entry.get("id") == stop_phase),
+            None,
+        )
         detail = f": {stopped['error']}" if stopped and stopped.get("error") else ""
         print(
             f"upgrade-verify: run aborted at phase '{stop_phase}'{detail}",
@@ -378,13 +416,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return EXIT_FAIL
-    if verdict == pipeline.VERDICT_FAIL:
-        detail = f": {stopped['error']}" if stopped and stopped.get("error") else ""
-        print(
-            f"upgrade-verify: run failed at phase '{stop_phase}'{detail}",
-            file=sys.stderr,
-        )
-        return EXIT_FAIL
     if verdict == pipeline.VERDICT_NO_UPGRADE:
         # User decision (proposal §6): the subject reported there is
         # nothing to upgrade — environmental, not a failure; exit 0.
@@ -392,9 +423,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
             or "the subject reported no new release"
         print(f"no upgrade available — {reason}", flush=True)
         print(f"verdict: {verdict}", flush=True)
+        print(f"result: {run_dir / 'result.json'}", flush=True)
         return EXIT_PASS
-    print(f"verdict: {verdict}", flush=True)
-    return EXIT_PASS
+    if result is not None:
+        print(report.format_summary(result, run_dir), end="", flush=True)
+    else:
+        print(f"verdict: {verdict}", flush=True)
+    return EXIT_PASS if verdict == pipeline.VERDICT_PASS else EXIT_FAIL
 
 
 # ---------------------------------------------------------------------------
@@ -410,8 +445,11 @@ def _render_run(
     *,
     clear: bool = False,
 ) -> int:
-    """Render one run's checklist once; exit code 2 on unreadable state."""
-    from . import checklist
+    """Render one run's checklist once; exit code 2 on unreadable state.
+
+    A finished run with a ``result.json`` also gets the human-readable
+    summary appended (the same block ``run`` prints at the end)."""
+    from . import checklist, report
     from . import state as run_state
 
     try:
@@ -423,6 +461,14 @@ def _render_run(
     if clear and sys.stdout.isatty():
         sys.stdout.write("\x1b[2J\x1b[H")  # clear screen, cursor home
     sys.stdout.write(checklist.render(run_state_data, events))
+    if run_state_data.get("finished_at"):
+        try:
+            result = report.read_result(run_dir)
+        except run_state.StateError:
+            result = None  # a run that died before writing result.json
+        if result is not None:
+            sys.stdout.write("\n")
+            sys.stdout.write(report.format_summary(result, run_dir))
     sys.stdout.flush()
     return EXIT_PASS
 
@@ -554,14 +600,47 @@ def _cmd_clean(args: argparse.Namespace) -> int:
         return EXIT_ERROR
 
 
+# ---------------------------------------------------------------------------
+# compare: pre/post state diff
+# ---------------------------------------------------------------------------
+
+
+def _cmd_compare(args: argparse.Namespace) -> int:
+    """Diff a run's ``states/pre.json`` vs ``states/post.json``.
+
+    Exit code 0 on a successful diff — a diff is a result, not a
+    failure; exit 2 only when the run or its states cannot be resolved.
+    """
+    from . import compare
+    from . import state as run_state
+
+    testing_dir = Path(args.dir) if args.dir else Path.cwd()
+    try:
+        run_dir = run_state.resolve_run(testing_dir, args.run)
+    except run_state.StateError as exc:
+        print(f"upgrade-verify: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    try:
+        pre = compare.load_state_file(compare.state_file_path(run_dir, "pre"))
+        post = compare.load_state_file(compare.state_file_path(run_dir, "post"))
+    except compare.StateCollectionError as exc:
+        print(f"upgrade-verify: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    diff = compare.diff_states(pre, post)
+    if args.json:
+        sys.stdout.write(json.dumps(diff, indent=2, sort_keys=True) + "\n")
+    else:
+        sys.stdout.write(compare.format_diff(diff, run_id=run_dir.name))
+    return EXIT_PASS
+
+
 def dispatch(args: argparse.Namespace) -> int:
     """Execute a parsed verb; return the process exit code.
 
-    Increment 5: ``run --dry-run``, the real ``run`` (pipeline through
-    the baseline reboot emulation; stops cleanly at the first
-    not-yet-implemented phase), ``status``/``status --watch`` and the
-    scaffolding ``clean`` are implemented. ``restore`` and ``compare``
-    remain stubs exiting ``2``.
+    Increment 7: ``run`` (full pipeline, result.json + summary),
+    ``status``/``status --watch``, ``compare`` and the scaffolding
+    ``clean`` are implemented. ``restore`` remains a stub exiting ``2``
+    until increment 8.
     """
     if args.verb == "run":
         if args.dry_run:
@@ -569,6 +648,8 @@ def dispatch(args: argparse.Namespace) -> int:
         return _cmd_run(args)
     if args.verb == "status":
         return _cmd_status(args)
+    if args.verb == "compare":
+        return _cmd_compare(args)
     if args.verb == "clean":
         return _cmd_clean(args)
     print(f"upgrade-verify: '{args.verb}' is not implemented yet", file=sys.stderr)

@@ -44,6 +44,20 @@ VALID_UPGRADERS = ("published", "proposed", "local")
 VALID_KINDS = ("lts", "devel")
 HOOK_PHASES = ("after_provision", "after_baseline", "after_upgrade")
 
+#: The fixed verification-check ids (spec "Verification PASS requires…",
+#: implemented by :mod:`upgrade_verify.checks`). ``checks.enabled``
+#: accepts ``"all"`` or a subset of these ids.
+CHECK_IDS = (
+    "release_changed",
+    "sources_rewritten",
+    "packages_clean",
+    "reboots_ok",
+    "health_probe",
+    "upgrade_log_clean",
+    "assertions_pass",
+    "flavor_seed_preserved",
+)
+
 #: Named simplestreams remotes and the server URLs they map to (§1).
 IMAGE_REMOTES: dict[str, str] = {
     "ubuntu": "https://cloud-images.ubuntu.com/releases/",
@@ -170,6 +184,8 @@ class CommandAssertion:
 @dataclass
 class AssertionsBlock:
     expected_target: str | None = None
+    #: Enforce ``expected_target`` mismatches (fail) instead of warning.
+    strict: bool = False
     packages_present: list[str] = field(default_factory=list)
     packages_absent: list[str] = field(default_factory=list)
     essential_preserved: bool = True
@@ -801,6 +817,11 @@ def _validate_document(
             enabled = "all"
     elif isinstance(enabled, list):
         enabled = _str_list(enabled, "checks.enabled", errors) or []
+        for item in enabled:
+            if item not in CHECK_IDS:
+                _issue(errors, "checks.enabled",
+                       f"unknown check id '{item}' (valid ids: "
+                       f"{', '.join(CHECK_IDS)})")
     else:
         _issue(errors, "checks.enabled",
                f"must be 'all' or a list of check ids, got {_typename(enabled)}")
@@ -809,12 +830,15 @@ def _validate_document(
 
     # -- assertions --------------------------------------------------------
     assertions_doc = _section(doc, "assertions", errors,
-                              {"expected_target", "packages_present",
-                               "packages_absent", "essential_preserved",
-                               "services_active", "commands"})
+                              {"expected_target", "strict",
+                               "packages_present", "packages_absent",
+                               "essential_preserved", "services_active",
+                               "commands"})
     assertions = AssertionsBlock(
         expected_target=_opt_str(assertions_doc.get("expected_target"),
                                  "assertions.expected_target", errors),
+        strict=_bool_field(assertions_doc.get("strict"),
+                           "assertions.strict", errors, default=False),
         packages_present=_opt_str_list(
             assertions_doc.get("packages_present"),
             "assertions.packages_present", errors),
@@ -995,6 +1019,13 @@ _PHASE_TIMEOUT_DEFAULTS = {
 #: can never preempt an attempt that is still inside its own budget.
 UPGRADE_PHASE_OVERHEAD = 10 * 60
 
+#: Slack added on top of ``timeouts.probe`` when sizing the health
+#: probe phase's executor-level safety-net timeout: the probe's own
+#: poll loop enforces the real deadline (``timeouts.probe`` from its
+#: start), and the safety net must never preempt it — a clean
+#: "probe timed out" phase error beats an executor-level timeout.
+PROBE_PHASE_OVERHEAD = 60
+
 
 @dataclass(frozen=True)
 class PhaseDef:
@@ -1063,7 +1094,9 @@ def phase_definitions(manifest: Manifest) -> list[PhaseDef]:
                  _PHASE_TIMEOUT_DEFAULTS["reboot"]),
         PhaseDef("health_probe",
                  "health probe",
-                 timeouts.probe),
+                 # safety net only; the probe's poll loop enforces the
+                 # real timeouts.probe budget (see PROBE_PHASE_OVERHEAD)
+                 timeouts.probe + PROBE_PHASE_OVERHEAD),
         PhaseDef("checks",
                  "checks + assertions",
                  _PHASE_TIMEOUT_DEFAULTS["checks"]),
@@ -1211,7 +1244,8 @@ def format_plan(plan: Plan) -> str:
 
     add(f"checks:        {checks_desc}")
     add("assertions:")
-    add(f"  expected_target:      {assertions.expected_target or '(none)'}")
+    add(f"  expected_target:      {assertions.expected_target or '(none)'}"
+        + ("  (strict)" if assertions.strict else "  (warn on mismatch)"))
     add(f"  packages_present:     {_fmt_list(assertions.packages_present)}")
     add(f"  packages_absent:      {_fmt_list(assertions.packages_absent)}")
     add(f"  essential_preserved:  {str(assertions.essential_preserved).lower()}")

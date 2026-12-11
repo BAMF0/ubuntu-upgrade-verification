@@ -26,6 +26,7 @@ the docs agree on them.
 from __future__ import annotations
 
 import io
+import re
 import shlex
 import tarfile
 from pathlib import Path
@@ -36,6 +37,14 @@ from .manifest import Manifest, UpgraderCommand
 
 class SubjectError(Exception):
     """The subject's payload could not be built (clear, user-facing)."""
+
+
+#: Environment variable names must be valid POSIX identifiers: ``export``
+#: splits its argument at the FIRST ``=``, so a key containing ``=`` can
+#: never be quoted into a name — anything else fails the build instead
+#: of being mis-assigned inside the runner's ``sh`` (increment 6 review
+#: follow-up; the env is tool-controlled and empty for all v1 subjects).
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 #: Where the local subject is extracted inside the container.
@@ -100,8 +109,19 @@ def detached_runner_script(command: UpgraderCommand) -> str:
     """
     parts = [f"echo $$ > {RUN_STARTED_MARKER}"]
     if command.env:
+        for key in command.env:
+            if not _ENV_KEY_RE.match(key):
+                raise SubjectError(
+                    f"invalid environment variable name {key!r} for the "
+                    "detached runner (expected a POSIX identifier like "
+                    "RELEASE_UPGRADER_ALLOW_THIRD_PARTY)"
+                )
+        # Both the key and the value are quoted (increment 6 review
+        # follow-up: an unquoted key with shell metacharacters could
+        # re-interpret inside the runner's `sh`; the validated+quoted
+        # key can at worst produce a syntax error, never an injection).
         parts.append(" ".join(
-            f"export {key}={shlex.quote(value)}"
+            f"export {shlex.quote(key)}={shlex.quote(value)}"
             for key, value in sorted(command.env.items())
         ))
     parts.append(f"mkdir -p {DIST_UPGRADE_LOG_DIR}")

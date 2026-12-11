@@ -217,10 +217,27 @@ class TestRunStore:
         assert store.state_path == run_dir / "state.json"
         assert store.events_path == run_dir / "events.jsonl"
         assert store.logs_path == run_dir / "logs"
+        assert store.states_path == run_dir / "states"
+        assert store.result_path == run_dir / "result.json"
         store.write_state({"run_id": "x"})
         assert store.read_state() == {"run_id": "x"}
         store.append_event({"type": "log", "msg": "m"})
         assert store.read_events() == [{"type": "log", "msg": "m"}]
+
+    def test_write_json_creates_parents_and_writes_pretty_json(
+        self, tmp_path: Path
+    ):
+        _, run_dir = state.new_run_dir(tmp_path, "noble", "lts")
+        store = state.RunStore(run_dir)
+        path = store.write_json("states/pre.json", {"b": 1, "a": [2]})
+        assert path == run_dir / "states" / "pre.json"
+        text = path.read_text(encoding="utf-8")
+        assert json.loads(text) == {"a": [2], "b": 1}  # sorted keys
+        assert text.endswith("\n")
+        # writing again replaces atomically (no leftover tmp file)
+        store.write_json("states/pre.json", {"a": 3})
+        assert json.loads(path.read_text(encoding="utf-8")) == {"a": 3}
+        assert not list(run_dir.glob("*.tmp"))
 
 
 class TestTimestamps:

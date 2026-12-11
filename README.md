@@ -6,31 +6,33 @@ isolated in its own LXD project. It prints a human-readable summary, writes a
 JSON result, shows a real-time checklist, and supports restoring/comparing
 pre/post states of the upgraded container.
 
-> **Status: increment 6.** The CLI parses all verbs/flags, the tool
-> configuration resolves pool/socket/project, and `run --dry-run`
-> loads, validates and prints a fully resolved plan. The LXD wrapper
-> (`upgrade_verify.lxd`) bootstraps the tool project and probes snapshot
-> capability, and `clean` tears the project down (scaffolding scope:
-> the project's instances, then the project; `--force` force-deletes
-> it). A real `run` bootstraps LXD, provisions the container, executes
-> the fixed 14-phase pipeline with full run state
-> (`state.json` + `events.jsonl` in `runs/<base>-<kind>-<timestamp>/`)
-> and streams a live checklist; `status` / `status --watch` render a
-> run's checklist from that state. Through the post-upgrade reboot
-> emulation the implemented phases are: provisioning, hooks (all three
-> phases), preconditions (flavour seed, deb822 sources with
-> effective-set read-back, packages), the unattended baseline
-> (apt update + apt full-upgrade), the stop/start reboot emulation, the
-> pre/post-upgrade snapshots, the upgrade itself (detached runner +
-> poll loop, per-attempt log archiving, retries from the pre-upgrade
-> snapshot, upgrade sub-steps from the upgrader's `main.log`, and the
-> `do-release-upgrade -c` no-op preflight that ends a run cleanly with
-> verdict `no_upgrade`, exit 0) and the post-upgrade reboot. The
-> pipeline stops cleanly at the first phase that is not implemented yet
-> (verdict `aborted`, exit code 1) — the health probe, checks and
-> verdict land with increment 7. `restore` and `compare` are not
-> implemented yet — each exits with code 2 and a "not implemented"
-> message.
+> **Status: increment 7 (pipeline complete).** The CLI parses all
+> verbs/flags, the tool configuration resolves pool/socket/project,
+> and `run --dry-run` loads, validates and prints a fully resolved
+> plan. The LXD wrapper (`upgrade_verify.lxd`) bootstraps the tool
+> project and probes snapshot capability, and `clean` tears the
+> project down (scaffolding scope: the project's instances, then the
+> project; `--force` force-deletes it). A real `run` bootstraps LXD,
+> provisions the container and executes the fixed 14-phase pipeline
+> with full run state (`state.json` + `events.jsonl` +
+> `result.json` in `runs/<base>-<kind>-<timestamp>/`), streaming a
+> live checklist: provisioning, hooks (all three phases),
+> preconditions (flavour seed, deb822 sources with effective-set
+> read-back, packages), the unattended baseline (apt update + apt
+> full-upgrade), the stop/start reboot emulations, pre/post-upgrade
+> snapshots with pre/post state collection, the upgrade itself
+> (detached runner + poll loop, per-attempt log archiving, retries
+> from the pre-upgrade snapshot, upgrade sub-steps from the upgrader's
+> `main.log`, and the `do-release-upgrade -c` no-op preflight that
+> ends a run cleanly with verdict `no_upgrade`, exit 0), the health
+> probe, the checks + declarative assertions, and the verdict phase.
+> A finished run prints a human-readable summary and writes
+> `result.json` (schema per the technical proposal §5); `compare`
+> diffs a run's collected pre/post states (`--json` for the
+> machine-readable form). `status`/`status --watch` render a run's
+> checklist from its state/events, appending the summary for finished
+> runs. `restore` is not implemented yet — it exits with code 2 and a
+> "not implemented" message (increment 8).
 
 ## Install (development)
 
@@ -50,8 +52,9 @@ Verbs: `run`, `status`, `restore`, `compare`, `clean`. Global flags: `--dir`,
 the verb wins). `run` additionally accepts `--dry-run`, `--project` (overrides
 `lxd.project`) and `--arg` (repeatable; appended verbatim to the upgrader
 command — use `--arg=VALUE` for values starting with `-`). `status` accepts
-`--watch` and an optional `RUN` argument (run id / directory name; defaults to
-the newest run in the testing directory).
+`--watch` and an optional `RUN` argument, `compare` accepts `--json` and an
+optional `RUN` argument (run id / directory name; defaults to the newest run
+in the testing directory).
 
 Exit codes: `0` pass, `1` fail, `2` tool/usage error.
 
@@ -97,18 +100,25 @@ live checklist:
         - calculating changes
         - installing upgrades (commit returned True)
         - upgrade process exited with code 0
-[✗] 12/14  health probe  failed
-      └ phase not implemented yet — …
+[✓] 12/14  health probe  done 6.4s
+[✓] 13/14  checks + assertions  done 4.1s
+[✓] 14/14  verdict (result.json + summary)  done 0.1s
+
+== upgrade-verify summary — run noble-lts-2026-12-11T09-42-11 ==
+verdict: pass
+…
 ```
 
 Every phase transition is appended to the run's `events.jsonl` and
 atomically written to its `state.json`, so any other process can follow
-the run live. Phases whose behaviour has not landed yet stop the run
-cleanly: the phase is marked `failed` with a clearly temporary
-"not implemented yet" error, the remaining phases are `skipped`, the
-verdict is `aborted` and the exit code is 1 — state and events stay
-coherent (this is the expected behaviour at the current stage of
-implementation; later increments fill the phases in).
+the run live. When the pipeline finishes, `run` prints the
+human-readable summary (verdict, the base→target releases, the
+upgrader's exit code and attempt count, the failing checks/assertions
+if any, and the artifact paths) and writes `result.json` — uniformly,
+so an early phase failure or the `no_upgrade` clean stop still produce
+both. The verdict is `pass` only when every enabled check and every
+declarative assertion passed; a `warn` (an `expected_target` mismatch
+without `assertions.strict`) does not fail the run.
 
 One special verdict exits 0: when the subject reports there is nothing
 to upgrade (`do-release-upgrade -c` for the published/proposed subject),
@@ -130,10 +140,25 @@ the upgrader for `local` runs) containing:
   upgrade phase records `upgrade` (argv/cwd/env, the no-op-detection
   mode, `attempts_used`, `retried`, `exit_code` and one entry per
   attempt: `n`, `outcome`, `exit_code`, `error`, `duration`, `logs`);
+  the health probe records `health_probe` (systemd system state) and
+  the checks phase records `checks`/`assertions` (one entry per check
+  and per assertion, with status and detail);
 - `events.jsonl` — append-only event log (`phase` transitions, `log`
   progress lines, `substep` lines for the upgrade's sub-steps parsed
   from the upgrader's `main.log`, and the final `run` event carrying
   the verdict);
+- `result.json` — the verification result (written when the run
+  finishes): `schema_version`, run id, timestamps, environment
+  metadata (LXD version, project/pool, the architecture actually used,
+  the image string), `base`/`target` (release + codename), the
+  `upgrader` command record, `upgrades` (attempts, retried), the
+  individually reported `checks` and `assertions`, `verdict`,
+  `errors`, `snapshots` and the `artifacts` paths;
+- `states/pre.json` / `states/post.json` — the collected container
+  states around the upgrade (parsed `/etc/os-release`, every apt
+  sources file, the dpkg package set with status abbreviations, the
+  `Essential: yes` and the explicitly-installed packages) — the
+  checks' and `compare`'s input;
 - `logs/` — captured command output per phase: `baseline.log`
   (apt update + full-upgrade), `flavour.log`, `packages.log`,
   `sources.log` (PPA additions), `sources.before.txt` /
@@ -195,10 +220,79 @@ preflight — its no-op case is excluded at manifest load via the
 `Sources:From` validation, which the run state records under
 `upgrade.no_op_detection`.
 
+### Health probe, checks, assertions and verdict
+
+After the post-upgrade reboot emulation, the health probe confirms the
+container is `Running`, that a shell is reachable and that systemd
+came up — pragmatically: it polls `systemctl is-system-running` (one
+exec also proves the shell) every ~2 s, bounded by `timeouts.probe`,
+until the system state is `running` or `degraded` (a failed
+non-essential unit is normal in containers — the spec notes snapd is
+unreliable there — so `degraded` does not over-assert a failure). The
+observed state is recorded in the run state and surfaces in the
+`health_probe` check.
+
+The checks phase first collects the post-upgrade state
+(`states/post.json` — the pre-upgrade one was collected around the
+pre-upgrade snapshot), then evaluates the eight fixed checks
+(`checks.enabled` accepts `all` or a list of these ids; disabled ones
+are recorded as `skipped`):
+
+1. `release_changed` — the release changed from the base to the target
+   the upgrader intended (the `Upgrading from X to Y` marker of the
+   final attempt's archived `main.log`); `assertions.expected_target`
+   is enforced when `assertions.strict` is set, otherwise a mismatch
+   only downgrades the check to a warning;
+2. `sources_rewritten` — the post-upgrade apt sources reference the
+   resulting codename and no longer the base codename;
+3. `packages_clean` — `dpkg --audit` is empty and no package is stuck
+   unpacked/half-configured/half-installed;
+4. `reboots_ok` — both stop/start reboot emulations completed;
+5. `health_probe` — the post-reboot health probe passed;
+6. `upgrade_log_clean` — no ERROR/CRITICAL lines in the final
+   attempt's archived `main.log`;
+7. `assertions_pass` — every declarative assertion passed;
+8. `flavor_seed_preserved` — the flavour's seed metapackage is still
+   installed (implicit whenever `flavor` is set).
+
+The declarative assertions are evaluated and reported individually:
+`packages_present`/`packages_absent` (one entry per package, against
+the post-upgrade dpkg state — a held package counts as installed),
+`essential_preserved` (no `Essential: yes` and no explicitly-installed
+package removed by the upgrade; opt out with
+`essential_preserved: false`), `services_active` (one live
+`systemctl is-active` per service) and `commands` (one live `sh -c`
+per command, exit code plus optional `expect_stdout_contains`).
+
+A failing check or assertion does not fail a phase — the verdict phase
+combines the recorded results: `pass` only when nothing failed
+(warn/skipped are acceptable), `fail` otherwise, with the
+`no_upgrade`/`aborted` verdicts decided earlier by the upgrade phase /
+the executor. The exit codes follow the verdict: 0 for `pass` and
+`no_upgrade`, 1 for `fail`, 2 for tool/usage errors.
+
+### Compare
+
+`compare` diffs a run's collected pre/post states — the os-release
+field changes, the apt sources change (with the codenames each side
+references) and the installed-package set added/removed/upgraded — and
+exits 0 whether or not anything changed (a diff is a result, not a
+failure):
+
+```
+.venv/bin/upgrade-verify compare --dir path/to/testing-dir
+.venv/bin/upgrade-verify compare --dir … noble-lts-2026-12-11T09-42-11 --json
+```
+
+It defaults to the newest run and accepts a `RUN` argument (exact
+directory name or unambiguous prefix), like `status`.
+
 ### Status
 
 `status` renders a run's checklist (phases, timings, errors, verdict)
-from its `state.json`/`events.jsonl`; it defaults to the newest run and
+from its `state.json`/`events.jsonl`; a finished run with a
+`result.json` also gets the human-readable summary appended (the same
+block `run` prints at the end). It defaults to the newest run and
 accepts a `RUN` argument (exact directory name or unambiguous prefix):
 
 ```
@@ -269,26 +363,29 @@ Available pools: default(dir), workshop(zfs)
 Unit tests are hermetic — the LXD wrapper is tested against a fake pylxd
 client (`tests/fake_lxd.py`), the deb822 sources engine against a
 verbatim copy of the stock image's `ubuntu.sources`, the `main.log`
-parser against captured fixture logs, and the run pipeline/status
-against fake clients and fabricated run directories. The `smoke`-marked
-tests hit real LXD: one bootstraps a *unique temporary* project (never
-the default `upgrade-verifications` project, never the user's other
-projects), points the tool state at a temp directory, asserts the
-capability probe passes on the zfs pool, runs `clean` end-to-end and
-verifies the host is exactly as it found it; the second provisions an
-ubuntu:24.04 container, streams the checklist live via a separate
-`status --watch` process and aborts cleanly at the first unimplemented
-phase; the third exercises the increment-5 phases for real (a no-op
-hook, a disabled apt pocket with effective-set read-back, package
-install+hold, the unattended baseline and the stop/start reboot
-emulation) before continuing through the increment-6 phases; the fourth
-drives the upgrade phase's hardened paths for real — a FORCED
-per-attempt timeout, then a RETRY from the pre-upgrade snapshot, with
-per-attempt log archiving, `main.log` sub-steps, both snapshots on the
-container and coherent state/events. The smoke runs install a STUB
-upgrader into the container (via an `after_baseline` hook) so no real
-release upgrade happens. A REAL upgrade smoke is a separate opt-in
-script, not part of the smoke suite:
+parser against captured fixture logs, and the run pipeline/status/
+compare against fake clients and fabricated run directories. The
+`smoke`-marked tests hit real LXD: one bootstraps a *unique temporary*
+project (never the default `upgrade-verifications` project, never the
+user's other projects), points the tool state at a temp directory,
+asserts the capability probe passes on the zfs pool, runs `clean`
+end-to-end and verifies the host is exactly as it found it; the others
+provision real ubuntu:24.04 containers and walk the FULL pipeline —
+one streams the live checklist via a separate `status --watch`
+process, one exercises the preconditions/baseline/reboot phases (a
+no-op hook, a disabled apt pocket with effective-set read-back,
+package install+hold, the unattended baseline), one drives the
+upgrade phase's hardened paths (a FORCED per-attempt timeout, then a
+RETRY from the pre-upgrade snapshot), and one drives a failing
+declarative assertion to a `fail` verdict and diffs the run's
+collected pre/post states with `compare`. The smoke runs install a
+STUB upgrader into the container (via an `after_baseline` hook) so no
+real release upgrade happens — the stub writes the upgrader's real
+`main.log` marker lines and emulates the release change's observable
+effects (rewriting `/etc/os-release` and the apt suites to the
+26.04/resolute identity) so the checks verify something real. A REAL
+upgrade smoke is a separate opt-in script, not part of the smoke
+suite:
 
 ```
 .venv/bin/python tests/real_upgrade_smoke.py   # real do-release-upgrade

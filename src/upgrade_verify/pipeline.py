@@ -13,7 +13,7 @@ with verdict ``aborted`` (upgrade-verify is built incrementally):
   ``baseline`` (apt update + unattended full-upgrade) and reboot
   emulation (stop/start; registered for both reboot phases since it is
   one generic behaviour);
-* increment 6 (this module): the pre/post-upgrade snapshot phases and
+* increment 6: the pre/post-upgrade snapshot phases and
   the upgrade phase — subject command builders
   (:mod:`upgrade_verify.upgrader`), the hardened detached runner + poll
   loop (§5; every tick is bounded and observes the phase's cancel
@@ -22,7 +22,12 @@ with verdict ``aborted`` (upgrade-verify is built incrementally):
   (always before a snapshot restore), retries with pre-upgrade-snapshot
   restores, and incremental ``main.log`` tailing emitting ``substep``
   events (:mod:`upgrade_verify.logparse`);
-* increment 7: health probe, checks, verdict/result.json.
+* increment 7 (completes the pipeline): the pre-upgrade state
+  collection (``states/pre.json`` — compare/checks input), the health
+  probe (container Running, shell reachable, systemd up), the
+  post-upgrade state collection + checks/assertions
+  (:mod:`upgrade_verify.checks`), and the verdict phase that combines
+  them into the run's verdict (``pass`` only when nothing failed).
 
 On every phase transition the executor appends an ``events.jsonl`` line
 and atomically rewrites ``state.json`` (see :mod:`upgrade_verify.state`),
@@ -222,8 +227,13 @@ def _phase_provision(ctx: PhaseContext) -> None:
             f"cannot read the base codename from /etc/os-release in "
             f"container '{name}' (exit code {result.exit_code})"
         )
-    ctx.update_state(base_codename=codename)
-    ctx.log(f"base codename: {codename}")
+    # The architecture actually used (host/LXD-determined, recorded in
+    # the result's environment metadata + base block).
+    arch = lxd.run_command(instance, ["dpkg", "--print-architecture"])
+    arch_value = arch.stdout.strip() if arch.exit_code == 0 else None
+    ctx.update_state(base_codename=codename, arch=arch_value)
+    ctx.log(f"base codename: {codename}"
+            + (f" (architecture {arch_value})" if arch_value else ""))
 
 
 # ---------------------------------------------------------------------------
@@ -627,14 +637,29 @@ def _make_snapshot_phase(which: str) -> Callable[[PhaseContext], None]:
     snapshot is also the retry target of the upgrade phase. The snapshot
     name itself is resolved from :mod:`upgrade_verify.lxd` at run time
     (single source of truth; this module stays importable without pylxd).
+
+    The pre-upgrade phase first collects the container's state to
+    ``states/pre.json`` (the compare/checks phases' input — collected
+    *around* the pre-upgrade snapshot, so the file describes exactly
+    what the snapshot captured); the post-upgrade state is collected by
+    the checks phase after the health probe.
     """
 
     def _snapshot(ctx: PhaseContext) -> None:
-        from . import lxd  # lazy: keep this module importable without pylxd
+        from . import compare, lxd  # lazy import
 
         snapshot_name = {"pre": lxd.SNAPSHOT_PRE_UPGRADE,
                          "post": lxd.SNAPSHOT_POST_UPGRADE}[which]
         instance = _require_instance(ctx)
+        if which == "pre":
+            ctx.log("collecting the pre-upgrade state (os-release, "
+                    "sources, packages)")
+            try:
+                data = compare.collect_state(instance)
+                compare.write_state_file(ctx.store, "pre", data)
+            except compare.StateCollectionError as exc:
+                raise PhaseError(str(exc)) from exc
+            ctx.log("pre-upgrade state collected to states/pre.json")
         ctx.log(f"creating stateless snapshot '{snapshot_name}' on "
                 f"container '{ctx.state.get('instance')}'")
         try:
@@ -1157,6 +1182,194 @@ def _phase_upgrade(ctx: PhaseContext) -> None:
     raise PhaseError(last_error)
 
 
+# ---------------------------------------------------------------------------
+# Health probe (12): container Running, shell reachable, systemd up
+# ---------------------------------------------------------------------------
+
+#: Poll cadence of the health probe in seconds (mirrors POLL_INTERVAL).
+PROBE_INTERVAL = 2.0
+
+#: One probe attempt: PID 1's name plus systemd's system state, in one
+#: exec — a successful exec is itself the "shell is reachable" proof.
+#: ``systemctl is-system-running`` exits 0 for ``running`` and 1 for
+#: ``degraded`` (both acceptable: a failed non-essential unit is normal
+#: in containers — the spec notes snapd is unreliable there).
+HEALTH_PROBE_SCRIPT = "cat /proc/1/comm; echo ---; systemctl is-system-running"
+
+#: ``systemctl is-system-running`` states that count as "up".
+_PROBE_OK_STATES = ("running", "degraded")
+
+
+def _phase_health_probe(ctx: PhaseContext) -> None:
+    """Confirm the container is Running, a shell is reachable and
+    systemd came up — pragmatically, without over-asserting.
+
+    Polls ``systemctl is-system-running`` every :data:`PROBE_INTERVAL`
+    seconds (the container may still be booting after the reboot
+    emulation; ``starting``/transient exec failures are tolerated)
+    until the system state is ``running`` or ``degraded``, bounded by
+    ``timeouts.probe`` (the executor's safety net sits above it — see
+    :data:`upgrade_verify.manifest.PROBE_PHASE_OVERHEAD`). The result is
+    recorded in the run state (the ``health_probe`` check's input).
+    """
+    from . import lxd  # lazy: keep this module importable without pylxd
+
+    instance = _require_instance(ctx)
+    name = ctx.state["instance"]
+    status = lxd.instance_status(instance)
+    if status != "Running":
+        raise PhaseError(
+            f"health probe: container '{name}' is not Running after the "
+            f"post-upgrade reboot (status: {status})"
+        )
+    ctx.log(f"health probe: container '{name}' is Running — waiting for "
+            "systemd to come up")
+    deadline = time.monotonic() + ctx.manifest.timeouts.probe
+    observed = "unreachable"
+    pid1 = ""
+    while True:
+        if ctx.cancel_event.is_set():
+            return  # the executor already failed this phase (timeout)
+        try:
+            result = lxd.run_command(
+                instance, ["sh", "-c", HEALTH_PROBE_SCRIPT])
+        except Exception as exc:
+            # The container can be mid-start after the reboot emulation:
+            # exec failures are transient here; the deadline bounds them.
+            observed = f"exec failed ({exc})"
+        else:
+            head, _, tail = result.stdout.partition("---")
+            pid1 = head.strip()
+            system_state = tail.strip()
+            observed = system_state or f"exit code {result.exit_code}"
+            if system_state in _PROBE_OK_STATES:
+                detail = (f"container Running; shell reachable; systemd "
+                          f"system state: {system_state}"
+                          + (f" (PID 1: {pid1})" if pid1 else ""))
+                ctx.update_state(health_probe={
+                    "status": "pass",
+                    "system_state": system_state,
+                    "pid1": pid1,
+                    "detail": detail,
+                })
+                ctx.log(f"health probe passed: systemd system state "
+                        f"'{system_state}'")
+                return
+        if time.monotonic() >= deadline:
+            raise PhaseError(
+                f"health probe: the container did not come up within "
+                f"{manifest_module.format_duration(ctx.manifest.timeouts.probe)} "
+                f"(last observed: {observed})"
+            )
+        time.sleep(PROBE_INTERVAL)
+
+
+# ---------------------------------------------------------------------------
+# Checks + assertions (13): post-state collection, then the fixed checks
+# ---------------------------------------------------------------------------
+
+
+def _read_final_main_log(ctx: PhaseContext, attempt: int) -> str | None:
+    """The final upgrade attempt's archived ``main.log`` text, or ``None``
+    when it was never archived (check #6's input)."""
+    if attempt < 1:
+        return None
+    path = ctx.store.logs_path / f"attempt-{attempt}" / "main.log"
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _phase_checks(ctx: PhaseContext) -> None:
+    """Collect the post-upgrade state, then run the checks+assertions.
+
+    The results are recorded in the run state (``checks`` /
+    ``assertions``) — every check and assertion individually — and a
+    failing check does NOT fail the phase: the verdict phase combines
+    them. Only a broken phase itself (unreachable container, missing
+    pre-state) raises.
+    """
+    from . import checks as checks_module  # lazy: avoid an import cycle
+    from . import compare, lxd  # lazy like every phase behaviour
+
+    instance = _require_instance(ctx)
+    ctx.log("collecting the post-upgrade state (os-release, sources, "
+            "packages)")
+    try:
+        post = compare.collect_state(instance)
+        compare.write_state_file(ctx.store, "post", post)
+    except compare.StateCollectionError as exc:
+        raise PhaseError(str(exc)) from exc
+    ctx.log("post-upgrade state collected to states/post.json")
+    try:
+        pre = compare.load_state_file(
+            compare.state_file_path(ctx.store.run_dir, "pre"))
+    except compare.StateCollectionError as exc:
+        raise PhaseError(
+            f"cannot evaluate the checks: {exc}"
+        ) from exc
+
+    # Live evidence: dpkg --audit (transient exec failures still yield
+    # a meaningful check result rather than a phase error).
+    try:
+        audit = lxd.run_command(instance, ["dpkg", "--audit"])
+    except Exception as exc:
+        ctx.log(f"dpkg --audit could not run: {exc}")
+        audit = None
+
+    attempt = int((ctx.state.get("upgrade") or {}).get("attempts_used") or 0)
+    main_log = _read_final_main_log(ctx, attempt)
+    check_results, assertion_results = checks_module.run_checks(
+        ctx.manifest,
+        pre=pre,
+        post=post,
+        run_state=ctx.state,
+        audit=audit,
+        main_log_text=main_log,
+        exec_fn=lambda argv: lxd.run_command(instance, argv),
+    )
+    checks = [
+        {"id": entry.id, "status": entry.status, "detail": entry.detail}
+        for entry in check_results
+    ]
+    assertions = [
+        {"id": entry.id, "status": entry.status, "detail": entry.detail}
+        for entry in assertion_results
+    ]
+    ctx.update_state(checks=checks, assertions=assertions)
+    failed = [c["id"] for c in checks if c["status"] == checks_module.STATUS_FAIL]
+    failed += [a["id"] for a in assertions
+               if a["status"] == checks_module.STATUS_FAIL]
+    if failed:
+        ctx.log(f"checks completed — failing: {', '.join(failed)}")
+    else:
+        ctx.log("checks completed — everything enabled passed")
+
+
+# ---------------------------------------------------------------------------
+# Verdict (14): combine the checks+assertions into the run's verdict
+# ---------------------------------------------------------------------------
+
+
+def _phase_verdict(ctx: PhaseContext) -> None:
+    """Combine the recorded checks and assertions into the verdict.
+
+    ``pass`` only when no check and no assertion failed (``warn`` is
+    acceptable); ``fail`` otherwise. The verdict is recorded in the run
+    state — the executor picks it up as the run's authoritative verdict
+    (all phases done) and the CLI materializes ``result.json`` and the
+    summary from the completed state afterwards.
+    """
+    from . import checks as checks_module  # lazy: avoid an import cycle
+
+    checks = ctx.state.get("checks") or []
+    assertions = ctx.state.get("assertions") or []
+    verdict = checks_module.verdict_from(checks, assertions)
+    ctx.update_state(verdict=verdict)
+    ctx.log(f"verdict: {verdict}")
+
+
 #: Phase id -> behaviour. Phases without an entry stop the run cleanly
 #: (verdict ``aborted``) until their increment registers them here.
 _BEHAVIOURS: dict[str, Callable[[PhaseContext], None]] = {
@@ -1171,6 +1384,9 @@ _BEHAVIOURS: dict[str, Callable[[PhaseContext], None]] = {
     "snapshot_post_upgrade": _make_snapshot_phase("post"),
     "hooks_after_upgrade": _make_hook_phase("after_upgrade"),
     "reboot_post_upgrade": _phase_reboot,
+    "health_probe": _phase_health_probe,
+    "checks": _phase_checks,
+    "verdict": _phase_verdict,
 }
 
 

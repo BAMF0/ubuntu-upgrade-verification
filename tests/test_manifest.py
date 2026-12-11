@@ -546,6 +546,44 @@ class TestAssertionsShape:
             "assertions.expected_target: must be a non-empty string, got list"
         ]
 
+    def test_strict_defaults_to_false_and_validates_as_bool(self, tmp_path):
+        loaded = load_text(
+            tmp_path, self.BASE + "assertions:\n  strict: true\n"
+        )
+        assert loaded.manifest.assertions.strict is True
+        errors = load_invalid(
+            tmp_path, self.BASE + "assertions:\n  strict: very\n"
+        )
+        assert messages(errors) == [
+            "assertions.strict: must be a boolean, got str"
+        ]
+
+
+class TestChecksEnabled:
+    BASE = 'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n  upgrader: published\n'
+
+    def test_all_is_the_default(self, tmp_path):
+        loaded = load_text(tmp_path, self.BASE)
+        assert loaded.manifest.checks.enabled == "all"
+
+    def test_explicit_id_list(self, tmp_path):
+        loaded = load_text(
+            tmp_path,
+            self.BASE + "checks:\n  enabled: [release_changed, "
+            "assertions_pass]\n",
+        )
+        assert loaded.manifest.checks.enabled == ["release_changed",
+                                                  "assertions_pass"]
+
+    def test_unknown_check_id_is_rejected_with_the_valid_ids(self, tmp_path):
+        errors = load_invalid(
+            tmp_path, self.BASE + "checks:\n  enabled: [bogus_check]\n"
+        )
+        assert messages(errors) == [
+            "checks.enabled: unknown check id 'bogus_check' (valid ids: "
+            + ", ".join(mf.CHECK_IDS) + ")"
+        ]
+
 
 # ---------------------------------------------------------------------------
 # Pure parsers

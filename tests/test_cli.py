@@ -9,13 +9,18 @@ import pytest
 
 from upgrade_verify import cli, config
 from tests import fake_lxd
-from tests.conftest import FIXTURES, MINIMAL_MANIFEST_YAML, write_manifest
+from tests.conftest import (
+    FIXTURES,
+    MINIMAL_MANIFEST_YAML,
+    collector_output,
+    write_manifest,
+)
 
 VERBS = ["run", "status", "restore", "compare", "clean"]
 GLOBAL_FLAGS = ["--dir", "--manifest", "--pool"]
 #: Verbs that are still not-implemented stubs (clean landed in inc. 3;
-#: run and status landed in inc. 4).
-STUB_VERBS = ["restore", "compare"]
+#: run and status landed in inc. 4; compare landed in inc. 7).
+STUB_VERBS = ["restore"]
 
 
 class TestHelp:
@@ -496,24 +501,31 @@ class TestStatusVerb:
 
 # ---------------------------------------------------------------------------
 # run (real pipeline against fake LXD)
-# ---------------------------------------------------------------------------
-
-
 class TestRunVerb:
     """The full non-dry run against the fake pylxd client.
 
-    Provision through the post-upgrade reboot emulation really execute
-    (fake instance create/start/exec/snapshot); the run then stops
-    cleanly at the first not-yet-implemented phase (``health_probe``,
-    increment 7) with verdict ``aborted``, exit code 1, and coherent
-    state/events.
-
-    The fake container's scripted exec results make the upgrade attempt
-    succeed: after the provision/preconditions reads are consumed, the
-    instance's default exec result reports the detached runner's rc file
-    as present with exit code 0, which is exactly what the poll loop's
-    first tick reads.
+    Increment 7: every phase executes — the fake container's scripted
+    exec results walk the whole pipeline (provision through the verdict
+    phase), the stub-like "upgrade" succeeds with rc 0, the collected
+    post-state describes a container upgraded from noble to resolute,
+    and the run finishes with verdict ``pass``, exit code 0,
+    ``result.json`` in the run dir and the human-readable summary on
+    stdout. A second variant keeps the post-state unchanged (the
+    "upgrade" did nothing): the release/sources checks fail, the
+    verdict is ``fail`` and the exit code is 1.
     """
+
+    #: The fake upgrader's main.log: sub-step markers plus the
+    #: ``Upgrading from noble to resolute`` line the release check
+    #: reads the intended target from.
+    MAIN_LOG = (
+        "2026-12-11 09:00:01,101 INFO release-upgrader version "
+        "'1:26.04.1' started\n"
+        "2026-12-11 09:00:01,201 DEBUG Using "
+        "'DistUpgradeViewNonInteractive' view\n"
+        "2026-12-11 09:00:01,401 DEBUG Upgrading from noble to resolute\n"
+        "2026-12-11 09:00:01,501 DEBUG cache.commit() returned True\n"
+    )
 
     def _fake_connect(self, monkeypatch, tmp_path, tool_client, host):
         from upgrade_verify import lxd
@@ -526,55 +538,96 @@ class TestRunVerb:
 
         monkeypatch.setattr(lxd, "connect", connect)
 
-    def _tool_client(self, project="uv-tests"):
+    def _tool_client(self, *, upgraded: bool = True):
+        """A fake client whose container walks the full pipeline.
+
+        ``upgraded``: the post-state collector describes a resolute
+        container (the checks pass) or an unchanged noble one (the
+        release/sources checks fail).
+        """
         fixture = (FIXTURES / "ubuntu.sources").read_text(encoding="utf-8")
+        main_log = self.MAIN_LOG
+        post_state = collector_output(
+            codename="resolute" if upgraded else "noble",
+            release="26.04" if upgraded else "24.04",
+        )
         return fake_lxd.FakeClient(
-            project=project,
-            # scripted: /etc/os-release + the two sources reads; after
-            # those, every exec reports the runner's rc file as
-            # "uv-rc:0" with exit code 0 (baseline apt, reboot markers,
-            # no-op preflight, launch, the poll's rc read…)
+            project="uv-tests",
             create_instance_kwargs={
-                "stdout": "uv-rc:0\n",
+                "stored_files": {
+                    "/var/log/dist-upgrade/main.log":
+                        main_log.encode("utf-8"),
+                    "/var/log/dist-upgrade/uv-stdout.log":
+                        b"dpkg noise from the pty\n",
+                },
                 "exec_results": [
-                    fake_lxd.FakeExecResult(0, "noble\n"),  # /etc/os-release
-                    fake_lxd.FakeExecResult(0, fixture),     # sources read
-                    fake_lxd.FakeExecResult(0, fixture),    # sources read-back
+                    # provision
+                    fake_lxd.FakeExecResult(0, "noble\n"),   # os-release
+                    fake_lxd.FakeExecResult(0, "amd64\n"),   # arch
+                    # preconditions (no requests: two reads)
+                    fake_lxd.FakeExecResult(0, fixture),     # sources
+                    fake_lxd.FakeExecResult(0, fixture),     # read-back
+                    # baseline
+                    fake_lxd.FakeExecResult(0, ""),          # apt update
+                    fake_lxd.FakeExecResult(0, ""),          # full-upgrade
+                    # baseline reboot emulation
+                    fake_lxd.FakeExecResult(0, ""),          # touch marker
+                    fake_lxd.FakeExecResult(0, ""),          # marker gone
+                    # pre-upgrade snapshot: state collection
+                    fake_lxd.FakeExecResult(0, collector_output()),
+                    # upgrade attempt
+                    fake_lxd.FakeExecResult(                 # -c preflight
+                        0, "New release '26.04' available.\n"),
+                    fake_lxd.FakeExecResult(0, ""),          # rm markers
+                    fake_lxd.FakeExecResult(0, ""),          # launch
+                    fake_lxd.FakeExecResult(0, "uv-rc:0\n"), # poll: rc
+                    fake_lxd.FakeExecResult(                 # poll: tail
+                        0, f"{len(main_log.encode())}\n---\n{main_log}"),
+                    fake_lxd.FakeExecResult(0, ""),          # dpkg glob
+                    # post-upgrade reboot emulation
+                    fake_lxd.FakeExecResult(0, ""),          # touch marker
+                    fake_lxd.FakeExecResult(0, ""),          # marker gone
+                    # health probe
+                    fake_lxd.FakeExecResult(0,
+                                            "systemd\n---\nrunning\n"),
+                    # checks: post-state collection + dpkg --audit
+                    fake_lxd.FakeExecResult(0, post_state),
+                    fake_lxd.FakeExecResult(0, ""),
                 ],
             },
         )
 
-    def test_run_walks_the_implemented_phases_then_aborts_cleanly(
+    def test_run_completes_the_pipeline_with_verdict_pass(
         self, tmp_path, capsys, monkeypatch
     ):
-        # the minimal manifest: every implemented phase is a no-op-ish
-        # happy path against the fake container, so the run walks all
-        # eleven of them and stops at the first not-yet-implemented one
         manifest_dir = tmp_path / "testing"
         manifest_dir.mkdir()
         write_manifest(manifest_dir, MINIMAL_MANIFEST_YAML)
 
         tool = self._tool_client()
         self._fake_connect(monkeypatch, tmp_path, tool,
-                            fake_lxd.host_client())
+                           fake_lxd.host_client())
         code = cli.main(["run", "--dir", str(manifest_dir)])
-        assert code == cli.EXIT_FAIL
+        assert code == cli.EXIT_PASS
 
         captured = capsys.readouterr()
-        out, err = captured.out, captured.err
-        # streamed checklist: the implemented phases done, abort at probes
+        out = captured.out
+        # the streamed checklist walked all fourteen phases
         assert "starting run noble-lts-" in out
-        assert "provision container (image: ubuntu:24.04)" in out
-        assert "baseline (apt update && apt full-upgrade)" in out
-        assert "reboot emulation (container stop/start)" in out
-        assert "snapshot pre-upgrade" in out
-        assert "upgrade (attempts: 1)" in out
-        assert "snapshot post-upgrade" in out
-        assert "aborted at phase 'health_probe'" in err
-        assert "not implemented" in err
-        assert "expected at the current stage" in err
-        # the upgrade sub-steps streamed nested under the upgrade phase
-        assert "        - upgrade process exited with code 0" in out
+        assert "[✓] 12/14  health probe" in out
+        assert "[✓] 13/14  checks + assertions" in out
+        assert "[✓] 14/14  verdict (result.json + summary)" in out
+        # the human-readable summary (run's default output)
+        assert "== upgrade-verify summary — run noble-lts-" in out
+        assert "verdict: pass" in out
+        assert "base:     24.04 (noble) on amd64 (image ubuntu:24.04)" \
+            in out
+        assert "target:   26.04 (resolute)" in out
+        assert "checks:   8 pass, 0 warn, 0 fail, 0 skipped" in out
+        assert "assertions: 1 pass, 0 fail, 0 skipped" in out
+        assert "[✗]" not in out
+        # artifact paths point into the run dir
+        assert "run directory: " in out
 
         # run directory + files
         runs = sorted((manifest_dir / "runs").iterdir())
@@ -582,100 +635,146 @@ class TestRunVerb:
         run_dir = runs[0]
         assert run_dir.name.startswith("noble-lts-")
         assert (run_dir / "logs" / "baseline.log").is_file()
-        # the upgrade attempt archived its (final) attempt logs
         assert (run_dir / "logs" / "attempt-1" / "rc").read_text() == "0\n"
-        assert (run_dir / "logs" / "attempt-1" / "preflight.log"
-                ).read_text().startswith("$ do-release-upgrade -c")
+        assert (run_dir / "states" / "pre.json").is_file()
+        assert (run_dir / "states" / "post.json").is_file()
 
-        # coherent state: eleven phases done, abort point failed, rest
-        # skipped
+        # coherent state: all fourteen phases done, verdict pass
         state = json.loads((run_dir / "state.json").read_text())
-        assert state["verdict"] == "aborted"
+        assert state["verdict"] == "pass"
         assert state["finished_at"]
         assert state["instance"] in tool.instances_map
-        assert state["base_codename"] == "noble"  # from /etc/os-release
-        assert state["pool"] == "default"  # fake host default (dir pool)
-        assert state["project"] == "upgrade-verifications"  # manifest default
-        assert state["manifest"]["sha256"]
-        # the preconditions phase recorded the effective sources set
-        assert state["sources"]["effective"]["pockets"] == [
-            "backports", "release", "security", "updates",
-        ]
-        # increment 6: snapshots + the upgrade record
-        assert state["snapshots"]["pre"]["name"] == "pre-upgrade"
-        assert state["snapshots"]["post"]["name"] == "post-upgrade"
-        upgrade = state["upgrade"]
-        assert upgrade["argv"] == ["do-release-upgrade", "-f",
-                                   "DistUpgradeViewNonInteractive"]
-        assert upgrade["attempts_used"] == 1
-        assert upgrade["retried"] is False
-        assert upgrade["exit_code"] == 0
-        assert upgrade["attempts"][0]["outcome"] == "success"
+        assert state["base_codename"] == "noble"
+        assert state["arch"] == "amd64"
+        assert state["lxd_version"] == fake_lxd.SERVER_VERSION
         statuses = {p["id"]: p["status"] for p in state["phases"]}
-        for implemented in ("provision", "hooks_after_provision",
-                            "preconditions", "baseline", "reboot_baseline",
-                            "hooks_after_baseline", "snapshot_pre_upgrade",
-                            "upgrade", "snapshot_post_upgrade",
-                            "hooks_after_upgrade", "reboot_post_upgrade"):
-            assert statuses[implemented] == "done", implemented
-        assert statuses["health_probe"] == "failed"
-        assert "not implemented" in \
-            next(p["error"] for p in state["phases"]
-                 if p["id"] == "health_probe")
-        assert sum(1 for s in statuses.values() if s == "skipped") == 2
+        assert len(statuses) == 14
+        assert set(statuses.values()) == {"done"}
+        # the checks phase recorded every check individually
+        assert [c["id"] for c in state["checks"]] == [
+            "release_changed", "sources_rewritten", "packages_clean",
+            "reboots_ok", "health_probe", "upgrade_log_clean",
+            "assertions_pass", "flavor_seed_preserved",
+        ]
+        assert all(c["status"] == "pass" for c in state["checks"])
+        assert [a["id"] for a in state["assertions"]] == \
+            ["essential_preserved"]
+        # the collected pre/post states
+        pre = json.loads((run_dir / "states" / "pre.json").read_text())
+        post = json.loads((run_dir / "states" / "post.json").read_text())
+        assert pre["os_release"]["VERSION_CODENAME"] == "noble"
+        assert post["os_release"]["VERSION_CODENAME"] == "resolute"
 
-        # coherent events: running/done ×11, then the abort + skips;
-        # the upgrade's sub-step events are nested under its phase
+        # result.json (proposal §5 schema)
+        result = json.loads((run_dir / "result.json").read_text())
+        assert result["schema_version"] == 1
+        assert result["run_id"] == run_dir.name
+        assert result["verdict"] == "pass"
+        assert result["base"] == {"release": "24.04", "codename": "noble",
+                                  "arch": "amd64", "image": "ubuntu:24.04"}
+        assert result["target"] == {"release": "26.04",
+                                    "codename": "resolute"}
+        assert result["upgrader"] == {
+            "kind": "lts", "type": "published",
+            "argv": ["do-release-upgrade", "-f",
+                     "DistUpgradeViewNonInteractive"],
+            "exit_code": 0,
+        }
+        assert result["upgrades"] == {"attempts": 1, "retried": False}
+        assert result["errors"] == []
+        assert result["snapshots"]["pre"]["name"] == "pre-upgrade"
+        assert result["snapshots"]["post"]["name"] == "post-upgrade"
+        assert len(result["checks"]) == 8
+        assert result["environment"]["lxd_version"] == \
+            fake_lxd.SERVER_VERSION
+        assert result["artifacts"]["states"]["pre"] == "states/pre.json"
+
+        # the final run event carries the verdict
         events = [json.loads(line) for line in
                   (run_dir / "events.jsonl").read_text().splitlines()]
-        phase_events = [e for e in events if e["type"] == "phase"]
-        assert [e["status"] for e in phase_events[:22]] == \
-            ["running", "done"] * 11
-        assert [e["status"] for e in phase_events[22:24]] == \
-            ["running", "failed"]
-        assert [e["status"] for e in phase_events[24:]] == ["skipped"] * 2
-        substeps = [e for e in events if e["type"] == "substep"]
-        assert substeps and all(e["phase"] == "upgrade" for e in substeps)
-        assert substeps[-1]["substep"] == "finished"
-        assert events[-1]["type"] == "run"
-        assert events[-1]["verdict"] == "aborted"
+        assert events[-1] == {"ts": events[-1]["ts"], "type": "run",
+                              "status": "finished", "verdict": "pass"}
 
-        # the status verb renders the same run from its state
-        assert cli.main(["status", "--dir", str(manifest_dir)]) == cli.EXIT_PASS
+        # the status verb renders the run and appends the summary
+        assert cli.main(["status", "--dir", str(manifest_dir)]) == \
+            cli.EXIT_PASS
         status_out = capsys.readouterr().out
-        assert "verdict: aborted" in status_out
-        assert "- upgrade process exited with code 0" in status_out
+        assert "verdict: pass" in status_out
+        assert "== upgrade-verify summary — run noble-lts-" in status_out
+        assert "checks:   8 pass, 0 warn, 0 fail, 0 skipped" in status_out
 
-    def test_run_exit_code_is_exactly_one(self, tmp_path, manifest_dir,
-                                          capsys, monkeypatch):
-        self._fake_connect(monkeypatch, tmp_path, self._tool_client(),
-                           fake_lxd.host_client())
-        assert cli.main(["run", "--dir", str(manifest_dir)]) == 1
-
-    def test_run_creates_a_unique_instance_per_invocation(
-        self, tmp_path, manifest_dir, capsys, monkeypatch
+    def test_run_failing_checks_yield_verdict_fail_exit_one(
+        self, tmp_path, capsys, monkeypatch
     ):
-        tool = self._tool_client()
+        """The "upgrade" left the container unchanged: the release and
+        sources checks fail, the verdict is fail, the exit code is 1 —
+        and the summary names the failing checks."""
+        manifest_dir = tmp_path / "testing"
+        manifest_dir.mkdir()
+        write_manifest(manifest_dir, MINIMAL_MANIFEST_YAML)
+
+        tool = self._tool_client(upgraded=False)
         self._fake_connect(monkeypatch, tmp_path, tool,
                            fake_lxd.host_client())
+        assert cli.main(["run", "--dir", str(manifest_dir)]) == \
+            cli.EXIT_FAIL
+
+        captured = capsys.readouterr()
+        assert "verdict: fail" in captured.out
+        assert "checks:   6 pass, 0 warn, 2 fail, 0 skipped" in captured.out
+        assert "[✗] release_changed —" in captured.out
+        assert "[✗] sources_rewritten —" in captured.out
+
+        run_dir = sorted((manifest_dir / "runs").iterdir())[0]
+        state = json.loads((run_dir / "state.json").read_text())
+        assert state["verdict"] == "fail"
+        statuses = {p["id"]: p["status"] for p in state["phases"]}
+        # the checks phase COMPLETED — a failing check is a recorded
+        # result, not a phase error
+        assert statuses["checks"] == "done"
+        assert statuses["verdict"] == "done"
+        result = json.loads((run_dir / "result.json").read_text())
+        assert result["verdict"] == "fail"
+        failing = {c["id"] for c in result["checks"]
+                   if c["status"] == "fail"}
+        assert failing == {"release_changed", "sources_rewritten"}
+
+    def test_run_creates_a_unique_instance_per_invocation(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        manifest_dir = tmp_path / "testing"
+        manifest_dir.mkdir()
+        write_manifest(manifest_dir, MINIMAL_MANIFEST_YAML)
+        tool = self._tool_client()
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                            fake_lxd.host_client())
         cli.main(["run", "--dir", str(manifest_dir)])
         capsys.readouterr()
         first = tool.instances.created[0].name
+        # a SECOND run gets a fresh client (its scripted exec list was
+        # consumed by the first) and its own instance name
+        tool2 = self._tool_client()
+        self._fake_connect(monkeypatch, tmp_path, tool2,
+                           fake_lxd.host_client())
         cli.main(["run", "--dir", str(manifest_dir)])
         capsys.readouterr()
-        second = tool.instances.created[1].name
+        second = tool2.instances.created[0].name
         assert first != second
         # the second invocation waited out the same-second collision
         assert len(list((manifest_dir / "runs").iterdir())) == 2
 
     def test_run_records_pool_from_the_environment(
-        self, tmp_path, manifest_dir, capsys, monkeypatch
+        self, tmp_path, capsys, monkeypatch
     ):
+        manifest_dir = tmp_path / "testing"
+        manifest_dir.mkdir()
+        write_manifest(manifest_dir, MINIMAL_MANIFEST_YAML)
         tool = self._tool_client()
         self._fake_connect(monkeypatch, tmp_path, tool,
                            fake_lxd.host_client())
         monkeypatch.setenv(config.POOL_ENV_VAR, "workshop")
-        assert cli.main(["run", "--dir", str(manifest_dir)]) == cli.EXIT_FAIL
+        assert cli.main(["run", "--dir", str(manifest_dir)]) == \
+            cli.EXIT_PASS
         run_dir = sorted((manifest_dir / "runs").iterdir())[0]
         state = json.loads((run_dir / "state.json").read_text())
         assert state["pool"] == "workshop"
@@ -726,3 +825,109 @@ class TestRunVerb:
         assert not (manifest_dir / "runs").exists()
         # no instance was provisioned
         assert tool.instances.created == []
+
+
+# ---------------------------------------------------------------------------
+# compare: pre/post state diff of a finished run
+# ---------------------------------------------------------------------------
+
+
+def make_finished_run(testing_dir, name="noble-lts-2026-12-11T09-00-00",
+                      *, with_states=True):
+    """A fabricated finished run: state.json + result.json and (unless
+    ``with_states``) the collected pre/post states."""
+    run_dir = testing_dir / "runs" / name
+    (run_dir / "states").mkdir(parents=True)
+    (run_dir / "logs").mkdir()
+    state = {
+        "run_id": name, "verdict": "pass", "finished_at":
+        "2026-12-11T09:42:00+00:00", "phases": [], "instance": "uv-x",
+    }
+    (run_dir / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    if with_states:
+        from upgrade_verify import compare
+
+        pre = compare.parse_collected_output(collector_output())
+        post = compare.parse_collected_output(collector_output(
+            codename="resolute", release="26.04",
+            package_versions={"bash": "5.4-1"}))
+        (run_dir / "states" / "pre.json").write_text(
+            json.dumps(pre), encoding="utf-8")
+        (run_dir / "states" / "post.json").write_text(
+            json.dumps(post), encoding="utf-8")
+    return run_dir
+
+
+class TestCompareVerb:
+    def test_diff_is_printed_and_exits_zero(self, tmp_path, capsys):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        run_dir = make_finished_run(testing_dir)
+        assert cli.main(["compare", "--dir", str(testing_dir)]) == \
+            cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "== upgrade-verify compare — run noble-lts-" in out
+        assert "os-release: changed" in out
+        assert "VERSION_CODENAME: 'noble' -> 'resolute'" in out
+        assert "apt sources: changed" in out
+        assert "0 added, 0 removed, 1 upgraded" in out  # bash 5.2-1 -> 5.4-1
+        # a diff is a result, not a failure — even an empty one exits 0
+
+    def test_identical_states_exit_zero(self, tmp_path, capsys):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        make_finished_run(testing_dir)
+        # same collected output twice: write post == pre
+        run_dir = testing_dir / "runs" / "noble-lts-2026-12-11T09-00-00"
+        (run_dir / "states" / "post.json").write_text(
+            (run_dir / "states" / "pre.json").read_text(), encoding="utf-8")
+        assert cli.main(["compare", "--dir", str(testing_dir)]) == \
+            cli.EXIT_PASS
+        assert "os-release: unchanged" in capsys.readouterr().out
+
+    def test_json_output_is_machine_readable(self, tmp_path, capsys):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        make_finished_run(testing_dir)
+        assert cli.main(["compare", "--json", "--dir", str(testing_dir)]) \
+            == cli.EXIT_PASS
+        diff = json.loads(capsys.readouterr().out)
+        assert diff["os_release"]["changed"]["VERSION_CODENAME"] == \
+            ["noble", "resolute"]
+        assert diff["sources"]["changed"] is True
+        assert diff["packages"]["upgraded"]["bash"] == ["5.2-1", "5.4-1"]
+
+    def test_run_argument_selects_by_name_and_prefix(self, tmp_path, capsys):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        make_finished_run(testing_dir, "noble-lts-2026-12-11T09-00-00")
+        make_finished_run(testing_dir, "noble-devel-2026-12-11T10-00-00")
+        assert cli.main(
+            ["compare", "--dir", str(testing_dir), "noble-devel"]
+        ) == cli.EXIT_PASS
+        assert "run noble-devel-2026-12-11T10-00-00" \
+            in capsys.readouterr().out
+        # no RUN argument: the newest run
+        assert cli.main(["compare", "--dir", str(testing_dir)]) == \
+            cli.EXIT_PASS
+        assert "run noble-devel-2026-12-11T10-00-00" \
+            in capsys.readouterr().out
+
+    def test_missing_states_exit_two_with_a_clear_error(
+        self, tmp_path, capsys
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        make_finished_run(testing_dir, with_states=False)
+        assert cli.main(["compare", "--dir", str(testing_dir)]) == \
+            cli.EXIT_ERROR
+        err = capsys.readouterr().err
+        assert "collected state not found" in err
+        assert "states/pre.json" in err
+
+    def test_no_runs_at_all_exits_two(self, tmp_path, capsys):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        assert cli.main(["compare", "--dir", str(testing_dir)]) == \
+            cli.EXIT_ERROR
+        assert "no runs found" in capsys.readouterr().err

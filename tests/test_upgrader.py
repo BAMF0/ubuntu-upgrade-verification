@@ -100,6 +100,44 @@ class TestDetachedRunner:
         assert script.index("export RELEASE_UPGRADER_ALLOW_THIRD_PARTY") \
             < script.index("some-subject")
 
+    def test_env_keys_are_validated_and_values_quoted(self, tmp_path):
+        """Increment 6 review follow-up: the env KEY must be a POSIX
+        identifier (an `export` name can never be quoted safely —
+        quoting alone cannot express a key containing `=`), and the
+        VALUE is shlex-quoted against re-interpretation."""
+        command = mf.UpgraderCommand(
+            argv=["some-subject"],
+            env={"RELEASE_UPGRADER_ALLOW_THIRD_PARTY":
+                 "True; touch /tmp/pwned"},
+        )
+        script = upgrader.detached_runner_script(command)
+        # the valid key exports verbatim; the hostile value is quoted
+        assert "export RELEASE_UPGRADER_ALLOW_THIRD_PARTY=" \
+            "'True; touch /tmp/pwned'" in script
+        # proof by shell parsing: the export word survives shlex
+        # round-tripping with the metacharacters inert — a literal
+        # KEY=VALUE word (shlex keeps the following `;` glued, but the
+        # metacharacters stay inside the one word), never commands
+        export_word = next(word for word in shlex.split(script)
+                           if word.startswith("RELEASE_UPGRADER_"))
+        assert export_word.startswith(
+            "RELEASE_UPGRADER_ALLOW_THIRD_PARTY=True; touch /tmp/pwned")
+        assert "touch" not in [w for w in shlex.split(script)
+                               if not w.startswith("RELEASE_")]
+
+    @pytest.mark.parametrize("key", ["A; touch /tmp/pwned", "B=f",
+                                      "1BAD", "", "with space"])
+    def test_env_keys_that_are_not_posix_identifiers_are_rejected(
+            self, tmp_path, key):
+        command = mf.UpgraderCommand(
+            argv=["some-subject"],
+            env={key: "x"},
+        )
+        with pytest.raises(upgrader.SubjectError) as excinfo:
+            upgrader.detached_runner_script(command)
+        assert "invalid environment variable name" in str(excinfo.value)
+        assert "POSIX identifier" in str(excinfo.value)
+
     def test_launch_argv_nohups_the_script_and_returns_immediately(
             self, tmp_path):
         m = load(tmp_path, PUBLISHED_LTS)

@@ -6,6 +6,8 @@ One run of the pipeline owns one directory (proposal §5):
 <testing-dir>/runs/<base>-<kind>-<YYYY-MM-DDTHH-MM-SS>/
 ├── state.json     # the run's source of truth, atomically replaced
 ├── events.jsonl   # append-only event log, one JSON object per line
+├── result.json    # the verification result (proposal §5; inc. 7)
+├── states/        # collected container states: pre.json / post.json
 └── logs/          # per-phase logs: baseline.log, flavour.log, packages.log,
                    # sources.before.txt / sources.after.txt, sources.log,
                    # hooks/<phase>.<n>.log, and — from increment 6 —
@@ -49,6 +51,11 @@ STATE_FILE_NAME = "state.json"
 EVENTS_FILE_NAME = "events.jsonl"
 #: Per-run log directory (phase logs land here from later increments).
 LOGS_DIR_NAME = "logs"
+#: Per-run collected-state directory (proposal §5 RunDir:
+#: ``states/{pre,post}.json`` — the compare phase's inputs).
+STATES_DIR_NAME = "states"
+#: Per-run JSON result (written when the run finishes; proposal §5).
+RESULT_FILE_NAME = "result.json"
 
 #: Local-time stamp in a run directory name. Colons are avoided (they
 #: are invalid in LXD instance names and awkward in shell paths).
@@ -209,6 +216,16 @@ def logs_dir(run_dir: str | Path) -> Path:
     return Path(run_dir) / LOGS_DIR_NAME
 
 
+def states_dir(run_dir: str | Path) -> Path:
+    """The run's ``states/`` directory (collected pre/post states)."""
+    return Path(run_dir) / STATES_DIR_NAME
+
+
+def result_path(run_dir: str | Path) -> Path:
+    """The run's ``result.json`` path (proposal §5)."""
+    return Path(run_dir) / RESULT_FILE_NAME
+
+
 def write_state(run_dir: str | Path, state: dict[str, Any]) -> None:
     """Atomically persist ``state`` as the run's ``state.json``.
 
@@ -327,8 +344,39 @@ class RunStore:
     def logs_path(self) -> Path:
         return logs_dir(self.run_dir)
 
+    @property
+    def states_path(self) -> Path:
+        return states_dir(self.run_dir)
+
+    @property
+    def result_path(self) -> Path:
+        return result_path(self.run_dir)
+
     def write_state(self, state: dict[str, Any]) -> None:
         write_state(self.run_dir, state)
+
+    def write_json(self, relative: str, payload: Any) -> Path:
+        """Atomically write ``payload`` as JSON to ``<run-dir>/<relative>``.
+
+        Parent directories are created (``states/``), so the collectors
+        and the result writer can drop their artifacts under one call;
+        the tmp+rename pattern of :func:`write_state` applies (a
+        concurrent reader never sees a torn file).
+        """
+        path = self.run_dir / relative
+        tmp_path = path.with_name(path.name + ".tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_text(
+                json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, path)
+        except TypeError as exc:
+            raise StateError(f"cannot encode {path}: {exc}") from exc
+        except OSError as exc:
+            raise StateError(f"cannot write {path}: {exc}") from exc
+        return path
 
     def write_log(self, relative: str, text: str, *, append: bool = False) -> Path:
         """Write (or append to) ``<run-dir>/logs/<relative>``.

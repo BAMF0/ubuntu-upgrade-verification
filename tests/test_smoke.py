@@ -24,18 +24,18 @@ script ``tests/real_upgrade_smoke.py`` (not collected by pytest).
   snapshot-capability probe, scaffolding ``clean``.
 * ``test_run_provisions_and_status_watches`` (increment 4): a real
   ``run`` provisions an ubuntu:24.04 container, streams the checklist,
-  and stops cleanly at the first unimplemented phase (verdict
-  ``aborted``); separate ``status`` / ``status --watch`` invocations
-  render the run from its state.json/events.jsonl — the watch runs
-  concurrently with the run process.
+  and — with increment 7 in place — completes all fourteen phases with
+  verdict ``pass``; separate ``status`` / ``status --watch``
+  invocations render the run from its state.json/events.jsonl — the
+  watch runs concurrently with the run process.
 * ``test_run_preconditions_baseline_and_reboot`` (increment 5): a real
   ``run`` walks the increment-5 phases — after_provision hooks, a
   deb822 sources change with effective-set read-back, package
   install+hold, the unattended baseline (apt update + full-upgrade,
   may download packages) and the stop/start reboot emulation — then
-  continues through the increment-6 phases (snapshots, stub upgrade,
-  after_upgrade hooks, post-upgrade reboot) before aborting cleanly at
-  the health probe; the container is left in a clean apt state.
+  continues through the upgrade, the post-upgrade reboot, the health
+  probe and the checks to a ``pass`` verdict; the container is left
+  in a clean apt state.
 * ``test_run_upgrade_timeout_retry_and_snapshots`` (increment 6): a
   FORCED per-attempt timeout (the stub sleeps), then a RETRY from the
   pre-upgrade snapshot (the stub succeeds on attempt 2 once the test
@@ -44,6 +44,12 @@ script ``tests/real_upgrade_smoke.py`` (not collected by pytest).
   BEFORE the restore), upgrade sub-steps parsed from main.log,
   pre/post snapshots on the container, coherent state/events, the
   after_upgrade hook run, and the post-upgrade reboot clearing /run.
+* ``test_run_failing_variant_and_compare`` (increment 7): a
+  declarative assertion that cannot hold (a package never installed)
+  drives the verdict to ``fail`` with exit code 1 and a result.json
+  naming the failing assertion; the ``compare`` verb then diffs the
+  run's collected pre/post states (os-release and sources rewritten by
+  the stub, package set unchanged).
 """
 
 from __future__ import annotations
@@ -70,11 +76,14 @@ POOL = "workshop"
 
 #: The stub do-release-upgrade. ``-c`` (the tool's no-op preflight)
 #: reports a release available; the upgrade itself appends the §2.4
-#: marker lines to the upgrader's real log path and either exits 0 (once
-#: ``/run/uv-mode`` contains "ok") or polls for the mode file past any
-#: attempt deadline, forcing the timeout path. Polling for the mode
-#: (instead of reading it once) matters: LXD's snapshot restore of a
-#: running container internally restarts it and WIPES ``/run`` (probe-
+#: marker lines to the upgrader's real log path, EMULATES the release
+#: upgrade's observable effects (rewrites /etc/os-release to the
+#: 26.04/resolute identity and the apt sources suites — so the
+#: increment-7 checks have something real to verify) and either exits 0
+#: (once ``/run/uv-mode`` contains "ok") or polls for the mode file
+#: past any attempt deadline, forcing the timeout path. Polling for the
+#: mode (instead of reading it once) matters: LXD's snapshot restore of
+#: a running container internally restarts it and WIPES ``/run`` (probe-
 #: verified on 6.10.3), so a mode file written before the retry's
 #: launch does not survive — the test flips it while the retry's stub
 #: process is already running. The attempt counter on the root fs
@@ -109,6 +118,8 @@ now() { date "+%Y-%m-%d %H:%M:%S,%3N"; }
   echo "$(now) DEBUG cache.commit() returned True"
   echo "$(now) INFO Finish checking for obsolete pkgs"
 } >> /var/log/dist-upgrade/main.log
+sed -i 's/^VERSION_CODENAME=.*/VERSION_CODENAME=resolute/; s/^UBUNTU_CODENAME=.*/UBUNTU_CODENAME=resolute/; s/^VERSION_ID=.*/VERSION_ID=26.04/; s/^PRETTY_NAME=.*/PRETTY_NAME="Ubuntu 26.04 LTS"/' /etc/os-release
+sed -i 's/noble/resolute/g' /etc/apt/sources.list.d/ubuntu.sources
 echo "stub upgrade complete (ok mode)"
 exit 0
 """
@@ -139,6 +150,7 @@ def write_run_manifest(
     packages_install: list[str] | None = None,
     packages_hold: list[str] | None = None,
     hooks_after_provision: list[str] | None = None,
+    assertions_packages_present: list[str] | None = None,
 ) -> None:
     """Write a published-lts run manifest with the given knobs."""
     lines = [
@@ -155,6 +167,9 @@ def write_run_manifest(
             lines.append(f"  install: {packages_install}\n")
         if packages_hold:
             lines.append(f"  hold: {packages_hold}\n")
+    if assertions_packages_present is not None:
+        lines.append("assertions:\n  packages_present: "
+                     f"{assertions_packages_present}\n")
     hook_phases = [("after_provision", hooks_after_provision),
                    ("after_baseline", hooks_after_baseline),
                    ("after_upgrade", hooks_after_upgrade)]
@@ -303,16 +318,16 @@ def _wait_for_run_dir(testing_dir, run_proc, timeout: float = 120):
 
 @pytest.mark.smoke
 def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
-    """Increment 4 end-to-end against real LXD (increment-6 phases).
+    """Increment 4 end-to-end against real LXD (full pipeline).
 
     ``run`` (subprocess) provisions a real ubuntu:24.04 container in a
     unique temp project on the zfs pool, streams the live checklist
-    through the stub-upgrade upgrade phase, and stops cleanly at the
-    first unimplemented phase (the health probe). While it is still
-    running, a SECOND process runs ``status --watch`` and follows it
-    live; afterwards a separate ``status`` renders the recorded state.
-    The container is left running (the run's verdict is ``aborted``,
-    not a failure of provisioning) and removed with the temp project.
+    through the stub-upgrade upgrade phase, and — increment 7 in place
+    — completes all fourteen phases with verdict ``pass``. While it is
+    still running, a SECOND process runs ``status --watch`` and
+    follows it live; afterwards a separate ``status`` renders the
+    recorded state plus the summary. The container is removed with the
+    temp project.
     """
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv(config.POOL_ENV_VAR, POOL)
@@ -351,37 +366,43 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         # first render shows the live phase; the last shows the verdict
         assert "provision container (image: ubuntu:24.04)" in watch_out
         assert "running" in watch_out
-        assert "verdict: aborted" in watch_out
+        assert "verdict: pass" in watch_out
 
-        # -- the run finished with the clean, self-reported abort -------
+        # -- the run finished: all fourteen phases done, verdict pass --
         run_rc = run_proc.wait(timeout=1500)
         run_out, run_err = run_proc.communicate()
-        assert run_rc == cli.EXIT_FAIL
+        assert run_rc == cli.EXIT_PASS, run_err
         assert "[✓]  1/14  provision container (image: ubuntu:24.04)" \
             in run_out
-        assert "done" in run_out
-        assert "base codename: noble" in run_out
-        # the increment-6 phases streamed done, upgrade sub-steps nested
-        assert "[✓]  7/14  snapshot pre-upgrade" in run_out
-        assert "[✓]  8/14  upgrade (attempts: 1)" in run_out
-        assert "[✓]  9/14  snapshot post-upgrade" in run_out
-        assert "[✓] 11/14  reboot emulation (container stop/start)" in run_out
+        assert "[✓] 12/14  health probe" in run_out
+        assert "[✓] 13/14  checks + assertions" in run_out
+        assert "[✓] 14/14  verdict (result.json + summary)" in run_out
         assert "        - upgrade process exited with code 0" in run_out
-        assert "aborted at phase 'health_probe'" in run_err
-        assert "not implemented" in run_err
-        assert "expected at the current stage" in run_err
+        # the human-readable summary
+        assert "== upgrade-verify summary — run noble-lts-" in run_out
+        assert "verdict: pass" in run_out
+        assert "target:   26.04 (resolute)" in run_out
+        assert "checks:   8 pass, 0 warn, 0 fail, 0 skipped" in run_out
 
         # -- coherent run state ------------------------------------------
         state = json.loads((run_dir / "state.json").read_text())
         assert state["run_id"] == run_dir.name
-        assert state["verdict"] == "aborted"
+        assert state["verdict"] == "pass"
         assert state["finished_at"]
         assert state["instance"].startswith("uv-")
         assert state["base_codename"] == "noble"  # from /etc/os-release
         assert state["base_release"] == "24.04"
+        assert state["arch"] == "amd64"
         assert state["pool"] == POOL
         assert state["project"] == project
         assert state["manifest"]["sha256"]
+        assert state["health_probe"]["status"] == "pass"
+        statuses = {p["id"]: p["status"] for p in state["phases"]}
+        assert set(statuses.values()) == {"done"}
+        assert len(statuses) == 14
+        # the checks phase recorded all eight checks, all passing
+        assert len(state["checks"]) == 8
+        assert all(c["status"] == "pass" for c in state["checks"])
         # the bare manifest's sources are untouched, but the effective
         # set is still read back and recorded
         assert state["sources"]["effective"]["pockets"] == [
@@ -393,19 +414,20 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         assert state["upgrade"]["attempts_used"] == 1
         assert state["upgrade"]["exit_code"] == 0
         assert state["upgrade"]["attempts"][0]["outcome"] == "success"
-        statuses = {p["id"]: p["status"] for p in state["phases"]}
-        for implemented in ("provision", "hooks_after_provision",
-                            "preconditions", "baseline", "reboot_baseline",
-                            "hooks_after_baseline", "snapshot_pre_upgrade",
-                            "upgrade", "snapshot_post_upgrade",
-                            "hooks_after_upgrade", "reboot_post_upgrade"):
-            assert statuses[implemented] == "done", implemented
-        assert statuses["health_probe"] == "failed"
-        assert sum(1 for s in statuses.values() if s == "skipped") == 2
-        failed_entry = next(p for p in state["phases"]
-                            if p["id"] == "health_probe")
-        assert "not implemented" in failed_entry["error"]
         assert (run_dir / "logs").is_dir()
+        # increment 7: the collected states + the result file
+        assert (run_dir / "states" / "pre.json").is_file()
+        assert (run_dir / "states" / "post.json").is_file()
+        result = json.loads((run_dir / "result.json").read_text())
+        assert result["schema_version"] == 1
+        assert result["verdict"] == "pass"
+        assert result["base"]["codename"] == "noble"
+        assert result["target"] == {"release": "26.04",
+                                    "codename": "resolute"}
+        assert result["upgrades"] == {"attempts": 1, "retried": False}
+        assert result["errors"] == []
+        assert result["environment"]["arch"] == "amd64"
+        assert result["snapshots"]["pre"]["name"] == "pre-upgrade"
 
         events = [json.loads(line) for line in
                   (run_dir / "events.jsonl").read_text().splitlines()]
@@ -413,14 +435,10 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         assert events[0]["phase"] == "provision"
         assert events[0]["status"] == "running"
         assert events[-1]["type"] == "run"
-        assert events[-1]["verdict"] == "aborted"
+        assert events[-1]["verdict"] == "pass"
         phase_events = [e for e in events if e["type"] == "phase"]
-        assert [e["status"] for e in phase_events[:22]] == \
-            ["running", "done"] * 11             # the implemented phases
-        assert [e["status"] for e in phase_events[22:24]] == \
-            ["running", "failed"]                # health probe (inc. 7)
-        assert [e["status"] for e in phase_events[24:]] == \
-            ["skipped"] * 2                      # the rest
+        assert [e["status"] for e in phase_events] == \
+            ["running", "done"] * 14
 
         # -- the container really exists and runs in the temp project ---
         instances = lxd.project_instances(tool_client)
@@ -442,7 +460,8 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         assert "noble-lts-" in status.stdout
         assert "[✓]  1/14  provision container (image: ubuntu:24.04)" \
             in status.stdout
-        assert "verdict: aborted" in status.stdout
+        assert "verdict: pass" in status.stdout
+        assert "== upgrade-verify summary — run noble-lts-" in status.stdout
     finally:
         # self-cleaning safety net for any failure above
         if lxd.project_exists(tool_client, project):
@@ -454,7 +473,7 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
 
 @pytest.mark.smoke
 def test_run_preconditions_baseline_and_reboot(tmp_path, monkeypatch):
-    """Increments 5+6 end-to-end against real LXD.
+    """Increments 5+7 end-to-end against real LXD.
 
     ``run`` (subprocess) provisions ubuntu:24.04 in a unique temp
     project on the zfs pool, runs a no-op after_provision hook (which
@@ -463,12 +482,14 @@ def test_run_preconditions_baseline_and_reboot(tmp_path, monkeypatch):
     the unattended baseline (apt update + apt full-upgrade — this may
     download packages), performs the stop/start reboot emulation, runs
     an after_baseline hook (which installs the stub upgrader), then
-    walks the increment-6 phases — pre-upgrade snapshot, stub upgrade,
-    post-upgrade snapshot, after_upgrade hooks, post-upgrade reboot —
-    and aborts cleanly at the health probe (not implemented until
-    increment 7). The run's state must be coherent, the per-attempt
-    logs complete, the container in a clean apt state with /run cleared
-    by the reboot.
+    walks the remaining phases — pre-upgrade snapshot + state
+    collection, stub upgrade (which rewrites os-release and the apt
+    suites to the resolute identity), post-upgrade snapshot,
+    after_upgrade hooks, post-upgrade reboot, health probe, checks —
+    to a ``pass`` verdict with a complete result.json. The run's state
+    must be coherent, the per-attempt logs complete, the container in
+    a clean apt state with /run cleared by the reboot and the stub's
+    release identity in place.
     """
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv(config.POOL_ENV_VAR, POOL)
@@ -497,10 +518,8 @@ def test_run_preconditions_baseline_and_reboot(tmp_path, monkeypatch):
             _cli_argv("run", "--dir", str(testing_dir)),
             capture_output=True, text=True, timeout=1500,
         )
-        assert run.returncode == cli.EXIT_FAIL  # aborted, not failed
-        assert "aborted at phase 'health_probe'" in run.stderr
-        assert "not implemented" in run.stderr
-        # the implemented phases all completed on the live checklist
+        assert run.returncode == cli.EXIT_PASS, run.stderr
+        # all fourteen phases completed on the live checklist
         assert "[✓]  1/14  provision container (image: ubuntu:24.04)" \
             in run.stdout
         assert "[✓]  2/14  after_provision hooks (1 command)" in run.stdout
@@ -517,7 +536,11 @@ def test_run_preconditions_baseline_and_reboot(tmp_path, monkeypatch):
         assert "[✓] 10/14  after_upgrade hooks (1 command)" in run.stdout
         assert "[✓] 11/14  reboot emulation (container stop/start)" \
             in run.stdout
+        assert "[✓] 12/14  health probe" in run.stdout
+        assert "[✓] 13/14  checks + assertions" in run.stdout
+        assert "[✓] 14/14  verdict (result.json + summary)" in run.stdout
         assert "base codename: noble" in run.stdout
+        assert "verdict: pass" in run.stdout
 
         # -- coherent run state ----------------------------------------
         runs = sorted(p for p in (testing_dir / "runs").iterdir())
@@ -526,7 +549,7 @@ def test_run_preconditions_baseline_and_reboot(tmp_path, monkeypatch):
         assert run_dir.name.startswith("noble-lts-")
         state = json.loads((run_dir / "state.json").read_text())
         assert state["run_id"] == run_dir.name
-        assert state["verdict"] == "aborted"
+        assert state["verdict"] == "pass"
         assert state["finished_at"]
         assert state["base_codename"] == "noble"
         assert state["instance"].startswith("uv-")
@@ -539,22 +562,17 @@ def test_run_preconditions_baseline_and_reboot(tmp_path, monkeypatch):
             "main", "multiverse", "restricted", "universe",
         ]
         statuses = {p["id"]: p["status"] for p in state["phases"]}
-        for implemented in ("provision", "hooks_after_provision",
-                            "preconditions", "baseline", "reboot_baseline",
-                            "hooks_after_baseline", "snapshot_pre_upgrade",
-                            "upgrade", "snapshot_post_upgrade",
-                            "hooks_after_upgrade", "reboot_post_upgrade"):
-            assert statuses[implemented] == "done", implemented
-        assert statuses["health_probe"] == "failed"
-        assert "not implemented" in next(
-            p["error"] for p in state["phases"]
-            if p["id"] == "health_probe")
-        assert sum(1 for s in statuses.values() if s == "skipped") == 2
+        assert set(statuses.values()) == {"done"}
+        assert len(statuses) == 14
+        # the health probe recorded its result; the checks all passed
+        assert state["health_probe"]["status"] == "pass"
+        assert {c["status"] for c in state["checks"]} == {"pass"}
+        assert len(state["checks"]) == 8
 
         events = [json.loads(line) for line in
                   (run_dir / "events.jsonl").read_text().splitlines()]
         assert events[-1] == {"ts": events[-1]["ts"], "type": "run",
-                              "status": "finished", "verdict": "aborted"}
+                              "status": "finished", "verdict": "pass"}
 
         # -- per-phase logs ---------------------------------------------
         logs = run_dir / "logs"
@@ -591,6 +609,19 @@ def test_run_preconditions_baseline_and_reboot(tmp_path, monkeypatch):
         assert "stub upgrade complete (ok mode)" in \
             (logs / "attempt-1" / "uv-stdout.log").read_text()
 
+        # -- the collected states + the result -------------------------
+        pre = json.loads((run_dir / "states" / "pre.json").read_text())
+        post = json.loads((run_dir / "states" / "post.json").read_text())
+        assert pre["os_release"]["VERSION_CODENAME"] == "noble"
+        assert post["os_release"]["VERSION_CODENAME"] == "resolute"
+        assert post["os_release"]["VERSION_ID"] == "26.04"
+        assert "sl" in post["packages"]
+        result = json.loads((run_dir / "result.json").read_text())
+        assert result["verdict"] == "pass"
+        assert result["base"]["codename"] == "noble"
+        assert result["target"]["codename"] == "resolute"
+        assert result["errors"] == []
+
         # -- the container really is in the expected state -------------
         instances = lxd.project_instances(tool_client)
         assert len(instances) == 1
@@ -611,6 +642,12 @@ def test_run_preconditions_baseline_and_reboot(tmp_path, monkeypatch):
         # the stub's detached-runner markers were cleared too
         assert in_container("test ! -e /run/uv-upgrade.started"
                             ).exit_code == 0
+        # the stub rewrote the release identity + the apt suites
+        assert in_container(". /etc/os-release && echo "
+                            "$VERSION_CODENAME").stdout.strip() \
+            == "resolute"
+        assert "resolute-updates" in in_container(
+            "cat /etc/apt/sources.list.d/ubuntu.sources").stdout
         # the requested package is installed and held (a held package's
         # want-flag is 'hold', so dpkg-query reports 'hold ok installed')
         assert in_container("dpkg-query -W -f='${Status}' sl"
@@ -645,8 +682,8 @@ def test_run_upgrade_timeout_retry_and_snapshots(tmp_path, monkeypatch):
     per-attempt log archiving (attempt 1 BEFORE the restore), the
     snapshot restore really reverted attempt 1's root-fs writes, the
     §2.4 sub-step events parsed from main.log, both snapshots on the
-    container, and coherent state/events through the post-upgrade
-    reboot before the clean abort at the health probe.
+    container, and coherent state/events through the health probe and
+    checks to a ``pass`` verdict.
     """
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setenv(config.POOL_ENV_VAR, POOL)
@@ -729,14 +766,14 @@ def test_run_upgrade_timeout_retry_and_snapshots(tmp_path, monkeypatch):
         lxd.run_command(instance, ["sh", "-c", "echo ok > /run/uv-mode"])
 
         # -- the run finishes (attempt 1 times out, attempt 2 succeeds,
-        #    then the abort at the not-yet-implemented health probe) ---
+        #    then the health probe, checks and verdict all complete) ----
         run_rc = run_proc.wait(timeout=900)
         run_out, run_err = run_proc.communicate()
-        assert run_rc == cli.EXIT_FAIL  # aborted, not failed
-        assert "aborted at phase 'health_probe'" in run_err
+        assert run_rc == cli.EXIT_PASS, run_err
+        assert "verdict: pass" in run_out
 
         state = read_state()
-        assert state["verdict"] == "aborted"
+        assert state["verdict"] == "pass"
         upgrade = state["upgrade"]
         assert upgrade["attempts_used"] == 2
         assert upgrade["retried"] is True
@@ -752,9 +789,14 @@ def test_run_upgrade_timeout_retry_and_snapshots(tmp_path, monkeypatch):
         assert state["snapshots"]["pre"]["name"] == "pre-upgrade"
         assert state["snapshots"]["post"]["name"] == "post-upgrade"
         statuses = {p["id"]: p["status"] for p in state["phases"]}
-        assert statuses["upgrade"] == "done"
-        assert statuses["health_probe"] == "failed"
-        assert sum(1 for s in statuses.values() if s == "skipped") == 2
+        assert set(statuses.values()) == {"done"}
+        assert len(statuses) == 14
+        # the retry succeeded and the checks ran against attempt 2's
+        # result: everything enabled passed
+        assert {c["status"] for c in state["checks"]} == {"pass"}
+        result = json.loads((run_dir / "result.json").read_text())
+        assert result["verdict"] == "pass"
+        assert result["upgrades"] == {"attempts": 2, "retried": True}
 
         # -- per-attempt logs: attempt 1 (timeout) AND attempt 2 --------
         logs = run_dir / "logs"
@@ -826,6 +868,110 @@ def test_run_upgrade_timeout_retry_and_snapshots(tmp_path, monkeypatch):
                 run_proc.kill()
                 run_proc.wait(timeout=30)
         _force_delete_project_with_retries(tool_client, project)
+
+    after = sorted(p.name for p in host_client.projects.all())
+    assert after == before, "host must be left exactly as found"
+
+
+@pytest.mark.smoke
+def test_run_failing_variant_and_compare(tmp_path, monkeypatch):
+    """Increment 7 end-to-end against real LXD: a failing variant and
+    the ``compare`` verb.
+
+    The run uses the stub upgrade (which emulates the release change)
+    but declares a declarative assertion that cannot hold — a package
+    that was never installed. Every phase completes, the
+    ``packages_present`` assertion fails, the aggregating
+    ``assertions_pass`` check fails with it, and the run exits 1 with
+    verdict ``fail``; ``result.json`` names the failing assertion and
+    check. The ``compare`` verb then diffs the run's collected
+    pre/post states: the stub really rewrote the os-release identity
+    and the apt suites (the diff shows both), while the installed
+    package set is unchanged (the stub touches no packages). A diff is
+    a result, not a failure — ``compare`` exits 0.
+    """
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv(config.POOL_ENV_VAR, POOL)
+    project = _smoke_project()
+
+    testing_dir = tmp_path / "testing"
+    testing_dir.mkdir()
+    write_run_manifest(
+        testing_dir, project,
+        hooks_after_baseline=[stub_hook(ok_mode=True)],
+        # an assertion that can never hold with the stub in play
+        assertions_packages_present=["uv-never-installed"],
+    )
+
+    host_client = lxd.connect()
+    before = sorted(p.name for p in host_client.projects.all())
+    tool_client = lxd.connect(project=project)
+    try:
+        # -- the failing run -------------------------------------------
+        run = subprocess.run(
+            _cli_argv("run", "--dir", str(testing_dir)),
+            capture_output=True, text=True, timeout=1500,
+        )
+        assert run.returncode == cli.EXIT_FAIL
+        # the summary names the failing assertion and the aggregating
+        # check; the phases themselves all completed
+        assert "verdict: fail" in run.stdout
+        assert "[✗] packages_present[0] — 'uv-never-installed' is NOT " \
+            "installed after the upgrade" in run.stdout
+        assert "[✗] assertions_pass — 1 of 2 declarative assertion(s) " \
+            "failed" in run.stdout
+        assert "[✓] 13/14  checks + assertions" in run.stdout
+        assert "[✓] 14/14  verdict (result.json + summary)" in run.stdout
+
+        run_dir = sorted(p for p in (testing_dir / "runs").iterdir())[0]
+        state = json.loads((run_dir / "state.json").read_text())
+        assert state["verdict"] == "fail"
+        statuses = {p["id"]: p["status"] for p in state["phases"]}
+        assert set(statuses.values()) == {"done"}
+        # the failing assertion + the aggregating check are recorded
+        assertion = next(a for a in state["assertions"]
+                         if a["id"] == "packages_present[0]")
+        assert assertion["status"] == "fail"
+        failed_checks = {c["id"] for c in state["checks"]
+                         if c["status"] == "fail"}
+        assert failed_checks == {"assertions_pass"}
+        result = json.loads((run_dir / "result.json").read_text())
+        assert result["verdict"] == "fail"
+        assert result["target"] == {"release": "26.04",
+                                    "codename": "resolute"}
+        assert result["errors"] == []
+
+        # -- compare diffs the run's collected states ------------------
+        compare = subprocess.run(
+            _cli_argv("compare", "--dir", str(testing_dir)),
+            capture_output=True, text=True, timeout=60,
+        )
+        assert compare.returncode == 0, compare.stderr
+        out = compare.stdout
+        assert f"run {run_dir.name}" in out
+        assert "os-release: changed" in out
+        assert "VERSION_CODENAME: 'noble' -> 'resolute'" in out
+        assert "VERSION_ID: '24.04' -> '26.04'" in out
+        assert "apt sources: changed" in out
+        assert "pre codenames: noble" in out
+        assert "post codenames: resolute" in out
+        # the stub touched no packages: the installed set is unchanged
+        assert "0 added, 0 removed, 0 upgraded" in out
+        # the machine-readable form is valid JSON with the same facts
+        compare_json = subprocess.run(
+            _cli_argv("compare", "--json", "--dir", str(testing_dir)),
+            capture_output=True, text=True, timeout=60,
+        )
+        assert compare_json.returncode == 0
+        diff = json.loads(compare_json.stdout)
+        assert diff["os_release"]["changed"]["VERSION_CODENAME"] == \
+            ["noble", "resolute"]
+        assert diff["sources"]["changed"] is True
+        assert diff["packages"]["counts"]["removed"] == 0
+    finally:
+        # self-cleaning safety net for any failure above
+        if lxd.project_exists(tool_client, project):
+            lxd.delete_project(tool_client, project, force=True)
 
     after = sorted(p.name for p in host_client.projects.all())
     assert after == before, "host must be left exactly as found"

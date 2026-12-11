@@ -115,6 +115,7 @@ class FakeInstance:
         stdout: str = "",
         stderr: str = "",
         exec_results: list[FakeExecResult] | None = None,
+        stored_files: dict[str, bytes] | None = None,
     ):
         self.name = name
         self.client = client
@@ -131,6 +132,10 @@ class FakeInstance:
         self.snapshot_names: list[str] = []
         self.snapshots = FakeSnapshotManager(self)
         self.files = FakeFiles(self)
+        #: Container-side file contents readable back via the files API
+        #: (pre-seeded for instances created through the manager, so a
+        #: whole-pipeline run can archive its attempt logs).
+        self.files.stored.update(stored_files or {})
         self.execute_calls: list[tuple[tuple[str, ...], dict[str, str]]] = []
 
     # -- pylxd Instance surface ------------------------------------------
