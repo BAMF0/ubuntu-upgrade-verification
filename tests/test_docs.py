@@ -1,118 +1,237 @@
-"""Guardrail: the README documents the complete tool (increment 8).
+"""Guardrail: the README and docs/ document the complete tool accurately.
 
-The user guide must cover every verb (with its flags), the manifest
-reference and the documented limitations — a doc drift here is a bug.
-Every manifest example must also be valid: each ```yaml block that
-looks like a manifest is run through the real validator, so an
-impossible example (e.g. `upgrader: published` combined with an
-`upgrade.local` block) fails the suite instead of misleading users.
+The README is the production front door; the reference content lives in
+``docs/``. These tests pin the *structure* — every docs page exists and is
+linked from the README, every verb/flag/manifest field/check/verdict is
+documented somewhere — without matching exact lines, so minor edits stay
+allowed. Every manifest example in the docs is also run through the real
+validator, so an impossible example (e.g. ``upgrader: published`` combined
+with an ``upgrade.local`` block) fails the suite instead of misleading
+users.
 """
 
 from __future__ import annotations
 
 import copy
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 from upgrade_verify import manifest
 
-README = Path(__file__).resolve().parent.parent / "README.md"
+REPO = Path(__file__).resolve().parent.parent
+README = REPO / "README.md"
+DOCS = REPO / "docs"
+
+#: The documentation pages the README must link to.
+DOC_PAGES = (
+    "configuration.md",
+    "commands.md",
+    "verification.md",
+    "instances.md",
+    "troubleshooting.md",
+)
+
+#: Every verb the CLI implements, and every flag it accepts.
+VERBS = ("run", "status", "restore", "compare", "clean")
+FLAGS = (
+    "--dir", "--manifest", "--pool",          # global
+    "--dry-run", "--project", "--arg",        # run
+    "--watch",                                # status
+    "--remove-newer-snapshots",               # restore
+    "--json",                                 # compare
+    "--all", "--force",                       # clean (--dry-run shared)
+)
+
+#: The manifest's top-level fields (schema drift here is a doc bug).
+MANIFEST_FIELDS = (
+    "lxd:", "image:", "upgrade:", "flavor:", "sources:", "packages:",
+    "hooks:", "checks:", "assertions:", "timeouts:", "retries:",
+)
+
+#: The fixed verification check ids and the run verdicts.
+CHECK_IDS = (
+    "release_changed", "sources_rewritten", "packages_clean", "reboots_ok",
+    "health_probe", "upgrade_log_clean", "assertions_pass",
+    "flavor_seed_preserved",
+)
+VERDICTS = ("`pass`", "`fail`", "`no_upgrade`", "`aborted`")
 
 
-def readme_text() -> str:
-    assert README.is_file(), f"{README} must exist"
-    text = README.read_text(encoding="utf-8")
-    assert len(text.splitlines()) > 100  # a guide, not a stub
+def read(path: Path) -> str:
+    assert path.is_file(), f"{path} must exist"
+    return path.read_text(encoding="utf-8")
+
+
+def docs_page(name: str) -> str:
+    """The text of one docs page, with a non-triviality check."""
+    text = read(DOCS / name)
+    assert len(text.splitlines()) > 30, f"docs/{name} is too small to be a reference page"
     return text
 
 
-def test_readme_documents_every_verb():
-    text = readme_text()
-    for verb in ("run", "status", "restore", "compare", "clean"):
-        assert f"### {verb.capitalize()}" in text, (
-            f"the README must have a section for the {verb!r} verb"
+# -- structure: the README is the front door, docs/ the reference --------
+
+
+def test_docs_pages_exist():
+    for name in DOC_PAGES:
+        docs_page(name)  # asserts existence and non-triviality
+
+
+def test_readme_links_to_the_docs_pages():
+    text = read(README)
+    for name in DOC_PAGES:
+        assert f"(docs/{name})" in text, (
+            f"the README must link to docs/{name}"
         )
 
 
-def test_readme_documents_the_flags():
-    text = readme_text()
-    for flag in ("--dry-run", "--watch", "--json", "--all", "--force",
-                 "--remove-newer-snapshots"):
-        assert flag in text
-    # restore's pre/post selector with examples
-    assert "restore pre" in text
-    assert "restore post" in text
-
-
-def test_readme_documents_the_manifest_reference_and_validation():
-    text = readme_text()
-    assert "## Manifest reference" in text
-    for field in ("lxd:", "image:", "upgrade:", "flavor:", "sources:",
-                  "packages:", "hooks:", "checks:", "assertions:",
-                  "timeouts:", "retries:"):
-        assert field in text
-    # the notable validation rules
-    assert "empty list is rejected" in text
-    assert "frontend" in text
-    assert "Sources:From" in text
-
-
-def test_readme_documents_the_checks_and_verdicts():
-    text = readme_text()
-    for check_id in ("release_changed", "sources_rewritten",
-                     "packages_clean", "reboots_ok", "health_probe",
-                     "upgrade_log_clean", "assertions_pass",
-                     "flavor_seed_preserved"):
-        assert check_id in text
-    for verdict in ("`pass`", "`fail`", "`no_upgrade`"):
+def test_readme_is_a_lean_front_door():
+    text = read(README)
+    lines = text.splitlines()
+    assert 100 <= len(lines) <= 300, (
+        f"the README should stay a lean front door (~150-250 lines), "
+        f"got {len(lines)}"
+    )
+    # the quickstart, the command summary and the verdicts must be in it
+    assert "Quickstart" in text
+    assert "upgrade-test.yaml" in text
+    for verb in VERBS:
+        assert f"upgrade-verify {verb}" in text, (
+            f"the README's command summary must cover {verb!r}"
+        )
+    for verdict in VERDICTS:
         assert verdict in text
 
 
-def test_readme_documents_the_limitations():
-    text = readme_text()
-    assert "## Limitations" in text
+# -- the reference pages cover the complete tool -------------------------
+
+
+def test_commands_reference_covers_every_verb_and_flag():
+    text = docs_page("commands.md")
+    for verb in VERBS:
+        assert f"## `{verb}`" in text, (
+            f"docs/commands.md must have a section for the {verb!r} verb"
+        )
+    for flag in FLAGS:
+        assert flag in text, f"docs/commands.md must document {flag}"
+    # restore's pre/post selector, the exit codes and the artifacts
+    assert "restore pre" in text or "{pre,post}" in text
+    assert "Exit codes" in text
+    for artifact in ("state.json", "events.jsonl", "result.json",
+                     "states/pre.json", "attempt-N", "runs/"):
+        assert artifact in text, (
+            f"docs/commands.md must document the {artifact} artifact"
+        )
+
+
+def test_configuration_reference_lists_the_manifest_fields():
+    text = docs_page("configuration.md")
+    for field in MANIFEST_FIELDS:
+        assert field in text, (
+            f"docs/configuration.md must document the {field} field"
+        )
+    # the upgrade matrix and the notable validation rules
+    for upgrader in ("published", "proposed", "local"):
+        assert upgrader in text
+    for kind in ("lts", "devel"):
+        assert kind in text
+    assert "empty list is rejected" in text
+    assert "Sources:From" in text
+    assert "frontend" in text  # the removed field is explained, not silent
+    # the tool configuration: pool resolution and the default project
+    assert "UPV_POOL" in text
+    assert "config.toml" in text
+    assert manifest.DEFAULT_PROJECT in text
+
+
+def test_verification_reference_lists_checks_and_verdicts():
+    text = docs_page("verification.md")
+    for check_id in CHECK_IDS:
+        assert check_id in text, (
+            f"docs/verification.md must document the {check_id} check"
+        )
+    for verdict in VERDICTS:
+        assert verdict in text
+    # the warn-vs-strict semantics and the non-failing statuses
+    assert "expected_target" in text
+    assert "strict" in text
+    assert "warn" in text
+    assert "skipped" in text
+
+
+def test_instances_reference_covers_vm_mode_and_lxd():
+    text = docs_page("instances.md")
+    assert "lxd.type" in text
+    assert "20 GiB" in text          # fixed VM root disk
+    assert "4 GiB" in text           # fixed VM memory
+    assert "--remove-newer-snapshots" in text
+    assert manifest.DEFAULT_PROJECT in text  # the tool-managed project
+    assert "probe" in text           # the snapshot-capability probe
+    assert "container" in text
+
+
+def test_troubleshooting_covers_common_failures():
+    text = docs_page("troubleshooting.md")
+    assert "Prerequisites" in text
+    for topic in ("no_upgrade", "--allow-third-party", "Sources:From",
+                  "--remove-newer-snapshots", "lxd init"):
+        assert topic in text, (
+            f"docs/troubleshooting.md must cover {topic!r}"
+        )
+    # the honest limitations
     assert "not a real machine" in text
-    assert "Interactive UX is not covered" in text
+    assert "Interactive UX" in text
     assert "point-in-time" in text
+    assert manifest.FRONTEND_CLASS in text
 
 
 # -- every manifest example must validate as written ---------------------
 
 
-def readme_manifest_examples() -> list[dict]:
-    """The README's manifest examples, parsed from its ```yaml blocks.
+def markdown_texts() -> list[tuple[str, str]]:
+    """[(name, text)] for the README and every docs page."""
+    return [("README.md", read(README))] + [
+        (f"docs/{name}", docs_page(name)) for name in DOC_PAGES
+    ]
 
-    A block counts as a manifest example when it is a mapping whose
-    keys are all known top-level manifest keys and it carries the two
-    required core fields (``image`` and ``upgrade``) — so incidental
+
+def manifest_examples() -> list[tuple[str, dict]]:
+    """Every manifest example in the docs, as (origin, parsed doc).
+
+    A ```yaml block counts as a manifest example when it is a mapping
+    whose keys are all known top-level manifest keys and it carries the
+    two required core fields (``image`` and ``upgrade``) — so incidental
     yaml snippets stay exempt while real examples cannot escape the
-    validator. Unparseable yaml fails loudly: a broken example is a
-    doc bug too.
+    validator. Unparseable yaml fails loudly: a broken example is a doc
+    bug too.
     """
-    examples: list[dict] = []
-    for block in re.findall(r"```yaml\n(.*?)```", readme_text(),
-                            flags=re.DOTALL):
-        try:
-            doc = yaml.safe_load(block)
-        except yaml.YAMLError as exc:
-            raise AssertionError(
-                f"README yaml block does not parse:\n{block}\n{exc}"
-            ) from exc
-        if (isinstance(doc, dict)
-                and {"image", "upgrade"} <= set(doc)
-                and set(doc) <= set(manifest._TOP_LEVEL_KEYS)):
-            examples.append(doc)
+    examples: list[tuple[str, dict]] = []
+    for origin, text in markdown_texts():
+        for block in re.findall(r"```yaml\n(.*?)```", text, flags=re.DOTALL):
+            try:
+                doc = yaml.safe_load(block)
+            except yaml.YAMLError as exc:
+                raise AssertionError(
+                    f"{origin} yaml block does not parse:\n{block}\n{exc}"
+                ) from exc
+            if (isinstance(doc, dict)
+                    and {"image", "upgrade"} <= set(doc)
+                    and set(doc) <= set(manifest._TOP_LEVEL_KEYS)):
+                examples.append((origin, doc))
     return examples
 
 
 def _local_checkout_fixture(doc: dict, checkout: Path) -> None:
     """Create a minimal valid local-upgrader checkout for ``doc``.
 
-    The README's ``local.dir`` is a placeholder that does not exist on
-    this host; point it at a fixture whose ``<datadir>/DistUpgrade.cfg``
-    lists the base codename of the example's own image alias, so the
+    A doc's ``local.dir`` is a placeholder that does not exist on this
+    host; point it at a fixture whose ``<datadir>/DistUpgrade.cfg`` lists
+    the base codename of the example's own image alias, so the
     validator's Sources:From check runs for real.
     """
     local = (doc.get("upgrade") or {}).get("local")
@@ -138,16 +257,25 @@ def _local_checkout_fixture(doc: dict, checkout: Path) -> None:
     local["dir"] = str(checkout)
 
 
-def test_readme_manifest_examples_validate(tmp_path):
-    examples = readme_manifest_examples()
-    upgraders = sorted({
-        (ex.get("upgrade") or {}).get("upgrader")
-        for ex in examples
-    })
-    assert {"published", "local"} <= set(upgraders), (
-        "the README must keep separate published and local examples"
+def test_manifest_examples_exist_for_both_subject_kinds():
+    upgraders = {
+        (doc.get("upgrade") or {}).get("upgrader")
+        for _, doc in manifest_examples()
+    }
+    assert {"published", "local"} <= upgraders, (
+        "the docs must keep separate published and local examples"
     )
-    for index, example in enumerate(examples, start=1):
+    vm_examples = [
+        doc for _, doc in manifest_examples()
+        if (doc.get("lxd") or {}).get("type") == "vm"
+    ]
+    assert vm_examples, "the docs must include a `lxd.type: vm` example"
+
+
+def test_manifest_examples_validate(tmp_path):
+    examples = manifest_examples()
+    assert examples, "the docs must contain at least one manifest example"
+    for index, (origin, example) in enumerate(examples, start=1):
         doc = copy.deepcopy(example)
         _local_checkout_fixture(doc, tmp_path / f"checkout-{index}")
         manifest_path = tmp_path / f"upgrade-test-{index}.yaml"
@@ -157,6 +285,30 @@ def test_readme_manifest_examples_validate(tmp_path):
         except (manifest.ManifestLoadError,
                 manifest.ManifestValidationError) as exc:
             raise AssertionError(
-                f"README manifest example #{index} does not validate:\n"
+                f"manifest example #{index} ({origin}) does not validate:\n"
                 f"{example}\n→ {exc}"
             ) from exc
+
+
+# -- the lockfile must not drift ------------------------------------------
+
+
+def test_uv_lock_exists_and_is_current():
+    """``uv.lock`` must be committed and stay in sync with ``pyproject.toml``.
+
+    The lockfile is what ``uv sync``/``uv run`` actually install; a drift
+    between it and the declared dependencies would make the documented
+    development flow non-reproducible.
+    """
+    lock = REPO / "uv.lock"
+    assert lock.is_file(), "uv.lock must exist so dependency drift is caught"
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is not on PATH; lockfile currency not checked")
+    completed = subprocess.run(
+        [uv, "lock", "--check"], cwd=REPO, capture_output=True, text=True
+    )
+    assert completed.returncode == 0, (
+        "uv.lock is out of date with pyproject.toml "
+        f"(run 'uv lock'):\n{completed.stdout}{completed.stderr}"
+    )

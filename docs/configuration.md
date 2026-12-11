@@ -1,0 +1,313 @@
+# Configuration
+
+A verification run is described by a manifest file, `upgrade-test.yaml`,
+auto-discovered in the *testing directory* (the `--dir` flag, default: the
+current directory; `--manifest` points elsewhere). The document is validated
+fail-fast: every problem is reported with a JSON-pointer-style path and
+nothing is provisioned until it is fully valid. CLI flags override manifest
+fields where noted.
+
+The manifest describes *what to verify*; *where* it runs (the LXD storage
+pool) is tool configuration, resolved per host — see
+[Tool configuration](#tool-configuration) at the end of this page.
+
+## Example manifests
+
+### Published upgrader (annotated)
+
+Every field below is optional except `image` and `upgrade`; the comments
+give the default.
+
+```yaml
+lxd:
+  project: upgrade-verifications   # optional; default "upgrade-verifications"
+  type: container                  # container (default) | vm
+image: "ubuntu:24.04"              # required
+upgrade:
+  kind: lts                        # lts | devel (required for published)
+  upgrader: published              # published | proposed | local
+  args: ["--allow-third-party"]    # extra argv, appended verbatim
+flavor: ubuntu-desktop             # optional flavour profile id
+sources:
+  pockets:
+    enable: [updates]              # additive pocket toggles
+    disable: []                    # (suites like -updates/-security/-backports)
+  components:
+    enable: [universe]
+    disable: []
+  ppas: []                         # e.g. "ppa:ubuntu-toolchain-r/test"
+  mirror: ~                        # archive mirror override
+  proxy: ~                         # apt proxy (written as an apt conf snippet)
+  replace: false                   # true → the enable lists are authoritative
+packages:
+  install: []                      # additive beyond the flavour seed
+  remove: []
+  hold: []
+hooks:
+  after_provision: ["echo provisioned"]
+  after_baseline: []
+  after_upgrade: ["echo upgraded"]
+checks:
+  enabled: all                    # "all" or a list of check ids (never empty)
+assertions:
+  expected_target: resolute        # warn on mismatch (fail with strict: true)
+  strict: false
+  packages_present: [ubuntu-desktop]
+  packages_absent: []
+  essential_preserved: true        # default; false skips the check
+  services_active: [NetworkManager]
+  commands:
+    - run: "lsb_release -cs"
+      expect_rc: 0
+      expect_stdout_contains: resolute
+timeouts:
+  baseline: 30m                    # duration strings: 90s, 30m, 4h, 1h30m
+  upgrade: 4h                       # PER ATTEMPT (worst case: (1+retries)×)
+  hook: 10m
+  probe: 5m
+retries: 0                        # upgrade-phase retries (snapshot restores)
+```
+
+### Local upgrader checkout
+
+To test a `ubuntu-release-upgrader` **checkout** — e.g. a bugfix branch —
+use `upgrader: local`: drop `kind` (forbidden for `local`; the checkout's own
+`DistUpgrade.cfg` decides the target) and point `local.dir` at the checkout:
+
+```yaml
+image: "ubuntu:24.04"
+upgrade:
+  upgrader: local
+  local:
+    dir: /abs/host/checkout       # required, absolute path to the checkout
+    script: DistUpgrade/dist-upgrade.py   # optional; this default
+    datadir: data                 # optional; this default
+```
+
+The checkout is tarred (`DistUpgrade/`, `data/` and `do-release-upgrade`,
+whichever exist), pushed into the instance as `/subject`, and its
+`dist-upgrade.py` runs from `/subject/<datadir>`. The checkout's
+`<dir>/<datadir>/DistUpgrade.cfg` must exist and list the image's base
+codename in `Sources:From` — a local run that could only be a no-op is
+rejected at manifest load, not mid-run.
+
+## Manifest reference
+
+### `lxd`
+
+| Field | Default | Meaning |
+|---|---|---|
+| `lxd.project` | `upgrade-verifications` | The dedicated LXD project every operation is scoped to. |
+| `lxd.type` | `container` | `container` or `vm` — provision a LXD virtual machine instead (see [instances.md](instances.md)). |
+
+There is **no** `lxd.storage`/`lxd.pool` field on purpose: the storage pool
+is *tool* configuration, resolved per host (see
+[Tool configuration](#tool-configuration)). A manifest that tries to set it
+is rejected with a hint.
+
+### `image` (required)
+
+An `[remote:]alias` reference. The remote must be `ubuntu` (the default when
+omitted), `ubuntu-daily`, or a full simplestreams URL
+(`https://cloud-images.ubuntu.com/releases/:24.04`). The base release is
+*derived* from an `XX.YY` alias (e.g. `24.04` → noble) — there are no `base`,
+`arch` or `target` fields. The architecture is whatever the LXD host
+provides and is recorded in the result. The destination release is chosen by
+the upgrader, never declared.
+
+An alias that does not encode a release number (e.g. `devel`) resolves no
+base codename; with `upgrader: local` that downgrades the `Sources:From`
+check to a load-time warning instead of an error.
+
+### `upgrade` (required)
+
+- **`upgrader`** (required): `published` runs `do-release-upgrade`
+  (LTS-to-LTS channel by default), `proposed` runs `do-release-upgrade -p`
+  (upgrader from `$distro-proposed`), `local` tars the checkout, pushes it
+  into the instance and runs its `dist-upgrade.py`.
+- **`kind`**: `lts` or `devel` — required for `published`/`proposed`
+  (`devel` adds `-d`), forbidden for `local` (the checkout's own
+  `DistUpgrade.cfg` decides the target), and `devel` + `proposed` is invalid
+  (mirroring `do-release-upgrade`'s `-d`/`-p` exclusivity).
+- **`args`**: extra argv, appended verbatim *after* the derived flags.
+  Overriding the frontend through them is unsupported.
+- **`local`**: required iff `upgrader: local`, forbidden otherwise. Fields:
+  `dir` (required, absolute host path), `script` (default
+  `DistUpgrade/dist-upgrade.py`) and `datadir` (default `data`).
+  `<dir>/<datadir>/DistUpgrade.cfg` must exist and list the image's base
+  codename in `Sources:From`.
+- There is **no `frontend` field** (v1 decision): the tool always passes
+  `DistUpgradeViewNonInteractive` — the only frontend that is safe unattended.
+
+The `kind`/`upgrader` matrix and the resulting subject command:
+
+| `upgrader` | `kind` | Command run inside the instance |
+|---|---|---|
+| `published` | `lts` | `do-release-upgrade -f DistUpgradeViewNonInteractive` |
+| `published` | `devel` | `do-release-upgrade -f DistUpgradeViewNonInteractive -d` |
+| `proposed` | `lts` only | `do-release-upgrade -f DistUpgradeViewNonInteractive -p` |
+| `local` | forbidden | `python3 /subject/<script> --datadir=. --frontend=DistUpgradeViewNonInteractive --disable-gnu-screen`, from `/subject/<datadir>` |
+
+### `flavor`
+
+A semantic profile realized from a small built-in flavour→seed table:
+`ubuntu-desktop`, `ubuntu-server`, `kubuntu`, `lubuntu`, `xubuntu`,
+`ubuntu-mate`, `ubuntu-budgie`, `ubuntu-studio` (→ `ubuntustudio-desktop`),
+`ubuntu-unity`, `ubuntukylin`, `ubuntucinnamon`; short ids map to their
+`-desktop` seed. An id the table does not know is installed as the package
+name verbatim — that is the override path. Selecting a flavour implies the
+`flavor_seed_preserved` check.
+
+### `sources`
+
+Applied to the instance's deb822 file
+(`/etc/apt/sources.list.d/ubuntu.sources`; the legacy one-line
+`sources.list` layout is not supported):
+
+- **`pockets.enable`/`pockets.disable`** — additive toggles. The pocket
+  `release` is the bare codename suite; every other pocket `p` is the
+  `<codename>-<p>` suite. Enabling targets the canonical stanza (`security`
+  → the `security.ubuntu.com` stanza, anything else → the
+  `archive.ubuntu.com`/`ports.ubuntu.com` stanza); disabling removes the
+  suite from every stanza. The same name in both lists is invalid.
+- **`components.enable`/`components.disable`** — additive, applied to every
+  stanza that declares `Components`.
+- **`ppas`** — added via `add-apt-repository --yes --no-update` inside the
+  instance (`software-properties-common` is installed first when missing).
+- **`mirror`** — rewrites the URIs of the official Ubuntu stanzas
+  (archive/security/ports hosts) to the given mirror.
+- **`proxy`** — written as an apt conf snippet to
+  `/etc/apt/apt.conf.d/99upgrade-verify-proxy` (both `Acquire::http::Proxy`
+  and `Acquire::https::Proxy`).
+- **`replace: true`** — authoritative mode: the `enable` lists (plus the
+  `release` pocket) *are* the complete set; every unlisted suite and
+  component is dropped, and stanzas emptied of suites disappear. Any
+  `disable` list is invalid in this mode (replace rewrites the stanza set
+  wholesale, so "disable" is meaningless there).
+
+The instance's sources are snapshotted to `logs/sources.before.txt` /
+`.after.txt`, and the effective pocket/component set is read back and
+recorded in the run state.
+
+### `packages`
+
+Unattended `apt-get -y install` / `apt-get -y remove` plus `apt-mark hold`
+(with an `apt-get update` first), applied before the baseline. Install is
+additive beyond the flavour seed.
+
+### `hooks`
+
+Shell commands run *inside the instance* as root (`sh -c`), bound to the
+closed phase set `after_provision`, `after_baseline`, `after_upgrade` (an
+unknown phase is rejected). Each hook's exit code and output are captured to
+`logs/hooks/<phase>.<n>.log`; a non-zero hook fails the run. The pre-upgrade
+snapshot is taken *after* the `after_baseline` hooks — install a stub or
+fixtures there.
+
+### `checks`
+
+`enabled: all` (the default) or a list of the fixed check ids (see
+[verification.md](verification.md)). An **empty list is rejected**: a
+zero-check run must not silently report `pass`. Disabled checks are recorded
+as `skipped`.
+
+### `assertions`
+
+Declarative, each reported individually:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `expected_target` | none | Resulting codename to expect; warns on mismatch unless `strict` enforces it (see [verification.md](verification.md#expected_target-warn-vs-strict)). |
+| `strict` | `false` | Make an `expected_target` mismatch fail the run. |
+| `packages_present` | `[]` | Packages that must be installed after the upgrade (a held package counts as installed). |
+| `packages_absent` | `[]` | Packages that must not be installed after the upgrade. |
+| `essential_preserved` | `true` | No `Essential: yes` and no explicitly-installed package may be removed; `false` skips the check. |
+| `services_active` | `[]` | One live `systemctl is-active` per service. |
+| `commands` | `[]` | One live `sh -c` per entry: `run` (required), `expect_rc` (default `0`), `expect_stdout_contains` (optional). |
+
+### `timeouts`
+
+Duration strings (`90s`, `30m`, `4h`, `1h30m` — bare numbers are rejected):
+
+| Field | Default | Bounds |
+|---|---|---|
+| `baseline` | `30m` | The baseline phase (apt update + unattended full-upgrade). |
+| `upgrade` | `4h` | **Each upgrade attempt**; worst-case wall time is `(1 + retries) × timeouts.upgrade`. |
+| `hook` | `10m` | Each hook phase. |
+| `probe` | `5m` | The post-upgrade health probe. |
+
+A timed-out phase fails the run. Phases not covered by this block (provision,
+preconditions, reboot emulation, snapshots, checks, verdict) have fixed
+internal defaults — see the pipeline table in
+[commands.md](commands.md#the-pipeline).
+
+### `retries`
+
+Upgrade-phase only, a non-negative integer (default `0`). Each retry
+restores the pre-upgrade snapshot *after* archiving the failed attempt's
+logs, then re-runs the subject.
+
+## Validation rules (all enforced before any LXD call)
+
+Unknown keys anywhere are rejected with the valid field list (with dedicated
+hints for `frontend` and any pool/storage field); the `kind`/`upgrader`
+matrix above; `local` iff `upgrader: local`; `replace: true` + any `disable`
+invalid; the same name in both `enable` and `disable` invalid; hook phases
+must be known; `checks.enabled` must be `all` or a list of known, non-empty
+ids; durations must parse; `retries` must be a non-negative integer; the
+image reference syntax above; and for `upgrader: local` the
+`DistUpgrade.cfg` `Sources:From` check. Errors print one path-precise line
+per problem, e.g.
+`upgrade.kind: 'devel' is invalid with upgrader 'proposed'`.
+
+## Tool configuration
+
+Tool config and state live in `~/.config/upgrade-verify/` (absolute
+`XDG_CONFIG_HOME` overrides the `~/.config` base):
+
+- **`config.toml`** — hand-edited tool settings. Currently one key:
+
+  ```toml
+  # ~/.config/upgrade-verify/config.toml
+  pool = "workshop"
+  ```
+
+- **`state.json`** — tool-written state, currently the snapshot-capability
+  probe cache (see [instances.md](instances.md#the-snapshot-capability-probe)).
+  Delete the file to force a re-probe.
+
+### Storage pool resolution
+
+The LXD storage pool the tool project uses is resolved per host, in this
+order (first non-empty wins):
+
+1. the `--pool` CLI flag;
+2. the `UPV_POOL` environment variable;
+3. the `pool` key of `~/.config/upgrade-verify/config.toml`;
+4. the host default — the root-disk pool of the `default` project's
+   `default` profile, queried via LXD.
+
+The run's output names the pool and where it came from. If nothing resolves
+a pool (a fresh LXD host with no default-profile root disk), the tool errors
+with the three ways to set one.
+
+**Pool guidance**: the host default pool is often `dir`-backed — functional
+but slow to snapshot/restore (rsync-based, space-doubling during an
+upgrade). If a snapshot-capable copy-on-write pool exists, persist it once
+in `config.toml` (above), or pass `--pool <name>` / set `UPV_POOL=<name>`
+per invocation. See [instances.md](instances.md#storage-pools) for the full
+guidance, including VM sizing.
+
+### LXD socket autodetection
+
+The tool connects to `/var/snap/lxd/common/lxd/unix.socket` (snap install)
+when it exists, else `/var/lib/lxd/unix.socket` (deb install). The client
+must be trusted (membership of the `lxd` group on the host); an untrusted
+client is a clear tool error, not a stack trace.
+
+### Release→codename resolution
+
+`XX.YY` image aliases are resolved to codenames via the system
+`distro_info` module when importable, else via a built-in map
+(14.04 trusty … 26.04 resolute). Inside a venv without system site-packages
+the fallback is always the map — which is exactly why it exists.

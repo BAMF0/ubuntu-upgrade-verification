@@ -1,0 +1,262 @@
+# Command reference
+
+```
+upgrade-verify [--dir DIR] [--manifest PATH] [--pool POOL] <verb> [args]
+```
+
+Verbs: `run`, `status`, `restore`, `compare`, `clean`. The global flags are
+accepted **before or after the verb**; a value given after the verb wins.
+
+| Global flag | Meaning |
+|---|---|
+| `--dir DIR` | Testing directory holding `upgrade-test.yaml` and `runs/` (default: current directory). |
+| `--manifest PATH` | Path to the manifest (default: `DIR/upgrade-test.yaml`). |
+| `--pool POOL` | LXD storage pool for the tool project (default: `$UPV_POOL`, then `config.toml`, then the host default — see [configuration.md](configuration.md#storage-pool-resolution)). |
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success: `run` finished with verdict `pass` or `no_upgrade`; `status`/`compare` produced their output; `clean` finished (including an idempotent nothing-to-do). |
+| `1` | `run` finished with verdict `fail` (or the defensive `aborted`). |
+| `2` | Tool or usage error: invalid manifest, LXD unreachable, untrusted client, a pool that cannot snapshot/restore, an unreadable run, a missing snapshot, an ambiguous run reference… |
+
+## `run`
+
+```
+upgrade-verify run [--dry-run] [--project P] [--arg ARG]…
+```
+
+| Flag | Meaning |
+|---|---|
+| `--dry-run` | Load and validate the manifest, print the resolved plan — manifest values, LXD project/pool with provenance, the upgrader argv/env/cwd, the derived `From`/`To` for `upgrader: local`, and the ordered phases — without touching LXD. Exit 0; exit 2 on an invalid manifest. |
+| `--project P` | LXD project, overriding `lxd.project` in the manifest. |
+| `--arg ARG` | Extra argument appended verbatim to the upgrader command (repeatable; use `--arg=VALUE` for values starting with `-`). |
+
+`run` executes the fixed pipeline for real: it connects to LXD, resolves the
+storage pool, ensures the tool project and verifies snapshot capability
+(*before* the run directory is created — failures there exit 2 with nothing
+recorded), then provisions the instance and walks the phases, streaming a
+live checklist:
+
+```
+[▶]  1/14  provision container (image: ubuntu:24.04)  running 2.1s
+  · creating container 'uv-…' from 'ubuntu:24.04' on pool 'workshop'
+[✓]  1/14  provision container (image: ubuntu:24.04)  done 9.8s
+[✓]  2/14  after_provision hooks (1 command)  done 0.4s
+[✓]  8/14  upgrade (attempts: 1)  done 3m12s
+        - release-upgrader started
+        - upgrading from noble to resolute
+        - rewriting apt sources
+        - installing upgrades (commit returned True)
+        - upgrade process exited with code 0
+[✓] 14/14  verdict (result.json + summary)  done 0.1s
+
+== upgrade-verify summary — run noble-lts-2026-12-11T09-42-11 ==
+verdict: pass
+```
+
+When the pipeline finishes, `run` prints the human-readable summary and
+writes `result.json` — uniformly, so an early phase failure or the
+`no_upgrade` clean stop still produce both.
+
+### The pipeline
+
+The phase order is fixed. Timeouts come from the manifest's `timeouts` block
+where it covers the phase, else from the fixed internal default:
+
+| # | Phase | Timeout |
+|---|---|---|
+| 1 | `provision` (includes the image download) | 30m (fixed) |
+| 2 | `after_provision` hooks | `timeouts.hook` (10m) |
+| 3 | `preconditions` (flavour seed, sources, packages) | 10m (fixed) |
+| 4 | `baseline` (apt update && apt full-upgrade) | `timeouts.baseline` (30m) |
+| 5 | `reboot emulation` (instance stop/start) | 5m (fixed) |
+| 6 | `after_baseline` hooks | `timeouts.hook` (10m) |
+| 7 | `snapshot pre-upgrade` (+ pre-state collection) | 10m (fixed) |
+| 8 | `upgrade` (attempts: `1 + retries`) | `timeouts.upgrade` (4h) per attempt |
+| 9 | `snapshot post-upgrade` | 10m (fixed) |
+| 10 | `after_upgrade` hooks | `timeouts.hook` (10m) |
+| 11 | `reboot emulation` (instance stop/start) | 5m (fixed) |
+| 12 | `health probe` | `timeouts.probe` (5m) |
+| 13 | `checks + assertions` | 10m (fixed) |
+| 14 | `verdict` (result.json + summary) | 60s (fixed) |
+
+The baseline and its reboot emulation exist because `do-release-upgrade`
+refuses to start when upgradable packages are pending or
+`libc6`/`linux-base`/`linux-image-*` await a reboot — the full-upgrade clears
+the first guard, the tmpfs wipe of `/run` clears the second.
+
+### The upgrade phase
+
+The subject runs *detached* inside the instance — `nohup sh -c '…' &` with
+the exit code recorded in `/run/uv-upgrade.rc` and stdout redirected to
+`/var/log/dist-upgrade/uv-stdout.log` (root fs: pullable even after an
+instance stop) — and a poll loop (~2 s ticks, bounded by `timeouts.upgrade`
+per attempt) watches for the rc file, tails
+`/var/log/dist-upgrade/main.log` incrementally for the live sub-step
+checklist, checks instance liveness, and aborts immediately when the instance
+stops or restarts mid-attempt (the rc file lives on tmpfs, so its loss means
+the code is unrecoverable). Every attempt — the final one included —
+archives its evidence to `logs/attempt-N/`; a retry (`retries: N`) restores
+the `pre-upgrade` snapshot *after* archiving, then re-runs the subject.
+
+No-op detection is subject-specific: the published/proposed subject is
+preflighted with `do-release-upgrade -c`, and a NO_RELEASE_AVAILABLE exit
+stops the run cleanly with verdict `no_upgrade` and exit code 0; the local
+subject has no runtime preflight — its no-op case is excluded at manifest
+load via the `Sources:From` validation.
+
+## `status`
+
+```
+upgrade-verify status [--watch] [RUN]
+```
+
+`status` renders a run's checklist (phases, timings, errors, verdict) from
+its `state.json`/`events.jsonl`; a finished run with a `result.json` also
+gets the human-readable summary appended (the same block `run` prints at
+the end). Exit 0 whenever the run could be rendered — including a run whose
+verdict was `fail`; exit 2 when the run or its state cannot be read.
+
+`--watch` re-renders the checklist every second until the run finishes
+(clearing the screen on a TTY; Ctrl-C exits cleanly) — usable from a second
+terminal while `run` is executing, since the state file is replaced
+atomically and the event log is append-only.
+
+## `restore`
+
+```
+upgrade-verify restore {pre,post} [--remove-newer-snapshots] [RUN]
+```
+
+Switches a finished run's instance to its pre- or post-upgrade snapshot —
+the names the run's snapshot phases recorded (`snapshots.pre`/
+`snapshots.post` in its `state.json`); the run directory is the only input
+(no manifest is read).
+
+- Refuses while the run is still in flight (wait for the verdict).
+- A run whose snapshot phase never completed records no snapshot for that
+  side — a clear error says so; a missing instance or snapshot (e.g. after
+  `clean`) is named.
+- **Non-destructive to the run's artifacts**: only LXD is touched —
+  `state.json`/`events.jsonl`/`result.json` are never modified, so
+  `status`/`compare` keep describing the run as it finished.
+- Restoring a *running* container keeps it Running, but LXD restarts it with
+  the restore — `/run` (tmpfs) is wiped (the tool prints a note). In VM
+  mode the tool additionally stops the VM before the restore and boots it
+  again afterwards (see [instances.md](instances.md)).
+
+**Copy-on-write pools (zfs) cannot roll back past a newer snapshot.**
+Restoring `pre` while `post` exists is refused by LXD itself on such pools;
+re-run with `--remove-newer-snapshots` to delete the run's newer snapshots
+first (the run's recorded states stay on disk either way). Directory-backed
+pools have no such constraint — there `pre`/`post` can be flipped freely.
+
+This is the manual "look at the before/after" workflow: `restore pre` to
+inspect the pre-upgrade system, `restore post` to go back to the upgraded
+one, `compare` to diff the recorded states without touching the instance.
+
+## `compare`
+
+```
+upgrade-verify compare [--json] [RUN]
+```
+
+Diffs a run's collected pre/post states (`states/pre.json` vs
+`states/post.json`): the os-release field changes, the apt sources change
+(with the codenames each side references) and the installed-package set
+added/removed/upgraded. Exits 0 whether or not anything changed — a diff is
+a result, not a failure; exit 2 only when the run or its states cannot be
+resolved. `--json` prints the machine-readable form.
+
+## `clean`
+
+```
+upgrade-verify clean [RUN]
+upgrade-verify clean --all
+upgrade-verify clean --force
+upgrade-verify clean --dry-run
+```
+
+Removes LXD resources; it never touches other projects (all operations are
+scoped to the tool project) and never deletes the run directories on disk —
+the recorded evidence stays inspectable with `status`/`compare` afterwards.
+
+- **Run-scoped (the default)** — removes the target run's instance and,
+  with it, its snapshots (deleting an LXD instance removes its snapshots;
+  there is no separate snapshot entity). Afterwards the project is deleted
+  when it has become empty; otherwise it is kept and the remaining
+  instances are named. The target run defaults to the newest one in the
+  testing directory, like `status`/`restore`/`compare`.
+- **`--all`** — whole-project teardown: every instance in the tool project,
+  then the project. The project name comes from the testing directory's
+  manifest (`lxd.project`; a missing default-location manifest falls back
+  to the default project name), so this works on a directory that never
+  hosted a run. Cannot be combined with a `RUN` argument.
+- **`--force`** — the escape hatch: a raw `?force=1` project deletion
+  (like `lxc project delete -f`) that removes the project and everything
+  in it in one step, skipping the per-instance deletion. Cannot be combined
+  with a `RUN` argument.
+- **`--dry-run`** — lists what would be removed (instances with their
+  status and snapshots, and whether the project would be deleted or kept)
+  and changes nothing.
+- **Idempotent** — an absent project, or a run whose instance is already
+  gone, is reported and exits 0.
+
+## Run artifacts
+
+Every run writes its artifacts under `<testing-dir>/runs/` — that directory
+is created inside the `--dir` testing directory on the first run. Each run
+owns a directory `<base>-<kind>-<timestamp>/` (base derived from the image,
+e.g. `noble`; kind from the manifest, e.g. `noble-lts-2026-12-11T09-42-11`
+— for `upgrader: local` runs, which carry no `kind`, the segment is the
+literal upgrader name `local`, e.g. `noble-local-2026-12-11T09-42-11`)
+containing:
+
+- **`state.json`** — run id, manifest path/sha256, project/pool/instance,
+  start/finish times, per-phase
+  `{id, status, started_at, finished_at, duration, error}` and the
+  verdict; atomically replaced on every transition. The preconditions phase
+  records the flavour seed and the sources record (requested changes +
+  effective pocket/component set); the snapshot phases record
+  `snapshots.pre`/`snapshots.post` (name + creation time — the `restore`
+  references); the upgrade phase records `upgrade` (argv/cwd/env,
+  no-op-detection mode, `attempts_used`, `retried`, `exit_code`, one entry
+  per attempt); the health probe records `health_probe`; the checks phase
+  records `checks`/`assertions` (one entry each with status and detail).
+- **`events.jsonl`** — append-only event log: `phase` transitions, `log`
+  progress lines, `substep` lines for the upgrade's sub-steps (parsed from
+  the upgrader's `main.log`), and the final `run` event carrying the
+  verdict.
+- **`result.json`** — the verification result (written whenever the run
+  finishes): `schema_version`, run id, timestamps, environment metadata
+  (LXD version, project/pool/instance, architecture, image
+  string/server/alias), `base`/`target` (release + codename), the
+  `upgrader` command record, `upgrades` (attempts, retried), the
+  individually reported `checks` and `assertions`, `verdict`, `errors`,
+  `snapshots` and `artifacts` paths.
+- **`states/pre.json` / `states/post.json`** — the collected instance
+  states around the upgrade (parsed `/etc/os-release`, every apt sources
+  file, the dpkg package set with status abbreviations, the `Essential:
+  yes` and the explicitly-installed packages) — the checks' and
+  `compare`'s input.
+- **`logs/`** — captured command output per phase: `baseline.log`
+  (apt update + full-upgrade), `flavour.log`, `packages.log`,
+  `sources.log` (PPA additions), `sources.before.txt` /
+  `sources.after.txt` (snapshots of the deb822 sources file around the
+  change), `reboot.log`, one `hooks/<phase>.<n>.log` per hook command, and
+  — one directory per upgrade attempt, the final attempt included —
+  `attempt-N/{rc, preflight.log, main.log, apt.log, apt-term.log,
+  uv-stdout.log}` (plus `dpkg-progress.log` when the upgrader wrote those;
+  `preflight.log` only for the published/proposed subjects).
+  `rc` is the detached runner's recorded exit code (or `unknown (…)` with
+  the reason when it was unrecoverable); the log files are pulled from the
+  instance's root fs, which survives instance stops, so a dead attempt's
+  evidence is still archived (VM caveat:
+  [instances.md](instances.md#vm-specifics)).
+
+The provisioned instance gets a unique per-run name (recorded in
+`state.json`), is created in the tool project on the resolved pool, and its
+base codename is read from the instance's `/etc/os-release` and recorded in
+the run state.
