@@ -64,10 +64,18 @@ class FakeFiles:
     def __init__(self, instance: "FakeInstance"):
         self.instance = instance
         self.pushed: dict[str, Any] = {}
+        #: Container-side file contents readable back via ``get`` (the
+        #: LXD files API — works on stopped instances too).
+        self.stored: dict[str, bytes] = {}
 
     def put(self, filepath: str, data: Any, mode: Any = None,
             uid: Any = None, gid: Any = None) -> None:
         self.pushed[filepath] = data
+
+    def get(self, filepath: str) -> bytes:
+        if filepath not in self.stored:
+            raise not_found("file not found")
+        return self.stored[filepath]
 
 
 class FakeSnapshotManager:

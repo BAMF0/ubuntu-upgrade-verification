@@ -1,0 +1,11 @@
+2026-12-11 09:30:01,101 INFO release-upgrader version '1:26.04.1' started with args=['do-release-upgrade']
+2026-12-11 09:30:01,201 DEBUG Using 'DistUpgradeViewNonInteractive' view
+2026-12-11 09:30:01,301 DEBUG Upgrading from noble to resolute
+2026-12-11 09:30:02,001 DEBUG openCache()
+2026-12-11 09:30:05,210 DEBUG updateDeb822Sources()
+2026-12-11 09:30:06,420 DEBUG About to apply the following changes
+2026-12-11 09:30:07,530 ERROR failed to calculate the upgrade
+2026-12-11 09:30:07,630 DEBUG debug stuff that is not an error
+2026-12-11 09:30:08,740 CRITICAL unresolvable internal error: boom
+2026-12-11 09:30:09,740 DEBUG abort called
+2026-12-11 09:30:09,840 DEBUG Restoration of the sources succeeded

@@ -8,7 +8,12 @@ One run of the pipeline owns one directory (proposal §5):
 ├── events.jsonl   # append-only event log, one JSON object per line
 └── logs/          # per-phase logs: baseline.log, flavour.log, packages.log,
                    # sources.before.txt / sources.after.txt, sources.log,
-                   # hooks/<phase>.<n>.log
+                   # hooks/<phase>.<n>.log, and — from increment 6 —
+                   # attempt-N/{rc, main.log, apt.log, apt-term.log,
+                   # uv-stdout.log[, preflight.log][, dpkg-progress.log]},
+                   # one directory per upgrade attempt (N = 1 … 1+retries,
+                   # the final attempt included; archived before any
+                   # snapshot restore)
 ```
 
 ``state.json`` records the run id, manifest path/hash, start/finish

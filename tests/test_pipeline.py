@@ -93,7 +93,13 @@ class TestPhaseSpecs:
         m = load_manifest(tmp_path)
         by_id = {s.id: s for s in pipeline.phase_specs(m)}
         assert by_id["baseline"].timeout == m.timeouts.baseline
-        assert by_id["upgrade"].timeout == m.timeouts.upgrade
+        # the upgrade phase's executor-level timeout is a SAFETY NET
+        # over the poll loop's real per-attempt budget: attempts ×
+        # timeouts.upgrade + fixed overhead (proposal §5)
+        assert by_id["upgrade"].timeout == (
+            (1 + m.retries) * m.timeouts.upgrade
+            + manifest_module.UPGRADE_PHASE_OVERHEAD
+        )
         assert by_id["hooks_after_provision"].timeout == m.timeouts.hook
         assert by_id["hooks_after_baseline"].timeout == m.timeouts.hook
         assert by_id["health_probe"].timeout == m.timeouts.probe
@@ -101,7 +107,7 @@ class TestPhaseSpecs:
         assert by_id["provision"].timeout >= 10 * 60
         assert by_id["verdict"].timeout == 60
 
-    def test_behaviours_registered_through_increment_5(self, tmp_path: Path):
+    def test_behaviours_registered_through_increment_6(self, tmp_path: Path):
         m = load_manifest(tmp_path)
         specs = pipeline.phase_specs(m)
         implemented = {s.id for s in specs if s.run is not None}
@@ -109,13 +115,11 @@ class TestPhaseSpecs:
             "provision",
             "hooks_after_provision", "preconditions", "baseline",
             "reboot_baseline", "hooks_after_baseline",
-            # generic behaviours registered ahead of their increments:
-            # unreachable until snapshot/upgrade land (increment 6)
+            "snapshot_pre_upgrade", "upgrade", "snapshot_post_upgrade",
             "hooks_after_upgrade", "reboot_post_upgrade",
         }
-        # the phases that still stop the run cleanly (increments 6–7)
+        # the phases that still stop the run cleanly (increment 7)
         assert [s.id for s in specs if s.run is None] == [
-            "snapshot_pre_upgrade", "upgrade", "snapshot_post_upgrade",
             "health_probe", "checks", "verdict",
         ]
 
@@ -315,6 +319,98 @@ class TestPhaseContext:
         ctx.notify(event)
         assert store.read_events() == [event]
         assert seen == [event]
+
+
+class TestPhaseContextCancelGuards:
+    """REQUIRED (increment 4 review): once the phase's cancel event is
+    set — an abandoned timeout worker — update_state and notify must be
+    no-ops, so the worker can no longer mutate the run's state/events."""
+
+    def test_update_state_is_a_noop_once_cancelled(self, tmp_path: Path):
+        store = make_store(tmp_path)
+        ctx = make_context(store)
+        ctx.update_state(instance="uv-abc")
+        ctx.cancel_event.set()
+        ctx.update_state(instance="uv-hijacked", verdict="fail")
+        state = store.read_state()
+        assert state["instance"] == "uv-abc"
+        assert "verdict" not in state
+
+    def test_notify_is_a_noop_once_cancelled(self, tmp_path: Path):
+        store = make_store(tmp_path)
+        seen: list[dict] = []
+        ctx = make_context(store)
+        ctx.emit = seen.append
+        ctx.cancel_event.set()
+        ctx.notify({"type": "log", "msg": "too late"})
+        ctx.log("also too late")
+        assert store.read_events() == []
+        assert seen == []
+
+
+class TestExecutorAbandonedWorker:
+    """The timeout path itself: the abandoned worker's late mutations
+    must not corrupt the run the executor already finished."""
+
+    def test_abandoned_worker_cannot_mutate_state_after_timeout(
+        self, tmp_path: Path
+    ):
+        def slow_then_mutate(ctx):
+            time.sleep(0.3)
+            ctx.update_state(hijacked=True)
+            ctx.log("hijack")
+
+        specs = [spec("one", run=slow_then_mutate, timeout=0.05),
+                 spec("two", run=lambda ctx: None)]
+        store = make_store(tmp_path)
+        ctx = make_context(store)
+        assert pipeline.Pipeline(ctx, specs).execute() == \
+            pipeline.VERDICT_FAIL
+        # wait out the abandoned worker's sleep, then verify it could
+        # not write anything
+        time.sleep(0.5)
+        state = store.read_state()
+        assert "hijacked" not in state
+        assert "hijack" not in [e.get("msg") for e in store.read_events()]
+        # the executor's own bookkeeping WAS written (bypassing the guard)
+        assert state["verdict"] == pipeline.VERDICT_FAIL
+        assert state["phases"][0]["status"] == pipeline.PHASE_FAILED
+        assert "timed out" in state["phases"][0]["error"]
+
+
+class TestExecutorRunStop:
+    """RunStop: a phase ends the run cleanly with a carried verdict
+    (the upgrade phase's no_upgrade path)."""
+
+    def test_run_stop_marks_the_phase_done_and_carries_the_verdict(
+        self, tmp_path: Path
+    ):
+        def stop(ctx):
+            raise pipeline.RunStop(pipeline.VERDICT_NO_UPGRADE,
+                                   "no new release found")
+
+        specs = [spec("one", run=lambda ctx: None), spec("two", run=stop),
+                 spec("three", run=lambda ctx: None)]
+        store = make_store(tmp_path)
+        ctx = make_context(store)
+        verdict = pipeline.Pipeline(ctx, specs).execute()
+        assert verdict == pipeline.VERDICT_NO_UPGRADE
+        assert [p["status"] for p in ctx.state["phases"]] == [
+            pipeline.PHASE_DONE, pipeline.PHASE_DONE, pipeline.PHASE_SKIPPED,
+        ]
+        assert ctx.state["verdict"] == pipeline.VERDICT_NO_UPGRADE
+        assert ctx.state["verdict_reason"] == "no new release found"
+        # the stop phase itself carries no error
+        assert ctx.state["phases"][1]["error"] is None
+        events = store.read_events()
+        assert events[-1]["verdict"] == pipeline.VERDICT_NO_UPGRADE
+        assert events[-1]["reason"] == "no new release found"
+        statuses = [(e["type"], e.get("status")) for e in events]
+        assert statuses == [
+            ("phase", "running"), ("phase", "done"),
+            ("phase", "running"), ("phase", "done"),
+            ("phase", "skipped"), ("run", "finished"),
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -704,6 +800,56 @@ class TestPreconditionsSources:
         assert "cannot apply the requested sources changes" in str(excinfo.value)
         assert "malformed deb822" in str(excinfo.value)
 
+    def test_push_failure_fails_the_phase_with_a_clear_message(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """Increment 5 review follow-up: a failing sources push must be
+        a clean PhaseError, not a cryptic raw API exception."""
+        from upgrade_verify import lxd as lxd_module
+
+        block = SourcesBlock(pockets=Toggles(disable=["backports"]))
+
+        def set_sources(m):
+            m.sources = block
+
+        def failing_push(instance, path, data):
+            raise RuntimeError("connection reset by peer")
+
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+        ]}
+        ctx, store, instance = preconditions_env(
+            tmp_path, set_sources, instance_kwargs=instance_kwargs)
+        monkeypatch.setattr(lxd_module, "push_file", failing_push)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["preconditions"](ctx)
+        message = str(excinfo.value)
+        assert "cannot push the rewritten sources file" in message
+        assert sources_module.APT_SOURCES_PATH in message
+        assert "connection reset by peer" in message
+
+    def test_proxy_push_failure_fails_the_phase_with_a_clear_message(
+        self, tmp_path: Path, monkeypatch
+    ):
+        from upgrade_verify import lxd as lxd_module
+
+        def set_proxy(m):
+            m.sources.proxy = "http://proxy.example.com:3128"
+
+        def failing_push(instance, path, data):
+            raise RuntimeError("boom")
+
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+        ]}
+        ctx, store, instance = preconditions_env(
+            tmp_path, set_proxy, instance_kwargs=instance_kwargs)
+        monkeypatch.setattr(lxd_module, "push_file", failing_push)
+        # the sources file itself needs no push; the proxy push raises
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["preconditions"](ctx)
+        assert "cannot push the apt proxy configuration" in str(excinfo.value)
+
 
 class TestPreconditionsPackages:
     def test_install_remove_hold_run_in_order_unattended(
@@ -859,3 +1005,611 @@ class TestRebootPhase:
         assert "/run was not cleared" in str(excinfo.value)
         # the stop/start cycle still happened before the check failed
         assert ("stop", 30, True, True) in instance.calls
+
+
+# ---------------------------------------------------------------------------
+# Snapshots (phases 7 and 9): pre-upgrade / post-upgrade (fake LXD)
+# ---------------------------------------------------------------------------
+
+
+class TestSnapshotPhase:
+    def _snapshot_env(self, tmp_path: Path, **instance_kwargs):
+        m = load_manifest(tmp_path)
+        client = fake_lxd.FakeClient(project="uv-unit")
+        instance = client.add_instance("uv-snap", status="Running",
+                                       **instance_kwargs)
+        store = make_store(tmp_path)
+        ctx = make_context(store, client=client, manifest=m)
+        ctx.state["instance"] = "uv-snap"
+        return ctx, store, instance
+
+    def test_pre_snapshot_creates_and_records(self, tmp_path: Path):
+        ctx, store, instance = self._snapshot_env(tmp_path)
+        pipeline._BEHAVIOURS["snapshot_pre_upgrade"](ctx)
+        assert instance.snapshot_names == ["pre-upgrade"]
+        assert ("snapshot-create", "pre-upgrade", False, True) \
+            in instance.calls
+        assert ctx.state["snapshots"]["pre"]["name"] == "pre-upgrade"
+        # the restore/compare reference is what later increments resolve
+        assert store.read_state()["snapshots"]["pre"]["created_at"]
+
+    def test_post_snapshot_creates_and_records(self, tmp_path: Path):
+        ctx, store, instance = self._snapshot_env(tmp_path)
+        pipeline._BEHAVIOURS["snapshot_post_upgrade"](ctx)
+        assert instance.snapshot_names == ["post-upgrade"]
+        assert ctx.state["snapshots"]["post"]["name"] == "post-upgrade"
+
+    def test_pre_and_post_snapshots_coexist_in_one_run(self, tmp_path: Path):
+        ctx, store, instance = self._snapshot_env(tmp_path)
+        pipeline._BEHAVIOURS["snapshot_pre_upgrade"](ctx)
+        pipeline._BEHAVIOURS["snapshot_post_upgrade"](ctx)
+        assert sorted(instance.snapshot_names) == ["post-upgrade",
+                                                  "pre-upgrade"]
+        assert set(ctx.state["snapshots"]) == {"pre", "post"}
+
+    def test_snapshot_failure_fails_the_phase(self, tmp_path: Path):
+        ctx, store, instance = self._snapshot_env(
+            tmp_path, fail_snapshot=True)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["snapshot_pre_upgrade"](ctx)
+        assert "cannot create snapshot 'pre-upgrade'" in str(excinfo.value)
+        assert "snapshots" not in ctx.state
+
+
+# ---------------------------------------------------------------------------
+# The upgrade phase (8), against the fake pylxd client
+# ---------------------------------------------------------------------------
+
+#: A published-lts manifest with a tiny per-attempt budget (the poll
+#: loop's deadline paths are exercised without real waiting).
+UPGRADE_MANIFEST_YAML = (
+    'image: "ubuntu:24.04"\n'
+    "upgrade:\n"
+    "  kind: lts\n"
+    "  upgrader: published\n"
+    "timeouts:\n"
+    "  upgrade: 0s\n"
+)
+
+
+def upgrade_env(
+    tmp_path: Path,
+    manifest_yaml: str = UPGRADE_MANIFEST_YAML,
+    *,
+    instance_kwargs: dict | None = None,
+):
+    """A context + fake running container for upgrade-phase tests."""
+    write_manifest(tmp_path, manifest_yaml)
+    m = manifest_module.load_manifest(tmp_path).manifest
+    client = fake_lxd.FakeClient(project="uv-unit")
+    instance = client.add_instance("uv-upg", status="Running",
+                                   **(instance_kwargs or {}))
+    store = make_store(tmp_path)
+    ctx = make_context(store, client=client, manifest=m)
+    ctx.state["instance"] = "uv-upg"
+    ctx.state["base_codename"] = "noble"
+    return ctx, store, instance, m
+
+
+def seed_container_logs(instance, *, main_log: str = "") -> None:
+    """Container-side /var/log/dist-upgrade contents, as the LXD files
+    API would return them (root fs — pullable even when stopped)."""
+    if main_log:
+        instance.files.stored["/var/log/dist-upgrade/main.log"] = \
+            main_log.encode("utf-8")
+    instance.files.stored["/var/log/dist-upgrade/uv-stdout.log"] = \
+        b"dpkg noise from the pty\n"
+
+
+class TestUpgradePhaseSuccess:
+    def test_published_success_archives_logs_and_emits_substeps(
+        self, tmp_path: Path
+    ):
+        main_log = ("2026-12-11 09:00:01,101 INFO release-upgrader "
+                    "version '1' started\n"
+                    "2026-12-11 09:00:01,201 DEBUG Using "
+                    "'DistUpgradeViewNonInteractive' view\n"
+                    "2026-12-11 09:00:01,401 DEBUG Upgrading from noble "
+                    "to resolute\n")
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, "New release '26.04' available.\n"),
+            fake_lxd.FakeExecResult(0, ""),                      # rm
+            fake_lxd.FakeExecResult(0, ""),                      # launch
+            fake_lxd.FakeExecResult(0, "uv-rc:0\n"),             # rc read
+            fake_lxd.FakeExecResult(                            # main.log
+                0, f"{len(main_log.encode())}\n---\n{main_log}"),
+            fake_lxd.FakeExecResult(0, ""),                      # dpkg glob
+        ]}
+        ctx, store, instance, m = upgrade_env(tmp_path,
+                                                instance_kwargs=instance_kwargs)
+        seed_container_logs(instance, main_log=main_log)
+        pipeline._BEHAVIOURS["upgrade"](ctx)
+
+        # the run state's upgrade record
+        upgrade = ctx.state["upgrade"]
+        assert upgrade["argv"] == ["do-release-upgrade", "-f",
+                                  "DistUpgradeViewNonInteractive"]
+        assert upgrade["cwd"] is None
+        assert upgrade["no_op_detection"].startswith("runtime")
+        assert upgrade["attempts_used"] == 1
+        assert upgrade["retried"] is False
+        assert upgrade["exit_code"] == 0
+        assert upgrade["attempts"] == [{
+            "n": 1, "outcome": "success", "exit_code": 0, "error": None,
+            "duration": upgrade["attempts"][0]["duration"],
+            "logs": "logs/attempt-1",
+        }]
+        # the no-op preflight really ran first
+        assert list(instance.execute_calls[0][0]) == \
+            ["do-release-upgrade", "-c"]
+        # the runner was launched detached (one exec that returns at once)
+        launch_argv = instance.execute_calls[2][0]
+        assert launch_argv[0] == "sh" and launch_argv[1] == "-c"
+        assert "nohup" in launch_argv[2] and launch_argv[2].endswith("&")
+        # per-attempt logs archived for the FINAL attempt too
+        assert (store.logs_path / "attempt-1" / "rc").read_text() == "0\n"
+        assert (store.logs_path / "attempt-1" / "main.log"
+                ).read_text() == main_log
+        assert (store.logs_path / "attempt-1" / "uv-stdout.log"
+                ).read_text() == "dpkg noise from the pty\n"
+        assert (store.logs_path / "attempt-1" / "preflight.log"
+                ).read_text().startswith("$ do-release-upgrade -c")
+        # sub-steps from the incremental main.log tail
+        substeps = [(e["substep"], e["msg"])
+                    for e in store.read_events() if e["type"] == "substep"]
+        assert substeps == [
+            ("started", "release-upgrader started"),
+            ("frontend", "frontend confirmed: "
+                         "DistUpgradeViewNonInteractive"),
+            ("from_to", "upgrading from noble to resolute"),
+            ("finished", "upgrade process exited with code 0"),
+        ]
+
+    def test_nonzero_exit_code_fails_the_attempt(self, tmp_path: Path):
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, ""),                      # -c
+            fake_lxd.FakeExecResult(0, ""),                      # rm
+            fake_lxd.FakeExecResult(0, ""),                      # launch
+            fake_lxd.FakeExecResult(0, "uv-rc:3\n"),             # rc read
+            fake_lxd.FakeExecResult(0, "0\n---\n"),              # tail
+            fake_lxd.FakeExecResult(0, ""),                      # dpkg glob
+        ]}
+        ctx, store, instance, m = upgrade_env(tmp_path,
+                                              instance_kwargs=instance_kwargs)
+        seed_container_logs(instance)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["upgrade"](ctx)
+        assert "exited with code 3" in str(excinfo.value)
+        assert "logs/attempt-1" in str(excinfo.value)
+        attempt = ctx.state["upgrade"]["attempts"][0]
+        assert attempt["outcome"] == "failed"
+        assert attempt["exit_code"] == 3
+        # the attempt's evidence was archived before the phase failed
+        assert (store.logs_path / "attempt-1" / "rc").read_text() == "3\n"
+
+    def test_local_subject_is_delivered_per_attempt(self, tmp_path,
+                                                    local_subject):
+        manifest_yaml = (
+            'image: "ubuntu:24.04"\n'
+            "upgrade:\n"
+            "  upgrader: local\n"
+            f"  local:\n    dir: {local_subject}\n"
+        )
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, ""),                      # extract
+            fake_lxd.FakeExecResult(0, ""),                      # rm
+            fake_lxd.FakeExecResult(0, ""),                      # launch
+            fake_lxd.FakeExecResult(0, "uv-rc:0\n"),             # rc read
+            fake_lxd.FakeExecResult(0, "0\n---\n"),              # tail
+            fake_lxd.FakeExecResult(0, ""),                      # dpkg glob
+        ]}
+        ctx, store, instance, m = upgrade_env(
+            tmp_path, manifest_yaml, instance_kwargs=instance_kwargs)
+        pipeline._BEHAVIOURS["upgrade"](ctx)
+        # the tarball was pushed and extracted to /subject
+        assert "/subject/uv-subject.tar.gz" in instance.files.pushed
+        tarball = instance.files.pushed["/subject/uv-subject.tar.gz"]
+        import io as _io
+        import tarfile as _tarfile
+        with _tarfile.open(fileobj=_io.BytesIO(tarball), mode="r:gz") as tar:
+            assert "DistUpgrade" in tar.getnames()
+            assert "data" in tar.getnames()
+        extract_argv = instance.execute_calls[0][0]
+        assert extract_argv[0] == "sh" and extract_argv[1] == "-c"
+        assert "tar -xzf /subject/uv-subject.tar.gz -C /subject" \
+            in extract_argv[2]
+        # no runtime no-op preflight for the local subject
+        assert all("do-release-upgrade" not in " ".join(call[0])
+                   for call in instance.execute_calls)
+        upgrade = ctx.state["upgrade"]
+        assert upgrade["argv"] == [
+            "python3", "/subject/DistUpgrade/dist-upgrade.py",
+            "--datadir=.", "--frontend=DistUpgradeViewNonInteractive",
+            "--disable-gnu-screen",
+        ]
+        assert upgrade["cwd"] == "/subject/data"
+        assert upgrade["no_op_detection"].startswith("manifest-based")
+
+    def test_missing_local_checkout_fails_clearly(self, tmp_path,
+                                                  local_subject):
+        manifest_yaml = (
+            'image: "ubuntu:24.04"\n'
+            "upgrade:\n"
+            "  upgrader: local\n"
+            f"  local:\n    dir: {local_subject}\n"
+        )
+        ctx, store, instance, m = upgrade_env(tmp_path, manifest_yaml)
+        # the checkout vanished between manifest load and the phase
+        import shutil as _shutil
+        _shutil.rmtree(local_subject)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["upgrade"](ctx)
+        assert "does not exist" in str(excinfo.value)
+
+
+class TestUpgradePollLoopPaths:
+    """Every poll-loop failure path is immediate — no path polls
+    indefinitely (proposal §5); each test bounds its wall time."""
+
+    def _launched_env(self, tmp_path: Path, *, extra_exec=(),
+                      manifest_yaml=UPGRADE_MANIFEST_YAML):
+        """An env whose subject is already launched; ``extra_exec``
+        scripts the poll's exec results (rc reads, tails, markers)."""
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, ""),                      # -c
+            fake_lxd.FakeExecResult(0, ""),                      # rm
+            fake_lxd.FakeExecResult(0, ""),                      # launch
+            *extra_exec,
+        ]}
+        return upgrade_env(tmp_path, manifest_yaml,
+                           instance_kwargs=instance_kwargs)
+
+    def test_container_stopped_mid_attempt_fails_immediately(
+        self, tmp_path: Path, monkeypatch
+    ):
+        monkeypatch.setattr(pipeline, "POLL_INTERVAL", 0.05)
+        ctx, store, instance, m = self._launched_env(tmp_path)
+        seed_container_logs(instance)
+        instance._status = "Stopped"  # the container died mid-attempt
+        started = time.monotonic()
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["upgrade"](ctx)
+        assert time.monotonic() - started < 1  # failed at the next tick
+        assert "container stopped/restarted mid-upgrade (state=Stopped)" \
+            in str(excinfo.value)
+        assert "exit code unrecoverable" in str(excinfo.value)
+        attempt = ctx.state["upgrade"]["attempts"][0]
+        assert attempt["outcome"] == "failed"
+        # best-effort log pull still archived the attempt
+        assert (store.logs_path / "attempt-1" / "rc").read_text() \
+            .startswith("unknown (")
+        assert (store.logs_path / "attempt-1" / "uv-stdout.log").is_file()
+
+    def test_started_marker_vanishing_detects_a_mid_attempt_restart(
+        self, tmp_path: Path, monkeypatch
+    ):
+        monkeypatch.setattr(pipeline, "POLL_INTERVAL", 0.05)
+        # a real per-attempt budget: the restart is detected on tick 2,
+        # long before the deadline would fire
+        manifest_yaml = (
+            'image: "ubuntu:24.04"\n'
+            "upgrade:\n"
+            "  kind: lts\n"
+            "  upgrader: published\n"
+            "timeouts:\n"
+            "  upgrade: 30s\n"
+        )
+        extra = [
+            fake_lxd.FakeExecResult(0, ""),   # t1: rc absent
+            fake_lxd.FakeExecResult(0, ""),   # t1: tail
+            fake_lxd.FakeExecResult(0, ""),   # t1: marker present
+            fake_lxd.FakeExecResult(0, ""),   # t2: rc absent
+            fake_lxd.FakeExecResult(0, ""),   # t2: tail
+            fake_lxd.FakeExecResult(1, ""),   # t2: marker gone
+        ]
+        ctx, store, instance, m = self._launched_env(
+            tmp_path, extra_exec=extra, manifest_yaml=manifest_yaml)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["upgrade"](ctx)
+        assert "the container rebooted mid-upgrade" in str(excinfo.value)
+        assert "started marker vanished" in str(excinfo.value)
+
+    def test_deadline_exceeded_times_out_the_attempt(self, tmp_path: Path):
+        # timeouts.upgrade = 0s (UPGRADE_MANIFEST_YAML): the first tick
+        # is already past the deadline
+        ctx, store, instance, m = self._launched_env(tmp_path)
+        started = time.monotonic()
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["upgrade"](ctx)
+        assert time.monotonic() - started < 1
+        assert "upgrade attempt timed out after 0s" in str(excinfo.value)
+        assert (store.logs_path / "attempt-1" / "rc").read_text() \
+            .startswith("unknown (upgrade attempt timed out")
+
+    def test_malformed_rc_fails_instead_of_hanging(self, tmp_path: Path):
+        extra = [fake_lxd.FakeExecResult(0, "uv-rc:oops\n")]
+        ctx, store, instance, m = self._launched_env(tmp_path,
+                                                     extra_exec=extra)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["upgrade"](ctx)
+        assert "malformed" in str(excinfo.value)
+        assert "'oops'" in str(excinfo.value)
+
+    def test_empty_rc_fails_instead_of_hanging(self, tmp_path: Path):
+        extra = [fake_lxd.FakeExecResult(0, "uv-rc:\n")]
+        ctx, store, instance, m = self._launched_env(tmp_path,
+                                                     extra_exec=extra)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["upgrade"](ctx)
+        assert "malformed" in str(excinfo.value)
+        assert "(empty)" in str(excinfo.value)
+
+    def test_transient_lxd_errors_are_tolerated_until_the_deadline(
+        self, tmp_path: Path, monkeypatch
+    ):
+        monkeypatch.setattr(pipeline, "POLL_INTERVAL", 0.05)
+        # one flaky status read, then the container keeps Running; the
+        # deadline (0s → hit at the first tick) still bounds the attempt
+        flaky = {"fail_next": True}
+
+        import upgrade_verify.lxd as lxd_module
+
+        def flaky_status(instance):
+            if flaky["fail_next"]:
+                flaky["fail_next"] = False
+                raise RuntimeError("socket hiccup")
+            return "Running"
+
+        monkeypatch.setattr(lxd_module, "instance_status", flaky_status)
+        ctx, store, instance, m = self._launched_env(tmp_path)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["upgrade"](ctx)
+        assert "timed out after 0s" in str(excinfo.value)
+        # the hiccup was reported as a log line, not treated as death
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert any("transient LXD error" in msg for msg in messages)
+
+
+class TestUpgradePollLoopCancel:
+    """REQUIRED (increment 4 review): the poll loop checks
+    ctx.cancel_event every tick and aborts immediately."""
+
+    def test_cancelled_before_launch_returns_without_polling(
+        self, tmp_path: Path
+    ):
+        ctx, store, instance, m = upgrade_env(tmp_path)
+        ctx.cancel_event.set()
+        pipeline._BEHAVIOURS["upgrade"](ctx)
+        # nothing ran: no preflight, no launch, no attempt record
+        assert instance.execute_calls == []
+        assert "upgrade" not in ctx.state
+
+    def test_cancelled_mid_poll_aborts_immediately(self, tmp_path: Path):
+        ctx, store, instance, m = upgrade_env(tmp_path)
+        instance.snapshot_names.append("pre-upgrade")
+        ctx.cancel_event.set()
+        result = pipeline._poll_upgrade_attempt(
+            ctx, instance, deadline=time.monotonic() + 3600,
+            timeout_seconds=3600)
+        assert result.outcome == pipeline.OUTCOME_CANCELLED
+        # no LXD call was made after the cancel was observed
+        assert instance.execute_calls == []
+
+
+class TestUpgradeRetry:
+    def test_retry_restores_pre_upgrade_after_archiving_attempt_logs(
+        self, tmp_path: Path
+    ):
+        manifest_yaml = (
+            'image: "ubuntu:24.04"\n'
+            "upgrade:\n"
+            "  kind: lts\n"
+            "  upgrader: published\n"
+            "retries: 1\n"
+            "timeouts:\n"
+            "  upgrade: 30s\n"
+        )
+        instance_kwargs = {"exec_results": [
+            # attempt 1: subject exits 3
+            fake_lxd.FakeExecResult(0, ""),                      # -c
+            fake_lxd.FakeExecResult(0, ""),                      # rm
+            fake_lxd.FakeExecResult(0, ""),                      # launch
+            fake_lxd.FakeExecResult(0, "uv-rc:3\n"),             # rc read
+            fake_lxd.FakeExecResult(0, "0\n---\n"),              # tail
+            fake_lxd.FakeExecResult(0, ""),                      # dpkg glob
+            # attempt 2 (after the snapshot restore): subject exits 0
+            fake_lxd.FakeExecResult(0, ""),                      # -c
+            fake_lxd.FakeExecResult(0, ""),                      # rm
+            fake_lxd.FakeExecResult(0, ""),                      # launch
+            fake_lxd.FakeExecResult(0, "uv-rc:0\n"),             # rc read
+            fake_lxd.FakeExecResult(0, "0\n---\n"),              # tail
+            fake_lxd.FakeExecResult(0, ""),                      # dpkg glob
+        ]}
+        ctx, store, instance, m = upgrade_env(
+            tmp_path, manifest_yaml, instance_kwargs=instance_kwargs)
+        seed_container_logs(instance, main_log="attempt log line\n")
+        instance.snapshot_names.append("pre-upgrade")  # from phase 7
+
+        pipeline._BEHAVIOURS["upgrade"](ctx)
+
+        # the pre-upgrade snapshot was restored exactly once, between
+        # the two attempts
+        restores = [call for call in instance.calls
+                    if call[0] == "restore"]
+        assert restores == [("restore", "pre-upgrade", True)]
+        # both attempts archived their logs (attempt 1 BEFORE the
+        # restore — the restore would have destroyed them)
+        assert (store.logs_path / "attempt-1" / "rc").read_text() == "3\n"
+        assert (store.logs_path / "attempt-1" / "main.log"
+                ).read_text() == "attempt log line\n"
+        assert (store.logs_path / "attempt-2" / "rc").read_text() == "0\n"
+        # the event log proves the archive happened before the restore
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert messages.index(
+            "attempt 1 logs archived to logs/attempt-1/"
+        ) < messages.index(
+            "attempt 2/2: restoring the pre-upgrade snapshot first "
+            "(the failed attempt's logs were archived before this restore)"
+        ) < messages.index("attempt 2 logs archived to logs/attempt-2/")
+        # the run state records both attempts and the retry
+        upgrade = ctx.state["upgrade"]
+        assert upgrade["attempts_used"] == 2
+        assert upgrade["retried"] is True
+        assert upgrade["exit_code"] == 0
+        assert [a["outcome"] for a in upgrade["attempts"]] == \
+            ["failed", "success"]
+        assert [a["exit_code"] for a in upgrade["attempts"]] == [3, 0]
+        assert [a["n"] for a in upgrade["attempts"]] == [1, 2]
+
+    def test_exhausted_retries_fail_the_phase_with_the_last_error(
+        self, tmp_path: Path
+    ):
+        manifest_yaml = (
+            'image: "ubuntu:24.04"\n'
+            "upgrade:\n"
+            "  kind: lts\n"
+            "  upgrader: published\n"
+            "retries: 1\n"
+            "timeouts:\n"
+            "  upgrade: 30s\n"
+        )
+        failing = [
+            fake_lxd.FakeExecResult(0, ""),                      # -c
+            fake_lxd.FakeExecResult(0, ""),                      # rm
+            fake_lxd.FakeExecResult(0, ""),                      # launch
+            fake_lxd.FakeExecResult(0, "uv-rc:9\n"),             # rc read
+            fake_lxd.FakeExecResult(0, "0\n---\n"),              # tail
+            fake_lxd.FakeExecResult(0, ""),                      # dpkg glob
+        ]
+        instance_kwargs = {"exec_results": failing + failing}
+        ctx, store, instance, m = upgrade_env(
+            tmp_path, manifest_yaml, instance_kwargs=instance_kwargs)
+        instance.snapshot_names.append("pre-upgrade")
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["upgrade"](ctx)
+        assert "exited with code 9" in str(excinfo.value)
+        assert ctx.state["upgrade"]["attempts_used"] == 2
+        assert [a["outcome"] for a in ctx.state["upgrade"]["attempts"]] \
+            == ["failed", "failed"]
+
+    def test_retry_without_pre_upgrade_snapshot_fails_clearly(
+        self, tmp_path: Path
+    ):
+        manifest_yaml = (
+            'image: "ubuntu:24.04"\n'
+            "upgrade:\n"
+            "  kind: lts\n"
+            "  upgrader: published\n"
+            "retries: 1\n"
+            "timeouts:\n"
+            "  upgrade: 30s\n"
+        )
+        failing = [
+            fake_lxd.FakeExecResult(0, ""),                      # -c
+            fake_lxd.FakeExecResult(0, ""),                      # rm
+            fake_lxd.FakeExecResult(0, ""),                      # launch
+            fake_lxd.FakeExecResult(0, "uv-rc:9\n"),             # rc read
+            fake_lxd.FakeExecResult(0, "0\n---\n"),              # tail
+            fake_lxd.FakeExecResult(0, ""),                      # dpkg glob
+        ]
+        instance_kwargs = {"exec_results": failing + failing}
+        ctx, store, instance, m = upgrade_env(
+            tmp_path, manifest_yaml, instance_kwargs=instance_kwargs)
+        # no pre-upgrade snapshot exists (phase 7 never ran)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["upgrade"](ctx)
+        assert "cannot restore snapshot 'pre-upgrade'" in str(excinfo.value)
+
+
+class TestUpgradeNoOpDetection:
+    def test_no_op_preflight_stops_the_run_with_verdict_no_upgrade(
+        self, tmp_path: Path
+    ):
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(
+                1, "No new release found.\n"),                   # -c
+        ]}
+        ctx, store, instance, m = upgrade_env(tmp_path,
+                                              instance_kwargs=instance_kwargs)
+        # run the behaviour through a real executor: the carried
+        # verdict must end the run cleanly (phase done, rest skipped)
+        specs = [pipeline.PhaseSpec(
+            id="upgrade", title="upgrade", timeout=None,
+            run=pipeline._BEHAVIOURS["upgrade"])]
+        executor = pipeline.Pipeline(ctx, specs)
+        verdict = executor.execute()
+        assert verdict == pipeline.VERDICT_NO_UPGRADE
+        assert [p["status"] for p in ctx.state["phases"]] == \
+            [pipeline.PHASE_DONE]
+        assert ctx.state["verdict_reason"] == \
+            "do-release-upgrade -c reported no new release: " \
+            "No new release found."
+        # the subject was never launched
+        assert all("nohup" not in " ".join(call[0])
+                   for call in instance.execute_calls)
+        attempt = ctx.state["upgrade"]["attempts"][0]
+        assert attempt["outcome"] == "no_upgrade"
+        assert attempt["exit_code"] is None
+        # the preflight evidence was archived
+        assert (store.logs_path / "attempt-1" / "preflight.log"
+                ).read_text().startswith("$ do-release-upgrade -c")
+
+    def test_devel_preflight_mirrors_the_d_channel(self, tmp_path: Path):
+        manifest_yaml = (
+            'image: "ubuntu:24.04"\n'
+            "upgrade:\n"
+            "  kind: devel\n"
+            "  upgrader: published\n"
+            "timeouts:\n"
+            "  upgrade: 0s\n"
+        )
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(1, "No new release found.\n"),
+        ]}
+        ctx, store, instance, m = upgrade_env(
+            tmp_path, manifest_yaml, instance_kwargs=instance_kwargs)
+        specs = [pipeline.PhaseSpec(
+            id="upgrade", title="upgrade", timeout=None,
+            run=pipeline._BEHAVIOURS["upgrade"])]
+        assert pipeline.Pipeline(ctx, specs).execute() == \
+            pipeline.VERDICT_NO_UPGRADE
+        assert list(instance.execute_calls[0][0]) == \
+            ["do-release-upgrade", "-c", "-d"]
+
+    def test_proposed_preflight_mirrors_the_p_channel(self, tmp_path: Path):
+        manifest_yaml = (
+            'image: "ubuntu:24.04"\n'
+            "upgrade:\n"
+            "  kind: lts\n"
+            "  upgrader: proposed\n"
+            "timeouts:\n"
+            "  upgrade: 0s\n"
+        )
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(1, "No new release found.\n"),
+        ]}
+        ctx, store, instance, m = upgrade_env(
+            tmp_path, manifest_yaml, instance_kwargs=instance_kwargs)
+        specs = [pipeline.PhaseSpec(
+            id="upgrade", title="upgrade", timeout=None,
+            run=pipeline._BEHAVIOURS["upgrade"])]
+        assert pipeline.Pipeline(ctx, specs).execute() == \
+            pipeline.VERDICT_NO_UPGRADE
+        assert list(instance.execute_calls[0][0]) == \
+            ["do-release-upgrade", "-c", "-p"]
+
+    def test_preflight_failure_is_not_a_no_op(self, tmp_path: Path):
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(2, "something is broken\n"),
+        ]}
+        ctx, store, instance, m = upgrade_env(tmp_path,
+                                              instance_kwargs=instance_kwargs)
+        specs = [pipeline.PhaseSpec(
+            id="upgrade", title="upgrade", timeout=None,
+            run=pipeline._BEHAVIOURS["upgrade"])]
+        assert pipeline.Pipeline(ctx, specs).execute() == \
+            pipeline.VERDICT_FAIL
+        assert "preflight failed with exit code 2" \
+            in ctx.state["phases"][0]["error"]

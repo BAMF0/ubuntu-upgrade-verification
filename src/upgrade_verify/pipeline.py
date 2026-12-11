@@ -8,13 +8,20 @@ with verdict ``aborted`` (upgrade-verify is built incrementally):
 
 * increment 4: the executor + ``provision`` (REAL: it creates, starts
   and inspects a container via :mod:`upgrade_verify.lxd`);
-* increment 5 (this module): the hooks runner (all three hook phases —
-  generic), ``preconditions`` (flavour seed → deb822 sources →
-  packages), ``baseline`` (apt update + unattended full-upgrade) and
-  reboot emulation (stop/start; registered for both reboot phases since
-  it is one generic behaviour);
-* increment 6: snapshots, upgrade (emitting ``substep`` events — see
-  :mod:`upgrade_verify.checklist` for the rendering extension point);
+* increment 5: the hooks runner (all three hook phases — generic),
+  ``preconditions`` (flavour seed → deb822 sources → packages),
+  ``baseline`` (apt update + unattended full-upgrade) and reboot
+  emulation (stop/start; registered for both reboot phases since it is
+  one generic behaviour);
+* increment 6 (this module): the pre/post-upgrade snapshot phases and
+  the upgrade phase — subject command builders
+  (:mod:`upgrade_verify.upgrader`), the hardened detached runner + poll
+  loop (§5; every tick is bounded and observes the phase's cancel
+  event), the no-op preflight (``do-release-upgrade -c`` → verdict
+  ``no_upgrade``), per-attempt log archiving under ``logs/attempt-N/``
+  (always before a snapshot restore), retries with pre-upgrade-snapshot
+  restores, and incremental ``main.log`` tailing emitting ``substep``
+  events (:mod:`upgrade_verify.logparse`);
 * increment 7: health probe, checks, verdict/result.json.
 
 On every phase transition the executor appends an ``events.jsonl`` line
@@ -26,10 +33,11 @@ phases marked ``skipped`` when the run stops early.
 Per-phase timeouts are enforced by running each phase callable in a
 worker thread and joining with a deadline: a phase that overruns is
 failed with a timeout error. The (daemon) worker is signalled through
-:attr:`PhaseContext.cancel_event`; phase callables that poll should
-observe it — later increments' poll loops are written to be cooperative
-and deadline-bounded anyway, so the thread join is the safety net, not
-the primary mechanism.
+:attr:`PhaseContext.cancel_event`; phase callables that poll observe it
+every tick (the upgrade phase's poll loop is REQUIRED to — increment 4
+review), and :meth:`PhaseContext.update_state` /
+:meth:`PhaseContext.notify` become no-ops once it is set, so an
+abandoned worker can no longer mutate the run's state or event log.
 """
 
 from __future__ import annotations
@@ -78,6 +86,22 @@ class PhaseError(Exception):
     ``str()`` is recorded)."""
 
 
+class RunStop(Exception):
+    """A phase callable raises this to stop the run *cleanly* with a
+    specific verdict — used by the upgrade phase's no-op detection
+    (``do-release-upgrade -c`` → verdict ``no_upgrade``, exit 0).
+
+    The phase itself counts as ``done`` (it did its job: it determined
+    there is nothing to verify); the remaining phases are marked
+    ``skipped`` and the run finishes with the carried verdict.
+    """
+
+    def __init__(self, verdict: str, reason: str):
+        super().__init__(reason)
+        self.verdict = verdict
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class PhaseSpec:
     """One executable phase: plan data plus its behaviour (or lack of one).
@@ -123,7 +147,14 @@ class PhaseContext:
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
     def notify(self, event: dict[str, Any]) -> None:
-        """Append ``event`` to events.jsonl and hand it to the printer."""
+        """Append ``event`` to events.jsonl and hand it to the printer.
+
+        No-op once ``cancel_event`` is set (increment 4 review,
+        defense-in-depth): an abandoned timeout worker must not be able
+        to write to the run's event log after the executor moved on.
+        """
+        if self.cancel_event.is_set():
+            return
         self.store.append_event(event)
         if self.emit is not None:
             self.emit(event)
@@ -138,7 +169,14 @@ class PhaseContext:
         })
 
     def update_state(self, **fields: Any) -> None:
-        """Update run-level state fields and persist state.json at once."""
+        """Update run-level state fields and persist state.json at once.
+
+        No-op once ``cancel_event`` is set (increment 4 review,
+        defense-in-depth): an abandoned timeout worker must not be able
+        to mutate the run's state after the executor moved on.
+        """
+        if self.cancel_event.is_set():
+            return
         self.state.update(fields)
         self.store.write_state(self.state)
 
@@ -420,8 +458,14 @@ def _preconditions_sources(ctx: PhaseContext, instance: Any) -> None:
         ) from exc
 
     if changed:
-        lxd.push_file(instance, path,
-                      sources_module.render_deb822(stanzas))
+        try:
+            lxd.push_file(instance, path,
+                          sources_module.render_deb822(stanzas))
+        except Exception as exc:
+            raise PhaseError(
+                f"cannot push the rewritten sources file to the "
+                f"container (path {path}): {exc}"
+            ) from exc
         ctx.log(f"sources: rewrote {path} with the requested changes")
     elif sources_module.has_requests(block):
         ctx.log("sources: the requested changes are already in effect — "
@@ -430,8 +474,15 @@ def _preconditions_sources(ctx: PhaseContext, instance: Any) -> None:
     if block.ppas:
         _add_ppas(ctx, instance)
     if block.proxy:
-        lxd.push_file(instance, sources_module.APT_PROXY_CONF_PATH,
-                      sources_module.proxy_conf(block.proxy))
+        try:
+            lxd.push_file(instance, sources_module.APT_PROXY_CONF_PATH,
+                          sources_module.proxy_conf(block.proxy))
+        except Exception as exc:
+            raise PhaseError(
+                f"cannot push the apt proxy configuration to the "
+                f"container (path {sources_module.APT_PROXY_CONF_PATH}): "
+                f"{exc}"
+            ) from exc
         ctx.log(f"sources: apt proxy configured in "
                 f"{sources_module.APT_PROXY_CONF_PATH}")
 
@@ -562,6 +613,550 @@ def _phase_reboot(ctx: PhaseContext) -> None:
     ctx.log("reboot emulation complete — /run cleared")
 
 
+# ---------------------------------------------------------------------------
+# Snapshots (phases 7 and 9): pre-upgrade / post-upgrade, stateless
+# ---------------------------------------------------------------------------
+
+
+def _make_snapshot_phase(which: str) -> Callable[[PhaseContext], None]:
+    """Build the behaviour for one snapshot phase (``"pre"``/``"post"``).
+
+    Creates a stateless snapshot (proposal §4) and records its name in
+    the run state under ``snapshots[which]`` — the reference the
+    ``restore``/``compare`` verbs (increment 8) resolve. The pre-upgrade
+    snapshot is also the retry target of the upgrade phase. The snapshot
+    name itself is resolved from :mod:`upgrade_verify.lxd` at run time
+    (single source of truth; this module stays importable without pylxd).
+    """
+
+    def _snapshot(ctx: PhaseContext) -> None:
+        from . import lxd  # lazy: keep this module importable without pylxd
+
+        snapshot_name = {"pre": lxd.SNAPSHOT_PRE_UPGRADE,
+                         "post": lxd.SNAPSHOT_POST_UPGRADE}[which]
+        instance = _require_instance(ctx)
+        ctx.log(f"creating stateless snapshot '{snapshot_name}' on "
+                f"container '{ctx.state.get('instance')}'")
+        try:
+            lxd.create_snapshot(instance, snapshot_name)
+            names = lxd.list_snapshot_names(instance)
+        except Exception as exc:
+            raise PhaseError(
+                f"cannot create snapshot '{snapshot_name}': {exc}"
+            ) from exc
+        if snapshot_name not in names:
+            raise PhaseError(
+                f"snapshot '{snapshot_name}' is not listed after "
+                f"creation (LXD reported: {', '.join(names) or 'none'})"
+            )
+        snapshots = dict(ctx.state.get("snapshots") or {})
+        snapshots[which] = {
+            "name": snapshot_name,
+            "created_at": state_module.now_iso(),
+        }
+        ctx.update_state(snapshots=snapshots)
+        ctx.log(f"snapshot '{snapshot_name}' recorded (restore/compare "
+                f"reference '{which}')")
+
+    return _snapshot
+
+
+# ---------------------------------------------------------------------------
+# The upgrade phase (8): subjects, detached runner, poll loop, retries
+# ---------------------------------------------------------------------------
+
+#: Poll cadence of the upgrade attempt loop in seconds (proposal §5:
+#: same cadence as the main.log tail).
+POLL_INTERVAL = 2.0
+
+#: Attempt outcomes recorded in the run state (state.upgrade.attempts[]).
+OUTCOME_SUCCESS = "success"
+OUTCOME_FAILED = "failed"
+OUTCOME_NO_UPGRADE = "no_upgrade"
+OUTCOME_CANCELLED = "cancelled"
+
+
+@dataclass(frozen=True)
+class _AttemptResult:
+    """What one upgrade attempt came to."""
+
+    outcome: str
+    exit_code: int | None = None
+    error: str | None = None
+
+
+def _emit_substep(ctx: PhaseContext, step_id: str, msg: str) -> None:
+    """Record one upgrade sub-step (renders nested under the upgrade
+    phase; see :mod:`upgrade_verify.checklist`)."""
+    ctx.notify({
+        "ts": state_module.now_iso(),
+        "type": "substep",
+        "phase": "upgrade",
+        "substep": step_id,
+        "msg": msg,
+    })
+
+
+def _read_runner_rc(instance: Any) -> tuple[str, Any]:
+    """The runner's rc file, as ``(state, value)``.
+
+    ``("present", int)`` — the attempt finished with that exit code;
+    ``("malformed", text)`` — present but not parseable (or empty: a
+    partial write — fails the attempt immediately, never hangs);
+    ``("absent", None)`` — not written yet; ``("unreadable", None)`` —
+    the container could not be exec'd into (stopped; the poll loop's
+    liveness check reports the real problem).
+    """
+    from . import lxd, upgrader
+
+    script = (f"if [ -f {upgrader.RUN_RC_PATH} ]; then "
+              f"printf 'uv-rc:'; cat {upgrader.RUN_RC_PATH}; fi")
+    try:
+        result = lxd.run_command(instance, ["sh", "-c", script])
+    except Exception:
+        return ("unreadable", None)
+    text = result.stdout
+    marker = "uv-rc:"
+    if not text.startswith(marker):
+        return ("absent", None)
+    content = text[len(marker):].strip()
+    if not content:
+        return ("malformed", "(empty)")
+    try:
+        return ("present", int(content))
+    except ValueError:
+        return ("malformed", content)
+
+
+def _read_started_marker(instance: Any) -> bool | None:
+    """Whether the runner's started marker exists; ``None`` when the
+    check itself failed (transient — the poll loop keeps polling)."""
+    from . import lxd, upgrader
+
+    try:
+        result = lxd.run_command(
+            instance, ["sh", "-c", f"test -e {upgrader.RUN_STARTED_MARKER}"])
+    except Exception:
+        return None
+    return result.exit_code == 0
+
+
+def _tail_main_log(instance: Any, offset: int) -> tuple[str, int]:
+    """The bytes of ``main.log`` past ``offset``, plus the file's current
+    size.
+
+    One exec returns both (``wc -c`` then ``tail -c +offset+1``), so the
+    new offset is byte-exact even if the decode of a split multi-byte
+    character is lossy. A missing file yields ``("", 0)``.
+    """
+    from . import lxd, upgrader
+
+    script = (f"wc -c < {upgrader.MAIN_LOG_PATH} 2>/dev/null || echo 0; "
+              f"echo ---; "
+              f"tail -c +{offset + 1} {upgrader.MAIN_LOG_PATH} "
+              f"2>/dev/null || true")
+    result = lxd.run_command(instance, ["sh", "-c", script])
+    head, _, rest = result.stdout.partition("\n")
+    try:
+        size = int(head.strip() or "0")
+    except ValueError:
+        return "", offset
+    chunk = rest[4:] if rest.startswith("---\n") else ""
+    return chunk, size
+
+
+def _poll_upgrade_attempt(
+    ctx: PhaseContext,
+    instance: Any,
+    deadline: float,
+    timeout_seconds: int,
+) -> _AttemptResult:
+    """The hardened poll loop (proposal §5) — no path polls forever.
+
+    Every tick, in order: honour the phase's cancel event; read the
+    runner's rc (present → done; malformed → immediate failure); tail
+    ``main.log`` incrementally (sub-step events); check container
+    liveness (not Running, or the started marker vanished after being
+    seen → immediate failure with an unrecoverable exit code); finally
+    the per-attempt deadline. Transient LXD errors are tolerated within
+    the tick loop (the deadline still bounds the attempt).
+    """
+    from . import lxd, logparse, upgrader
+
+    parser = logparse.IncrementalParser()
+    offset = 0
+    marker_seen = False
+    transient_errors = 0
+
+    def tail() -> None:
+        nonlocal offset
+        chunk, size = _tail_main_log(instance, offset)
+        if size < offset:
+            # The log shrank (truncated/rotated, e.g. by a snapshot
+            # restore): re-parse from the start on the next tick.
+            offset = 0
+            parser.reset()
+        for step in parser.feed(chunk):
+            _emit_substep(ctx, step.step_id, step.msg)
+        offset = size
+
+    while True:
+        # REQUIRED (increment 4 review): observe the cancel event every
+        # tick and abort immediately — no LXD call, no state write.
+        if ctx.cancel_event.is_set():
+            return _AttemptResult(OUTCOME_CANCELLED)
+
+        rc_state, rc_value = _read_runner_rc(instance)
+        if rc_state == "present":
+            tail()
+            for step in parser.flush():
+                _emit_substep(ctx, step.step_id, step.msg)
+            return _AttemptResult("finished", exit_code=rc_value)
+        if rc_state == "malformed":
+            return _AttemptResult(
+                OUTCOME_FAILED,
+                error=f"the runner's rc file {upgrader.RUN_RC_PATH} is "
+                      f"malformed: {rc_value!r}",
+            )
+
+        try:
+            tail()
+        except Exception:
+            pass  # best-effort: the liveness check below reports the cause
+
+        status: str | None
+        try:
+            status = lxd.instance_status(instance)
+        except Exception as exc:
+            transient_errors += 1
+            if transient_errors == 1:
+                ctx.log(f"transient LXD error while polling the upgrade "
+                        f"(will keep retrying until the deadline): {exc}")
+            status = None
+        else:
+            transient_errors = 0
+        if status is not None and status != "Running":
+            return _AttemptResult(
+                OUTCOME_FAILED,
+                error=f"container stopped/restarted mid-upgrade "
+                      f"(state={status}); exit code unrecoverable "
+                      f"(/run is tmpfs)",
+            )
+        if status == "Running":
+            present = _read_started_marker(instance)
+            if present:
+                marker_seen = True
+            elif present is False and marker_seen:
+                return _AttemptResult(
+                    OUTCOME_FAILED,
+                    error="the container rebooted mid-upgrade (the "
+                          "started marker vanished from /run); exit code "
+                          "unrecoverable",
+                )
+
+        if time.monotonic() >= deadline:
+            return _AttemptResult(
+                OUTCOME_FAILED,
+                error=f"upgrade attempt timed out after "
+                      f"{manifest_module.format_duration(timeout_seconds)}",
+            )
+        time.sleep(POLL_INTERVAL)
+
+
+def _archive_attempt_logs(
+    ctx: PhaseContext, instance: Any, number: int, *, rc_text: str
+) -> None:
+    """Best-effort archive of one attempt's evidence to
+    ``logs/attempt-N/``: the runner's rc, ``main.log`` and companions,
+    the subject's stdout (proposal §5 RunDir).
+
+    Runs for EVERY attempt (including the final one) and — on retries —
+    strictly BEFORE the pre-upgrade snapshot restore, which would
+    otherwise destroy the attempt's logs. The log files live on the
+    root fs, so the LXD files API can pull them even from a stopped
+    container (probe-verified).
+    """
+    from . import lxd, upgrader
+
+    prefix = f"attempt-{number}"
+    ctx.store.write_log(f"{prefix}/rc", rc_text + "\n")
+    for name in upgrader.ARCHIVED_LOG_NAMES:
+        try:
+            data = lxd.pull_file(
+                instance, f"{upgrader.DIST_UPGRADE_LOG_DIR}/{name}")
+        except Exception as exc:
+            ctx.log(f"attempt {number}: could not pull {name} "
+                    f"(best-effort archive): {exc}")
+            continue
+        if data is not None:
+            ctx.store.write_log(
+                f"{prefix}/{name}", data.decode("utf-8", errors="replace"))
+    # dpkg-progress logs are only reachable via exec (glob), which
+    # needs a running container — best-effort, concatenated per file.
+    try:
+        status = lxd.instance_status(instance)
+    except Exception:
+        status = None
+    if status == "Running":
+        script = ("for f in " + upgrader.DIST_UPGRADE_LOG_DIR +
+                  "/dpkg-progress.*.log; do "
+                  '[ -f "$f" ] && { echo "=== $f"; cat "$f"; }; done')
+        result = lxd.run_command(instance, ["sh", "-c", script])
+        if result.stdout.strip():
+            ctx.store.write_log(f"{prefix}/dpkg-progress.log", result.stdout)
+    ctx.log(f"attempt {number} logs archived to logs/{prefix}/")
+
+
+def _deliver_local_subject(
+    ctx: PhaseContext, instance: Any, number: int
+) -> None:
+    """Tar the checkout on the host, push it, extract it to ``/subject``
+    (proposal §2.5). Runs per attempt: a retry's snapshot restore also
+    reverts the previous delivery."""
+    from . import lxd, upgrader
+
+    local = ctx.manifest.upgrade.local
+    assert local is not None  # validated at manifest load
+    try:
+        tarball = upgrader.tar_local_subject(local.dir)
+    except upgrader.SubjectError as exc:
+        raise PhaseError(str(exc)) from exc
+    ctx.log(f"attempt {number}: pushing the local subject "
+            f"({len(tarball)} bytes) into the container")
+    try:
+        lxd.push_file(instance, upgrader.SUBJECT_TARBALL_PATH, tarball)
+    except Exception as exc:
+        raise PhaseError(
+            f"cannot push the local subject into the container "
+            f"(path {upgrader.SUBJECT_TARBALL_PATH}): {exc}"
+        ) from exc
+    result = lxd.run_command(instance, ["sh", "-c",
+        f"mkdir -p {upgrader.SUBJECT_DIR} && "
+        f"tar -xzf {upgrader.SUBJECT_TARBALL_PATH} -C "
+        f"{upgrader.SUBJECT_DIR}"])
+    if result.exit_code != 0:
+        raise PhaseError(
+            f"extracting the local subject in the container failed with "
+            f"exit code {result.exit_code}: {result.stderr.strip()}"
+        )
+    ctx.log(f"attempt {number}: local subject delivered to "
+            f"{upgrader.SUBJECT_DIR}")
+
+
+def _exec_or_phase_error(
+    instance: Any, argv: list[str], *, what: str
+) -> Any:
+    """Run one container command, wrapping any raw LXD error in a
+    :class:`PhaseError` with a clear message (the poll loop is the
+    component designed to diagnose a dead container mid-attempt; these
+    calls run before/around it and must not leak cryptic API errors)."""
+    from . import lxd
+
+    try:
+        return lxd.run_command(instance, argv)
+    except Exception as exc:
+        raise PhaseError(f"{what} failed: {exc}") from exc
+
+
+def _run_upgrade_attempt(
+    ctx: PhaseContext,
+    instance: Any,
+    command: manifest_module.UpgraderCommand,
+    number: int,
+    timeout_seconds: int,
+    record: dict[str, Any],
+) -> _AttemptResult:
+    """One upgrade attempt inside the per-attempt deadline.
+
+    No-op preflight (published/proposed only) → local delivery (local
+    only) → detached runner launch → the poll loop → the per-attempt
+    log archive. ``record`` (the run-state entry) is updated with the
+    attempt's outcome; on cancellation nothing further is touched — the
+    executor has already failed the phase.
+    """
+    from . import upgrader
+
+    started = time.monotonic()
+    deadline = started + timeout_seconds
+
+    def finish(outcome: str, *, exit_code: int | None = None,
+               error: str | None = None) -> _AttemptResult:
+        record.update(outcome=outcome, exit_code=exit_code, error=error,
+                      duration=round(time.monotonic() - started, 1))
+        return _AttemptResult(outcome, exit_code, error)
+
+    def cancelled() -> bool:
+        return ctx.cancel_event.is_set()
+
+    ctx.log(f"attempt {number}: started")
+
+    # -- no-op preflight (published/proposed only; the local subject's
+    #    no-op case was excluded at manifest load via Sources:From) ----
+    preflight = upgrader.preflight_argv(ctx.manifest)
+    if preflight is not None:
+        ctx.log(f"attempt {number}: no-op preflight ({' '.join(preflight)})")
+        result = _exec_or_phase_error(
+            instance, preflight, what=f"the no-op preflight "
+            f"({' '.join(preflight)})")
+        ctx.store.write_log(
+            f"attempt-{number}/preflight.log",
+            _format_command_log(preflight, None, result))
+        if cancelled():
+            return finish(OUTCOME_CANCELLED)
+        if result.exit_code == 1:
+            detail = " ".join(result.stdout.split()) or "no new release found"
+            return finish(
+                OUTCOME_NO_UPGRADE,
+                error=f"{' '.join(preflight)} reported no new release: "
+                      f"{detail}",
+            )
+        if result.exit_code != 0:
+            return finish(
+                OUTCOME_FAILED,
+                error=f"the no-op preflight failed with exit code "
+                      f"{result.exit_code} (output in "
+                      f"logs/attempt-{number}/preflight.log)",
+            )
+
+    # -- local subject delivery (per attempt: a retry's snapshot
+    #    restore also reverts the previous delivery) --------------------
+    if ctx.manifest.upgrade.upgrader == "local":
+        _deliver_local_subject(ctx, instance, number)
+        if cancelled():
+            return finish(OUTCOME_CANCELLED)
+
+    # -- launch the detached runner (returns immediately) ---------------
+    _exec_or_phase_error(
+        instance,
+        ["sh", "-c",
+         f"rm -f {upgrader.RUN_RC_PATH} {upgrader.RUN_STARTED_MARKER}"],
+        what="clearing the previous attempt's runner markers")
+    launch = _exec_or_phase_error(
+        instance, upgrader.launch_argv(command),
+        what="launching the detached runner")
+    if launch.exit_code != 0:
+        return finish(
+            OUTCOME_FAILED,
+            error=f"launching the detached runner failed with exit code "
+                  f"{launch.exit_code}: {launch.stderr.strip()}",
+        )
+    ctx.log(f"attempt {number}: subject launched detached — polling "
+            f"{upgrader.RUN_RC_PATH} every {POLL_INTERVAL:.0f}s "
+            f"(deadline {manifest_module.format_duration(timeout_seconds)})")
+
+    # -- the poll loop (bounded; observes the cancel event) --------------
+    poll = _poll_upgrade_attempt(ctx, instance, deadline, timeout_seconds)
+    if cancelled():
+        return finish(OUTCOME_CANCELLED)
+
+    if poll.outcome == "finished":
+        exit_code = poll.exit_code
+        _emit_substep(ctx, "finished",
+                      f"upgrade process exited with code {exit_code}")
+        _archive_attempt_logs(ctx, instance, number,
+                              rc_text=str(exit_code))
+        ctx.log(f"attempt {number}: subject exited with code {exit_code}")
+        if exit_code == 0:
+            return finish(OUTCOME_SUCCESS, exit_code=0)
+        return finish(
+            OUTCOME_FAILED, exit_code=exit_code,
+            error=f"the upgrade attempt {number} failed: the subject "
+                  f"exited with code {exit_code} (logs in "
+                  f"logs/attempt-{number}/)",
+        )
+
+    # container stopped / restarted / malformed rc / deadline exceeded:
+    # all immediate-failure paths — the rc is unrecoverable, so the
+    # archive records why instead of a code.
+    _archive_attempt_logs(
+        ctx, instance, number, rc_text=f"unknown ({poll.error})")
+    return finish(OUTCOME_FAILED, error=poll.error)
+
+
+def _phase_upgrade(ctx: PhaseContext) -> None:
+    """Run the subject, retrying from the pre-upgrade snapshot.
+
+    Per attempt (bounded by ``timeouts.upgrade``): the no-op preflight
+    (published/proposed), the local delivery (local), the detached
+    runner and the poll loop; every attempt's logs are archived to
+    ``logs/attempt-N/`` before any snapshot restore. A ``-c`` no-op
+    stops the whole run cleanly (verdict ``no_upgrade``); an exhausted
+    retry budget fails the phase with the last attempt's error.
+    """
+    from . import lxd, upgrader
+
+    instance = _require_instance(ctx)
+    manifest = ctx.manifest
+    command = upgrader.subject_command(manifest)
+    max_attempts = 1 + manifest.retries
+    per_attempt = manifest.timeouts.upgrade
+    no_op_detection = (
+        "manifest-based (the local subject's Sources:From is checked "
+        "at manifest load)"
+        if manifest.upgrade.upgrader == "local"
+        else "runtime (do-release-upgrade -c preflight)"
+    )
+    attempts: list[dict[str, Any]] = []
+
+    def persist_upgrade(**extra: Any) -> None:
+        ctx.update_state(upgrade={
+            "argv": command.argv,
+            "cwd": command.cwd,
+            "env": dict(command.env),
+            "no_op_detection": no_op_detection,
+            "attempts": attempts,
+            "attempts_used": len(attempts),
+            "retried": len(attempts) > 1,
+            "exit_code": None,
+            **extra,
+        })
+
+    persist_upgrade()
+    ctx.log(f"upgrade phase: subject '{command.argv[0]}', up to "
+            f"{max_attempts} attempt(s) (retries: {manifest.retries}), "
+            f"per-attempt timeout "
+            f"{manifest_module.format_duration(per_attempt)}")
+
+    last_error = "the upgrade failed"
+    for number in range(1, max_attempts + 1):
+        if ctx.cancel_event.is_set():
+            return  # the executor already failed this phase (timeout)
+        if number > 1:
+            ctx.log(f"attempt {number}/{max_attempts}: restoring the "
+                    f"pre-upgrade snapshot first (the failed attempt's "
+                    f"logs were archived before this restore)")
+            try:
+                lxd.restore_snapshot(instance, lxd.SNAPSHOT_PRE_UPGRADE)
+            except Exception as exc:
+                raise PhaseError(
+                    f"cannot restore snapshot "
+                    f"'{lxd.SNAPSHOT_PRE_UPGRADE}' before retrying the "
+                    f"upgrade: {exc}"
+                ) from exc
+        record: dict[str, Any] = {
+            "n": number, "outcome": None, "exit_code": None,
+            "error": None, "duration": None,
+            "logs": f"logs/attempt-{number}",
+        }
+        attempts.append(record)
+        persist_upgrade()
+        result = _run_upgrade_attempt(
+            ctx, instance, command, number, per_attempt, record)
+        persist_upgrade()
+        if ctx.cancel_event.is_set():
+            return
+        if result.outcome == OUTCOME_SUCCESS:
+            persist_upgrade(exit_code=result.exit_code)
+            return
+        if result.outcome == OUTCOME_NO_UPGRADE:
+            raise RunStop(VERDICT_NO_UPGRADE,
+                          result.error or "the subject reported no new "
+                          "release")
+        last_error = result.error or last_error
+        ctx.log(f"attempt {number} failed: {last_error}")
+    raise PhaseError(last_error)
+
+
 #: Phase id -> behaviour. Phases without an entry stop the run cleanly
 #: (verdict ``aborted``) until their increment registers them here.
 _BEHAVIOURS: dict[str, Callable[[PhaseContext], None]] = {
@@ -571,8 +1166,9 @@ _BEHAVIOURS: dict[str, Callable[[PhaseContext], None]] = {
     "baseline": _phase_baseline,
     "reboot_baseline": _phase_reboot,
     "hooks_after_baseline": _make_hook_phase("after_baseline"),
-    # Generic behaviours already registered for their phases: they are
-    # unreachable until the snapshot/upgrade phases land (increment 6).
+    "snapshot_pre_upgrade": _make_snapshot_phase("pre"),
+    "upgrade": _phase_upgrade,
+    "snapshot_post_upgrade": _make_snapshot_phase("post"),
     "hooks_after_upgrade": _make_hook_phase("after_upgrade"),
     "reboot_post_upgrade": _phase_reboot,
 }
@@ -665,7 +1261,17 @@ class Pipeline:
     # -- event/state plumbing ----------------------------------------------
 
     def _notify(self, event: dict[str, Any]) -> None:
-        self.ctx.notify(event)
+        """Append + emit an event WITHOUT the PhaseContext cancel guard.
+
+        The executor owns the run's lifecycle bookkeeping, so it must
+        stay able to record a timeout failure (and the skips/finish that
+        follow) even though it just set the cancel event that silences
+        the abandoned worker (which uses the guarded
+        :meth:`PhaseContext.notify`).
+        """
+        self.ctx.store.append_event(event)
+        if self.ctx.emit is not None:
+            self.ctx.emit(event)
 
     def _persist(self) -> None:
         self.ctx.store.write_state(self.ctx.state)
@@ -757,22 +1363,28 @@ class Pipeline:
         if "error" in outcome:
             raise outcome["error"]
 
-    def _run_phase(self, spec: PhaseSpec) -> tuple[str | None, float, bool]:
-        """Execute one phase; returns ``(error, duration, is_abort)``.
+    def _run_phase(
+        self, spec: PhaseSpec
+    ) -> tuple[str | None, float, bool, RunStop | None]:
+        """Execute one phase; ``(error, duration, is_abort, stop)``.
 
         ``error`` is ``None`` on success. ``is_abort`` marks the clean,
-        self-reported stop at a not-yet-implemented phase.
+        self-reported stop at a not-yet-implemented phase. ``stop`` is
+        a :class:`RunStop` when the phase asked to end the run cleanly
+        with a specific verdict (the phase still counts as ``done``).
         """
         if spec.run is None:
-            return NOT_IMPLEMENTED_MESSAGE, 0.0, True
+            return NOT_IMPLEMENTED_MESSAGE, 0.0, True, None
         started = time.monotonic()
         try:
             self._run_with_timeout(spec)
+        except RunStop as exc:
+            return None, time.monotonic() - started, False, exc
         except TimeoutError as exc:
-            return str(exc), time.monotonic() - started, False
+            return str(exc), time.monotonic() - started, False, None
         except Exception as exc:
-            return _describe_error(exc), time.monotonic() - started, False
-        return None, time.monotonic() - started, False
+            return _describe_error(exc), time.monotonic() - started, False, None
+        return None, time.monotonic() - started, False, None
 
     # -- the pipeline itself -------------------------------------------------
 
@@ -785,17 +1397,25 @@ class Pipeline:
         * a phase is not implemented → ``failed`` with the clearly
           temporary :data:`NOT_IMPLEMENTED_MESSAGE`, remaining phases
           ``skipped``, verdict ``aborted``;
+        * a phase raises :class:`RunStop` → ``done``, remaining phases
+          ``skipped``, the run finishes cleanly with the carried verdict
+          (the upgrade phase's ``no_upgrade`` path);
         * all phases succeed → verdict ``pass`` (from increment 7 on,
           the verdict phase may instead record ``fail``/``no_upgrade``
           in the run state itself — that value wins).
         """
         state = self.ctx.state
         verdict = VERDICT_PASS
+        stop: RunStop | None = None
         for index, spec in enumerate(self.specs):
             self._begin(index, spec)
-            error, duration, is_abort = self._run_phase(spec)
+            error, duration, is_abort, phase_stop = self._run_phase(spec)
             if error is None:
                 self._complete(index, spec, PHASE_DONE, duration=duration)
+                if phase_stop is not None:
+                    stop = phase_stop
+                    self._skip_rest(index)
+                    break
                 continue
             self._complete(index, spec, PHASE_FAILED,
                            duration=duration, error=error)
@@ -806,13 +1426,19 @@ class Pipeline:
             # Every phase ran; the verdict phase (increment 7) may have
             # recorded the authoritative verdict in the run state.
             verdict = state.get("verdict") or VERDICT_PASS
+        if stop is not None:
+            verdict = stop.verdict
+            state["verdict_reason"] = stop.reason
         state["finished_at"] = state_module.now_iso()
         state["verdict"] = verdict
         self._persist()
-        self._notify({
+        event: dict[str, Any] = {
             "ts": state_module.now_iso(),
             "type": "run",
             "status": "finished",
             "verdict": verdict,
-        })
+        }
+        if stop is not None:
+            event["reason"] = stop.reason
+        self._notify(event)
         return verdict

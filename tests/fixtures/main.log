@@ -1,0 +1,18 @@
+2026-12-11 09:00:01,101 INFO release-upgrader version '1:26.04.1' started with args=['/subject/DistUpgrade/dist-upgrade.py', '--datadir=.', '--frontend=DistUpgradeViewNonInteractive']
+2026-12-11 09:00:01,201 DEBUG Using 'DistUpgradeViewNonInteractive' view
+2026-12-11 09:00:01,301 DEBUG lp:ubuntu-release-upgrader-core
+2026-12-11 09:00:01,401 DEBUG Upgrading from noble to resolute
+2026-12-11 09:00:02,001 DEBUG openCache()
+2026-12-11 09:00:04,105 DEBUG /openCache(), new cache size 54321
+2026-12-11 09:00:05,210 DEBUG updateDeb822Sources()
+2026-12-11 09:00:05,310 DEBUG sources file '/etc/apt/sources.list.d/ubuntu.sources' migrated to deb822
+2026-12-11 09:00:06,420 DEBUG About to apply the following changes
+2026-12-11 09:00:07,530 DEBUG IOError in cache.commit(): 'foo'. Retrying (currentTry: 0)
+2026-12-11 09:00:09,740 DEBUG cache.commit() returned True
+2026-12-11 09:00:09,840 DEBUG Can not handle exit code: 100
+2026-12-11 09:00:09,940 DEBUG wait_terminal: 300 seconds
+2026-12-11 09:00:10,840 INFO Finish checking for obsolete pkgs
+2026-12-11 09:00:10,940 DEBUG Obsolete: libfoo1
+2026-12-11 09:00:11,050 DEBUG remove-unused-kernel: nothing to remove
+2026-12-11 09:00:11,150 INFO no support for the 'cancel' action
+2026-12-11 09:00:11,250 DEBUG generating /var/log/dist-upgrade/apt-clone_snapshot.tar.gz

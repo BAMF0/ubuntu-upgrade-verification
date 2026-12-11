@@ -515,3 +515,18 @@ def run_command(
 def push_file(instance: Any, path: str, data: bytes | str) -> None:
     """Push one file into the instance (pylxd wart #3: ``files.put``)."""
     instance.files.put(path, data)
+
+
+def pull_file(instance: Any, path: str) -> bytes | None:
+    """Read one file from the instance; ``None`` when it does not exist.
+
+    Uses the LXD files API, which reads the container's rootfs from the
+    host side — probe-verified to work on STOPPED instances too, which
+    is exactly what the upgrade attempt's post-mortem log archive needs
+    (``/var/log/dist-upgrade`` survives a container stop; an exec-based
+    read would not be possible at all).
+    """
+    try:
+        return instance.files.get(path)
+    except pylxd_exceptions.NotFound:
+        return None

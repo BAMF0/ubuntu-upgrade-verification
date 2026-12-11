@@ -986,6 +986,15 @@ _PHASE_TIMEOUT_DEFAULTS = {
     "verdict": 60,
 }
 
+#: Slack added on top of the upgrade attempts' own budgets when sizing
+#: the upgrade phase's executor-level safety-net timeout. The poll loop
+#: enforces the real deadline — ``timeouts.upgrade`` PER ATTEMPT
+#: (proposal §5: worst case ``(1 + retries) × timeouts.upgrade``); this
+#: overhead merely covers the per-attempt preflight/delivery/archive and
+#: the snapshot restores between attempts, so the safety-net worker join
+#: can never preempt an attempt that is still inside its own budget.
+UPGRADE_PHASE_OVERHEAD = 10 * 60
+
 
 @dataclass(frozen=True)
 class PhaseDef:
@@ -1039,7 +1048,10 @@ def phase_definitions(manifest: Manifest) -> list[PhaseDef]:
                  _PHASE_TIMEOUT_DEFAULTS["snapshot"]),
         PhaseDef("upgrade",
                  f"upgrade (attempts: {1 + manifest.retries})",
-                 timeouts.upgrade),
+                 # safety net only; the poll loop enforces the real
+                 # per-attempt budget (see UPGRADE_PHASE_OVERHEAD)
+                 (1 + manifest.retries) * timeouts.upgrade
+                 + UPGRADE_PHASE_OVERHEAD),
         PhaseDef("snapshot_post_upgrade",
                  "snapshot post-upgrade",
                  _PHASE_TIMEOUT_DEFAULTS["snapshot"]),

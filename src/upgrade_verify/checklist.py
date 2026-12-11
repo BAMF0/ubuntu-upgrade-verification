@@ -210,4 +210,11 @@ class LiveChecklist:
                     print(line, flush=True)
         elif kind == "log":
             print(f"  · {event.get('msg', '')}", flush=True)
+        elif kind == "substep":
+            # Upgrade sub-steps (increment 6): streamed with the same
+            # indent the full render nests them under (see
+            # _substeps_for); only events of a known phase print.
+            if str(event.get("phase")) in self._positions:
+                msg = str(event.get("msg") or event.get("substep") or "")
+                print(f"        - {msg}", flush=True)
         # "run" events: the caller prints the final summary itself.

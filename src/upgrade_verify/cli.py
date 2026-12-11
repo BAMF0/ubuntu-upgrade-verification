@@ -14,13 +14,16 @@ then the project; ``--force`` force-deletes it). Increment 4 implemented
 the real ``run`` — bootstrap, provision, pipeline execution with
 run-state (``state.json``/``events.jsonl``) and the live checklist —
 and ``status``/``status --watch`` rendering a run's checklist from its
-state/events. Increment 5 fills the pipeline through the baseline reboot
+state/events. Increment 5 filled the pipeline through the baseline reboot
 emulation: hooks (all three phases), preconditions (flavour seed, deb822
 sources, packages), baseline (apt update + unattended full-upgrade) and
-reboot emulation. The pipeline still stops cleanly at the first phase
-that is not implemented yet (verdict ``aborted``, exit code 1) until
-increments 6–7 land (snapshot/upgrade/checks/verdict); ``restore`` and
-``compare`` remain stubs exiting ``2``.
+reboot emulation. Increment 6 adds the pre/post-upgrade snapshots and the
+upgrade phase (detached runner + poll loop, per-attempt log archiving,
+retries from the pre-upgrade snapshot, ``no_upgrade`` clean stop). The
+pipeline still stops cleanly at the first phase that is not implemented
+yet (verdict ``aborted``, exit code 1) — the health probe, checks and
+verdict (increment 7); ``restore`` and ``compare`` remain stubs exiting
+``2``.
 """
 
 from __future__ import annotations
@@ -240,14 +243,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
     directory, ``state.json`` and ``events.jsonl`` then track the
     pipeline live. A phase that is not implemented yet stops the run
     cleanly with verdict ``aborted`` (exit 1) — expected at the current
-    stage of implementation.
+    stage of implementation. The upgrade phase's no-op detection ends
+    the run with verdict ``no_upgrade`` and exit code 0 (environmental,
+    not a failure).
     """
-    from . import checklist, lxd, pipeline  # lazy: dry runs stay pylxd-free
-    from . import state as run_state
-
+    # The manifest is loaded and validated BEFORE any LXD/pipeline
+    # import (increment 5 review follow-up): a missing or invalid
+    # manifest must fail fast without importing pylxd at all.
     loaded = _load_manifest(args)
     if loaded is None:
         return EXIT_ERROR
+    from . import checklist, lxd, pipeline  # lazy: dry runs stay pylxd-free
+    from . import state as run_state
+
     try:
         manifest_sha = hashlib.sha256(loaded.path.read_bytes()).hexdigest()
     except OSError as exc:
@@ -377,6 +385,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return EXIT_FAIL
+    if verdict == pipeline.VERDICT_NO_UPGRADE:
+        # User decision (proposal §6): the subject reported there is
+        # nothing to upgrade — environmental, not a failure; exit 0.
+        reason = run_state_dict.get("verdict_reason") \
+            or "the subject reported no new release"
+        print(f"no upgrade available — {reason}", flush=True)
+        print(f"verdict: {verdict}", flush=True)
+        return EXIT_PASS
     print(f"verdict: {verdict}", flush=True)
     return EXIT_PASS
 
