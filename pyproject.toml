@@ -26,7 +26,8 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = ["-m", "not smoke"]
+addopts = ["-m", "not smoke and not smoke_vm"]
 markers = [
     "smoke: end-to-end test against real LXD (needs lxd group membership); run explicitly with -m smoke",
+    "smoke_vm: end-to-end test against real LXD creating a virtual machine (needs /dev/kvm and a VM-capable pool); run explicitly with -m smoke_vm",
 ]

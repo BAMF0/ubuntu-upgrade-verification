@@ -192,14 +192,22 @@ class PhaseContext:
 
 
 def _phase_provision(ctx: PhaseContext) -> None:
-    """Create and start the run's container; read its base codename.
+    """Create and start the run's instance; read its base codename.
 
     The instance gets a unique per-run name (recorded in state.json
-    immediately, before the container exists, so a crash can be traced)
+    immediately, before the instance exists, so a crash can be traced)
     and inherits the project's ``default`` profile — root disk on the
     resolved pool, eth0 on the host bridge (configured at bootstrap).
-    The base codename is read from the container's ``/etc/os-release``
+    The base codename is read from the guest's ``/etc/os-release``
     (authoritative — it also confirms the image alias derivation).
+
+    ``lxd.type: vm`` provisions a virtual machine instead: the create
+    body pins the root disk to the run's pool with
+    :data:`upgrade_verify.lxd.VM_ROOT_SIZE` (plus the fixed VM memory
+    limit, applied by :func:`upgrade_verify.lxd.create_instance`), and
+    first boot waits for the LXD agent and for cloud-init to finish
+    (growpart grows the root partition to the pinned size — an upgrade
+    does not fit on the stock ~2.5 GiB VM disk).
     """
     from . import lxd  # lazy: keep this module importable without pylxd
 
@@ -210,13 +218,29 @@ def _phase_provision(ctx: PhaseContext) -> None:
         "server": ctx.image.server,
         "alias": ctx.image.alias,
     }
-    ctx.update_state(instance=name)
-    ctx.log(f"creating container '{name}' from '{ctx.manifest.image}' "
+    noun = "virtual machine" if ctx.manifest.lxd.type == "vm" \
+        else "container"
+    ctx.update_state(
+        instance=name,
+        instance_type=manifest_module.lxd_instance_type(ctx.manifest))
+    ctx.log(f"creating {noun} '{name}' from '{ctx.manifest.image}' "
             f"on pool '{ctx.pool}'")
-    instance = lxd.create_instance(ctx.client, name, source)
-    ctx.log(f"container '{name}' created — starting")
-    lxd.start_instance(instance)
-    ctx.log(f"container '{name}' is running — reading /etc/os-release")
+    if ctx.manifest.lxd.type == "vm":
+        # The root device must be given explicitly: the VM sizing (root
+        # disk size) is pinned on it, overriding the profile's root.
+        devices = {"root": {"type": "disk", "path": "/", "pool": ctx.pool}}
+        instance = lxd.create_instance(
+            ctx.client, name, source, devices=devices, instance_type="vm")
+    else:
+        instance = lxd.create_instance(ctx.client, name, source)
+    ctx.log(f"{noun} '{name}' created — starting")
+    lxd.start_instance(instance)  # VM-aware: waits for the LXD agent
+    if ctx.manifest.lxd.type == "vm":
+        ctx.log(f"virtual machine '{name}' is running (agent reachable) — "
+                "waiting for cloud-init to finish (first boot grows the "
+                "root disk)")
+        lxd.wait_cloud_init(instance, lxd.CLOUD_INIT_WAIT_TIMEOUT)
+    ctx.log(f"{noun} '{name}' is running — reading /etc/os-release")
     result = lxd.run_command(
         instance,
         ["sh", "-c", '. /etc/os-release && echo "${VERSION_CODENAME}"'],
@@ -225,7 +249,7 @@ def _phase_provision(ctx: PhaseContext) -> None:
     if result.exit_code != 0 or not codename:
         raise PhaseError(
             f"cannot read the base codename from /etc/os-release in "
-            f"container '{name}' (exit code {result.exit_code})"
+            f"{noun} '{name}' (exit code {result.exit_code})"
         )
     # The architecture actually used (host/LXD-determined, recorded in
     # the result's environment metadata + base block).
@@ -888,6 +912,56 @@ def _poll_upgrade_attempt(
         time.sleep(POLL_INTERVAL)
 
 
+def _vm_logs_reachable(ctx: PhaseContext, instance: Any, number: int) -> bool:
+    """Whether a VM's logs can be pulled right now; try to make it so.
+
+    The LXD files API only works on a RUNNING VM with a live agent
+    (unlike a stopped container, which still allows host-side reads) —
+    a VM that died mid-attempt cannot be read as-is. This best-effort
+    gate attempts one bounded restart (stop a half-dead VM first, then
+    start + wait for the agent, both bounded by the agent timeout); a
+    VM that cannot be revived is reported with a clear warning and the
+    caller skips the per-file pulls (the attempt's rc record is still
+    archived — it is written host-side). The restart does not touch
+    the disk: the pre-upgrade snapshot restore that may follow is what
+    reverts state, strictly after this archive.
+    """
+    from . import lxd
+
+    def agent_alive() -> bool:
+        # An exec proves the agent is up, which is exactly what the
+        # files API needs (an agent-dead VM fails exec and files alike).
+        try:
+            return lxd.run_command(instance, ["echo", "ok"]).exit_code == 0
+        except Exception:
+            return False
+
+    if agent_alive():
+        return True
+    ctx.log(f"attempt {number}: the virtual machine is stopped or its "
+            "LXD agent is down — attempting a bounded restart so its "
+            "logs can be pulled")
+    try:
+        try:
+            status = lxd.instance_status(instance)
+        except Exception:
+            status = None
+        if status in ("Running", "Frozen"):
+            # Running-but-agent-dead: power it off before restarting.
+            lxd.stop_instance(instance)
+        lxd.start_instance(instance)  # start + bounded agent wait
+    except Exception as exc:
+        ctx.log(
+            f"attempt {number}: WARNING — could not restart the virtual "
+            f"machine for the log archive ({exc}); its logs cannot be "
+            f"pulled while the VM is down (files API needs a running, "
+            "agent-alive VM) — archiving only the host-side rc record",
+            level="warning",
+        )
+        return False
+    return True
+
+
 def _archive_attempt_logs(
     ctx: PhaseContext, instance: Any, number: int, *, rc_text: str
 ) -> None:
@@ -899,30 +973,35 @@ def _archive_attempt_logs(
     strictly BEFORE the pre-upgrade snapshot restore, which would
     otherwise destroy the attempt's logs. The log files live on the
     root fs, so the LXD files API can pull them even from a stopped
-    container (probe-verified).
+    container (probe-verified); a VM, however, is only readable while
+    running with a live agent — :func:`_vm_logs_reachable` handles that
+    case (bounded restart attempt, else a clear warning).
     """
     from . import lxd, upgrader
 
     prefix = f"attempt-{number}"
     ctx.store.write_log(f"{prefix}/rc", rc_text + "\n")
-    for name in upgrader.ARCHIVED_LOG_NAMES:
-        try:
-            data = lxd.pull_file(
-                instance, f"{upgrader.DIST_UPGRADE_LOG_DIR}/{name}")
-        except Exception as exc:
-            ctx.log(f"attempt {number}: could not pull {name} "
-                    f"(best-effort archive): {exc}")
-            continue
-        if data is not None:
-            ctx.store.write_log(
-                f"{prefix}/{name}", data.decode("utf-8", errors="replace"))
+    pullable = (True if ctx.manifest.lxd.type != "vm"
+                else _vm_logs_reachable(ctx, instance, number))
+    if pullable:
+        for name in upgrader.ARCHIVED_LOG_NAMES:
+            try:
+                data = lxd.pull_file(
+                    instance, f"{upgrader.DIST_UPGRADE_LOG_DIR}/{name}")
+            except Exception as exc:
+                ctx.log(f"attempt {number}: could not pull {name} "
+                        f"(best-effort archive): {exc}")
+                continue
+            if data is not None:
+                ctx.store.write_log(
+                    f"{prefix}/{name}", data.decode("utf-8", errors="replace"))
     # dpkg-progress logs are only reachable via exec (glob), which
-    # needs a running container — best-effort, concatenated per file.
+    # needs a running instance — best-effort, concatenated per file.
     try:
         status = lxd.instance_status(instance)
     except Exception:
         status = None
-    if status == "Running":
+    if status == "Running" and pullable:
         script = ("for f in " + upgrader.DIST_UPGRADE_LOG_DIR +
                   "/dpkg-progress.*.log; do "
                   '[ -f "$f" ] && { echo "=== $f"; cat "$f"; }; done')

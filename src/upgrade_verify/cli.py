@@ -369,7 +369,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return EXIT_ERROR
     try:
         lxd.ensure_project(client, project, pool, bridge)
-        lxd.check_pool_capability(client, pool)
+        lxd.check_pool_capability(
+            client, pool, vm=resolved_manifest.lxd.type == "vm")
     except lxd.LxdError as exc:
         print(f"upgrade-verify: {exc}", file=sys.stderr)
         return EXIT_ERROR
@@ -427,6 +428,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     print(f"  run dir:  {run_dir}")
     origin = f" (from {pool_source})" if pool_source else ""
     print(f"  LXD:      project '{project}', pool '{pool}'{origin}")
+    if resolved_manifest.lxd.type == "vm":
+        print(f"  instance: virtual machine "
+              f"(root disk {lxd.VM_ROOT_SIZE}, memory {lxd.VM_MEMORY})")
     print(f"  image:    {resolved_manifest.image} "
           f"(server {plan.image.server}, alias '{plan.image.alias}')")
     print(flush=True)

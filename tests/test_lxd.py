@@ -265,6 +265,58 @@ class TestProbe:
             lxd.probe_pool(client, "nope", state_path=tmp_path / "state.json")
         assert "storage pool 'nope' does not exist" in str(excinfo.value)
 
+    def test_vm_probe_creates_an_empty_vm_and_caches_under_the_vm_key(
+        self, tmp_path
+    ):
+        client = make_tool_client()
+        state_path = tmp_path / "state.json"
+        result = lxd.probe_pool(client, "workshop", state_path=state_path,
+                                vm=True)
+        assert result.capable is True
+        assert result.cached is False
+        assert "virtual machine" in result.detail
+        body, wait = client.instances.create_calls[0]
+        assert wait is True
+        assert body == {
+            "name": lxd.PROBE_INSTANCE,
+            "type": "virtual-machine",
+            "devices": {"root": {"type": "disk", "path": "/",
+                                  "pool": "workshop"}},
+            "source": {"type": "none"},
+        }
+        state = config.read_state(state_path)
+        assert state["probe_cache"][
+            f"{fake_lxd.SERVER_VERSION}|workshop|vm"]["capable"] is True
+
+    def test_vm_and_container_probes_are_cached_independently(self, tmp_path):
+        client = make_tool_client()
+        state_path = tmp_path / "state.json"
+        lxd.probe_pool(client, "workshop", state_path=state_path, vm=True)
+        lxd.probe_pool(client, "workshop", state_path=state_path)
+        cache = config.read_state(state_path)["probe_cache"]
+        assert sorted(cache) == [
+            f"{fake_lxd.SERVER_VERSION}|workshop",
+            f"{fake_lxd.SERVER_VERSION}|workshop|vm",
+        ]
+        # both scratch instances were cleaned up
+        assert client.instances_map == {}
+
+    def test_vm_capability_preflight_uses_the_vm_cache(self, tmp_path):
+        client = make_tool_client()
+        state_path = tmp_path / "state.json"
+        result = lxd.check_pool_capability(client, "workshop",
+                                           state_path=state_path, vm=True)
+        assert result.capable is True
+        assert config.read_state(state_path)["probe_cache"][
+            f"{fake_lxd.SERVER_VERSION}|workshop|vm"]["capable"] is True
+
+    def test_probe_cache_key_vm_suffix(self):
+        client = make_tool_client()
+        assert lxd.probe_cache_key(client, "workshop") == \
+            f"{fake_lxd.SERVER_VERSION}|workshop"
+        assert lxd.probe_cache_key(client, "workshop", vm=True) == \
+            f"{fake_lxd.SERVER_VERSION}|workshop|vm"
+
 
 # ---------------------------------------------------------------------------
 # Instance lifecycle
@@ -288,6 +340,55 @@ class TestInstanceLifecycle:
             True,
         )]
         assert lxd.instance_status(instance) == "Stopped"
+
+    def test_create_vm_body_pins_type_memory_and_root_size(self):
+        client = make_tool_client()
+        instance = lxd.create_instance(
+            client, "vm1", {"type": "image", "fingerprint": "abc"},
+            devices={"root": {"type": "disk", "path": "/",
+                              "pool": "upgrade-verify"}},
+            instance_type="vm",
+        )
+        body, wait = client.instances.create_calls[0]
+        assert wait is True
+        assert body == {
+            "name": "vm1",
+            "source": {"type": "image", "fingerprint": "abc"},
+            "type": "virtual-machine",
+            "config": {"limits.memory": lxd.VM_MEMORY},
+            "devices": {"root": {"type": "disk", "path": "/",
+                                  "pool": "upgrade-verify",
+                                  "size": lxd.VM_ROOT_SIZE}},
+        }
+        # the created instance reports its type (the wrapper's VM
+        # detection relies on it)
+        assert instance.type == "virtual-machine"
+        assert lxd.VM_ROOT_SIZE == "20GiB"
+        assert lxd.VM_MEMORY == "4GiB"
+
+    def test_create_container_body_has_no_type_or_config_keys(self):
+        """A container manifest must behave byte-identically to the
+        pre-VM tool: no ``type``/``config`` keys sneak into the body."""
+        client = make_tool_client()
+        lxd.create_instance(client, "c1", {"type": "image", "alias": "24.04"})
+        body, _ = client.instances.create_calls[0]
+        assert body == {"name": "c1",
+                        "source": {"type": "image", "alias": "24.04"}}
+        assert "type" not in body and "config" not in body
+
+    def test_create_container_config_passthrough(self):
+        client = make_tool_client()
+        lxd.create_instance(client, "c1", {"type": "image", "alias": "24.04"},
+                            config={"user.x": "y"})
+        body, _ = client.instances.create_calls[0]
+        assert body["config"] == {"user.x": "y"}
+        assert "type" not in body
+
+    def test_unknown_instance_type_is_rejected(self):
+        client = make_tool_client()
+        with pytest.raises(ValueError, match="instance_type"):
+            lxd.create_instance(client, "c1", {"type": "none"},
+                                instance_type="qemu")
 
     def test_start_and_stop_wait(self):
         client = make_tool_client()
@@ -314,6 +415,141 @@ class TestInstanceLifecycle:
 
 
 # ---------------------------------------------------------------------------
+# Virtual machines: agent/cloud-init waits, type-aware start and restore
+# ---------------------------------------------------------------------------
+
+
+class TestVmWaits:
+    def test_start_instance_waits_for_the_agent_on_a_vm(self):
+        instance = fake_lxd.FakeInstance("vm1", instance_type="virtual-machine")
+        lxd.start_instance(instance, agent_timeout=5)
+        assert ("start", 30, True, True) in instance.calls
+        # the agent poll ran (exec ["echo", "ok"]) and succeeded
+        assert instance.execute_calls[0][0] == ("echo", "ok")
+
+    def test_start_instance_does_not_exec_into_a_container(self):
+        instance = fake_lxd.FakeInstance("c1")
+        lxd.start_instance(instance)
+        assert ("start", 30, True, True) in instance.calls
+        assert instance.execute_calls == []
+
+    def test_wait_agent_ready_polls_until_exec_succeeds(self):
+        instance = fake_lxd.FakeInstance(
+            "vm1", instance_type="virtual-machine",
+            exec_results=[fake_lxd.FakeExecResult(1, "", "agent starting")],
+        )
+        lxd.wait_agent_ready(instance, timeout=5, poll=0.0)
+        # first poll failed, second succeeded — both were agent probes
+        assert [call[0] for call in instance.execute_calls] == \
+            [("echo", "ok"), ("echo", "ok")]
+
+    def test_wait_agent_ready_tolerates_exec_errors(self, monkeypatch):
+        instance = fake_lxd.FakeInstance("vm1", instance_type="virtual-machine")
+        original = instance.execute
+        calls = {"n": 0}
+
+        def execute(commands, environment=None, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise fake_lxd.api_error("LXD VM agent is not currently "
+                                         "running")
+            return original(commands, environment, **kwargs)
+
+        monkeypatch.setattr(instance, "execute", execute)
+        lxd.wait_agent_ready(instance, timeout=5, poll=0.0)
+        assert calls["n"] == 2
+
+    def test_wait_agent_ready_times_out_with_a_clear_error(self):
+        instance = fake_lxd.FakeInstance(
+            "vm1", instance_type="virtual-machine", exit_code=1)
+        with pytest.raises(lxd.LxdError) as excinfo:
+            lxd.wait_agent_ready(instance, timeout=0.05, poll=0.01)
+        assert "agent in virtual machine 'vm1'" in str(excinfo.value)
+        assert "did not become reachable" in str(excinfo.value)
+
+    def test_wait_cloud_init_waits_for_status_done(self):
+        instance = fake_lxd.FakeInstance(
+            "vm1", instance_type="virtual-machine",
+            exec_results=[fake_lxd.FakeExecResult(0, "status: running\n"),
+                          fake_lxd.FakeExecResult(0, "status: done\n")],
+        )
+        lxd.wait_cloud_init(instance, timeout=5, poll=0.0)
+        assert len(instance.execute_calls) == 2
+        assert list(instance.execute_calls[0][0]) == ["cloud-init", "status"]
+
+    def test_wait_cloud_init_fails_fast_on_error(self):
+        instance = fake_lxd.FakeInstance(
+            "vm1", instance_type="virtual-machine",
+            exec_results=[fake_lxd.FakeExecResult(0, "status: error\n")],
+        )
+        with pytest.raises(lxd.LxdError) as excinfo:
+            lxd.wait_cloud_init(instance, timeout=5, poll=0.0)
+        assert "cloud-init reported 'status: error'" in str(excinfo.value)
+
+    def test_wait_cloud_init_timeout_names_the_last_status(self):
+        instance = fake_lxd.FakeInstance(
+            "vm1", instance_type="virtual-machine",
+            exec_results=[fake_lxd.FakeExecResult(0, "status: running\n")],
+            exit_code=0, stdout="status: running\n",
+        )
+        with pytest.raises(lxd.LxdError) as excinfo:
+            lxd.wait_cloud_init(instance, timeout=0.05, poll=0.01)
+        assert "did not finish" in str(excinfo.value)
+        assert "running" in str(excinfo.value)
+
+
+class TestRestoreSnapshotVm:
+    def _vm(self, **kwargs) -> fake_lxd.FakeInstance:
+        instance = fake_lxd.FakeInstance(
+            "vm1", instance_type="virtual-machine", **kwargs)
+        instance.snapshot_names = ["pre-upgrade"]
+        return instance
+
+    def test_running_vm_restore_stops_restores_starts_and_waits(self):
+        instance = self._vm(status="Running")
+        lxd.restore_snapshot(instance, "pre-upgrade")
+        actions = [call[0] for call in instance.calls]
+        assert actions == ["state", "stop", "restore", "start"]
+        assert ("restore", "pre-upgrade", True) in instance.calls
+        # the VM came back booted AND agent-alive: the start's agent
+        # wait ran an exec probe that succeeded
+        assert lxd.instance_status(instance) == "Running"
+        assert instance.execute_calls[0][0] == ("echo", "ok")
+
+    def test_stopped_vm_restore_only_restores(self):
+        instance = self._vm(status="Stopped")
+        lxd.restore_snapshot(instance, "pre-upgrade")
+        actions = [call[0] for call in instance.calls]
+        assert actions == ["state", "restore"]
+        assert lxd.instance_status(instance) == "Stopped"
+        assert instance.execute_calls == []
+
+    def test_failed_vm_restore_restarts_and_wraps_the_error(self):
+        instance = self._vm(status="Running", restore_errors=[
+            'Snapshot "pre-upgrade" cannot be restored due to '
+            "subsequent snapshot(s). Set zfs.remove_snapshots to override"
+        ])
+        with pytest.raises(lxd.LxdError) as excinfo:
+            lxd.restore_snapshot(instance, "pre-upgrade")
+        message = str(excinfo.value)
+        assert "cannot restore snapshot 'pre-upgrade' on virtual machine " \
+            "'vm1'" in message
+        assert "cannot be restored due to subsequent snapshot" in message
+        # the pre-restore state was preserved: the stopped-for-restore VM
+        # was started again (best effort) even though the restore failed
+        actions = [call[0] for call in instance.calls]
+        assert actions == ["state", "stop", "start"]
+        assert lxd.instance_status(instance) == "Running"
+
+    def test_container_restore_stays_passthrough(self):
+        instance = fake_lxd.FakeInstance("c1", status="Running")
+        instance.snapshot_names = ["pre-upgrade"]
+        lxd.restore_snapshot(instance, "pre-upgrade")
+        assert [call[0] for call in instance.calls] == ["restore"]
+        assert instance.execute_calls == []
+
+
+# ---------------------------------------------------------------------------
 # Snapshots
 # ---------------------------------------------------------------------------
 
@@ -324,6 +560,35 @@ class TestSnapshots:
         lxd.create_snapshot(instance, lxd.SNAPSHOT_PRE_UPGRADE)
         assert instance.snapshot_names == [lxd.SNAPSHOT_PRE_UPGRADE]
         assert ("snapshot-create", "pre-upgrade", False, True) in instance.calls
+
+    def test_vm_snapshot_flushes_the_guest_first(self):
+        """A running VM's snapshot only captures the host-side disk —
+        guest page-cache writes must be flushed (sync) into it first,
+        or a restore resurrects files with empty/stale bodies."""
+        instance = fake_lxd.FakeInstance(
+            "vm1", instance_type="virtual-machine")
+        lxd.create_snapshot(instance, "pre-upgrade")
+        assert instance.execute_calls[0][0] == ("sync",)
+        assert ("snapshot-create", "pre-upgrade", False, True) \
+            in instance.calls
+
+    def test_vm_snapshot_proceeds_when_sync_cannot_run(self):
+        """The stopped, agent-less scratch VM of the capability probe
+        cannot be exec'd into — the snapshot must still happen."""
+        instance = fake_lxd.FakeInstance(
+            "vm1", instance_type="virtual-machine", exit_code=1)
+
+        def broken_execute(commands, environment=None, **kwargs):
+            raise fake_lxd.api_error("LXD VM agent is not currently running")
+
+        instance.execute = broken_execute
+        lxd.create_snapshot(instance, "pre-upgrade")
+        assert instance.snapshot_names == ["pre-upgrade"]
+
+    def test_container_snapshot_never_execs_into_the_instance(self):
+        instance = fake_lxd.FakeInstance("c1")
+        lxd.create_snapshot(instance, "pre-upgrade")
+        assert instance.execute_calls == []
 
     def test_list_snapshot_names_demangles_pylxd_warts(self):
         instance = fake_lxd.FakeInstance("c1")

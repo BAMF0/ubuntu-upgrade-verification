@@ -18,6 +18,18 @@ empirically verified) are contained here:
 * ``Instance`` has no ``push_file``; file push is ``files.put``;
 * ``instance.delete()`` fails on a running instance —
   :func:`delete_instance` stops first;
+* a virtual machine's LXD agent needs ~10–15 s after the start
+  operation before exec/files calls work ("LXD VM agent is not
+  currently running") — :func:`start_instance` absorbs the wait so
+  callers can interact immediately; the files API additionally only
+  works on a *running* VM (a stopped VM has no host-side rootfs to
+  read, unlike a stopped container);
+* a stateless snapshot of a RUNNING VM captures the HOST-side disk
+  only: guest writes still in the guest's page cache are missing from
+  it — :func:`create_snapshot` flushes the guest (``sync``) first;
+* restoring a snapshot on a RUNNING VM leaves it Running-but-agent-
+  dead — :func:`restore_snapshot` stops first and brings the VM back
+  afterwards, preserving the pre-restore state;
 * restoring a snapshot on a copy-on-write pool (zfs) is refused while
   newer snapshots of the same instance exist — the only server-side
   override is the host-shared pool config ``zfs.remove_snapshots``,
@@ -37,6 +49,8 @@ pylxd ``Client`` is constructed.
 from __future__ import annotations
 
 import datetime
+import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -49,6 +63,21 @@ from . import config
 #: Snapshot names retained per run (proposal §4); taken by increment 6.
 SNAPSHOT_PRE_UPGRADE = "pre-upgrade"
 SNAPSHOT_POST_UPGRADE = "post-upgrade"
+
+#: Fixed sizing a VM needs to survive a release upgrade (stock VM
+#: images ship a ~2.5 GiB root disk and under 1 GiB of RAM — both
+#: unusable for an upgrade). Not manifest-configurable in v1.
+VM_ROOT_SIZE = "20GiB"
+VM_MEMORY = "4GiB"
+
+#: How long to wait for the LXD agent to answer exec after a VM start
+#: (probe-verified ~12.6 s on this host; generous headroom for a slow
+#: boot — a VM whose agent never comes up fails clearly instead).
+AGENT_WAIT_TIMEOUT = 300.0
+
+#: How long to wait for a first boot's cloud-init to finish (growpart
+#: grows the root partition to the device size — probe-verified ~60 s).
+CLOUD_INIT_WAIT_TIMEOUT = 600.0
 
 #: Scratch resources used by the capability probe (project-scoped and
 #: self-deleting; an empty instance needs no image download).
@@ -257,9 +286,13 @@ def pool_driver(client: Any, pool: str) -> str:
         raise LxdError(f"cannot read storage pool '{pool}': {exc}") from exc
 
 
-def probe_cache_key(client: Any, pool: str) -> str:
-    """Cache key: per (LXD server version, pool)."""
-    return f"{server_version(client)}|{pool}"
+def probe_cache_key(client: Any, pool: str, *, vm: bool = False) -> str:
+    """Cache key: per (LXD server version, pool); ``|vm`` for the VM
+    variant of the probe (a VM-capable pool is probed separately from
+    the container capability — the same pool can pass one and fail the
+    other)."""
+    key = f"{server_version(client)}|{pool}"
+    return f"{key}|vm" if vm else key
 
 
 def _available_pools(client: Any) -> str:
@@ -289,20 +322,23 @@ def remediation_message(client: Any, result: ProbeResult) -> str:
     return "\n".join(lines)
 
 
-def _run_probe(client: Any, pool: str, driver: str) -> ProbeResult:
+def _run_probe(client: Any, pool: str, driver: str, *, vm: bool = False
+               ) -> ProbeResult:
     """Empirically snapshot+restore a scratch instance on ``pool``.
 
     A tiny *empty* instance (``source: {"type": "none"}`` — no image
-    download) with an explicit root disk on ``pool``; snapshot it, check
-    the snapshot is listed, restore it, then delete it. Any failure or
-    error — including failing to clean up the scratch instance — makes
-    the pool incapable.
+    download, sub-second even as a VM) with an explicit root disk on
+    ``pool``; snapshot it, check the snapshot is listed, restore it,
+    then delete it. Any failure or error — including failing to clean
+    up the scratch instance — makes the pool incapable.
     """
     body = {
         "name": PROBE_INSTANCE,
         "devices": {"root": {"type": "disk", "path": "/", "pool": pool}},
         "source": {"type": "none"},
     }
+    if vm:
+        body["type"] = "virtual-machine"
     instance = None
     error: str | None = None
     try:
@@ -323,10 +359,11 @@ def _run_probe(client: Any, pool: str, driver: str) -> ProbeResult:
             error = f"{error}; {cleanup}" if error else cleanup
     if error:
         return ProbeResult(pool=pool, driver=driver, capable=False, detail=error)
+    what = "virtual machine" if vm else "container"
     return ProbeResult(
         pool=pool, driver=driver, capable=True,
-        detail=f"snapshot+restore of scratch instance '{PROBE_INSTANCE}' "
-        "succeeded",
+        detail=f"snapshot+restore of scratch {what} "
+        f"'{PROBE_INSTANCE}' succeeded",
     )
 
 
@@ -336,13 +373,16 @@ def probe_pool(
     *,
     state_path: str | Path | None = None,
     force: bool = False,
+    vm: bool = False,
 ) -> ProbeResult:
     """Probe snapshot capability, cached per (LXD version, pool).
 
-    The result is persisted in the tool state file so later runs reuse it
-    (proposal §3.4). ``force`` re-probes despite a cached entry. A probe
-    failure is returned, not raised — :func:`check_pool_capability` turns
-    it into the fail-clearly error.
+    ``vm`` probes the *virtual-machine* capability instead (empty VM
+    scratch instance; cached under the ``|vm`` key). The result is
+    persisted in the tool state file so later runs reuse it
+    (proposal §3.4). ``force`` re-probes despite a cached entry. A
+    probe failure is returned, not raised —
+    :func:`check_pool_capability` turns it into the fail-clearly error.
     """
     driver = pool_driver(client, pool)
     path = Path(state_path) if state_path is not None else config.state_file()
@@ -351,7 +391,7 @@ def probe_pool(
     except config.StateError as exc:
         raise LxdError(f"cannot read the probe cache: {exc}") from exc
     cache = state.setdefault("probe_cache", {})
-    key = probe_cache_key(client, pool)
+    key = probe_cache_key(client, pool, vm=vm)
     entry = cache.get(key) if not force else None
     if isinstance(entry, dict) and isinstance(entry.get("capable"), bool):
         return ProbeResult(
@@ -364,7 +404,7 @@ def probe_pool(
             ),
             cached=True,
         )
-    result = _run_probe(client, pool, driver)
+    result = _run_probe(client, pool, driver, vm=vm)
     cache[key] = {
         "capable": result.capable,
         "driver": driver,
@@ -386,14 +426,16 @@ def check_pool_capability(
     pool: str,
     *,
     state_path: str | Path | None = None,
+    vm: bool = False,
 ) -> ProbeResult:
     """Per-run preflight: cached probe + fail clearly when incapable.
 
-    Returns the (capable) :class:`ProbeResult`; raises :class:`LxdError`
-    with the remediation message (proposal §3.3) when the pool cannot
-    snapshot/restore.
+    Returns the (capable) :class:`ProbeResult`; raises
+    :class:`LxdError` with the remediation message (proposal §3.3)
+    when the pool cannot snapshot/restore. ``vm`` checks the
+    virtual-machine capability (VM runs) instead of the container one.
     """
-    result = probe_pool(client, pool, state_path=state_path)
+    result = probe_pool(client, pool, state_path=state_path, vm=vm)
     if not result.capable:
         raise LxdError(remediation_message(client, result))
     return result
@@ -428,6 +470,12 @@ def get_instance(client: Any, name: str) -> Any:
         raise LxdError(f"cannot fetch instance '{name}': {exc}") from exc
 
 
+def _is_vm(instance: Any) -> bool:
+    """Whether ``instance`` is a virtual machine (pylxd exposes the
+    API's ``type``: ``"virtual-machine"``/``"container"``)."""
+    return getattr(instance, "type", "container") == "virtual-machine"
+
+
 def create_instance(
     client: Any,
     name: str,
@@ -435,20 +483,130 @@ def create_instance(
     *,
     devices: dict[str, Any] | None = None,
     wait: bool = True,
+    instance_type: str = "container",
+    config: dict[str, str] | None = None,
 ) -> Any:
     """Create — but do not start — an instance; returns it STOPPED.
 
     (pylxd wart: ``instances.create(wait=True)`` does not start the
     instance; call :func:`start_instance`.)
+
+    ``instance_type="vm"`` creates a virtual machine: the body gets
+    LXD's ``virtual-machine`` type and the fixed VM sizing
+    (:data:`VM_MEMORY` as ``limits.memory``; :data:`VM_ROOT_SIZE`
+    pinned on the root disk device, which must then be supplied via
+    ``devices`` with its ``pool`` — stock VM images are too small to
+    survive a release upgrade). A container body is left byte-identical
+    to the pre-VM tool: ``type``/``config`` keys are only added when
+    asked for.
     """
+    if instance_type not in ("container", "vm"):
+        raise ValueError(
+            f"instance_type must be 'container' or 'vm', got "
+            f"{instance_type!r}"
+        )
     body: dict[str, Any] = {"name": name, "source": source}
+    if instance_type == "vm":
+        body["type"] = "virtual-machine"
+        body["config"] = {"limits.memory": VM_MEMORY, **(config or {})}
+        root = dict((devices or {}).get("root") or {})
+        root.setdefault("type", "disk")
+        root.setdefault("path", "/")
+        root["size"] = VM_ROOT_SIZE
+        devices = {**(devices or {}), "root": root}
+    elif config:
+        body["config"] = dict(config)
     if devices is not None:
         body["devices"] = devices
     return client.instances.create(body, wait=wait)
 
 
-def start_instance(instance: Any) -> None:
+def wait_agent_ready(instance: Any, timeout: float, poll: float = 2.0) -> None:
+    """Wait until a VM's LXD agent answers exec (there is no API for
+    this — the only signal is that ``execute(["echo", "ok"])`` starts
+    succeeding, probe-verified ~12.6 s after a start).
+
+    Raises :class:`LxdError` when the agent has not answered by
+    ``timeout`` seconds; exec errors while the VM is still booting are
+    tolerated (they ARE the not-ready signal).
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            result = run_command(instance, ["echo", "ok"])
+        except Exception:
+            result = None
+        if result is not None and result.exit_code == 0:
+            return
+        if time.monotonic() >= deadline:
+            raise LxdError(
+                f"the LXD agent in virtual machine '{instance.name}' did "
+                f"not become reachable within {int(timeout)}s (last exec "
+                "attempt failed) — the VM may be broken or still booting"
+            )
+        time.sleep(poll)
+
+
+def _cloud_init_status(instance: Any) -> str | None:
+    """The guest's cloud-init status line (``status: done|running|…``),
+    or ``None`` when it cannot be read yet.
+
+    The EXIT CODE cannot be used: this host's cloud-init exits 0 even
+    while ``status: running`` (probe-verified) — the value must be
+    parsed from stdout.
+    """
+    try:
+        result = run_command(instance, ["cloud-init", "status"])
+    except Exception:
+        return None
+    match = re.search(r"^status:\s*(\S+)", result.stdout, flags=re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def wait_cloud_init(instance: Any, timeout: float, poll: float = 2.0) -> None:
+    """Wait until a VM's first-boot cloud-init has finished.
+
+    First boot runs growpart, which grows the root partition to the
+    root device's pinned :data:`VM_ROOT_SIZE` (~60 s observed) — the
+    upgrade needs that space, so provisioning waits. ``status: error``
+    fails immediately (a broken cloud-init will not heal by waiting);
+    anything else polls until ``timeout``.
+    """
+    deadline = time.monotonic() + timeout
+    observed: str | None = None
+    while True:
+        observed = _cloud_init_status(instance)
+        if observed == "done":
+            return
+        if observed == "error":
+            raise LxdError(
+                f"cloud-init reported 'status: error' in virtual machine "
+                f"'{instance.name}' — the first boot did not complete "
+                "cleanly (root disk growing may not have happened)"
+            )
+        if time.monotonic() >= deadline:
+            raise LxdError(
+                f"cloud-init in virtual machine '{instance.name}' did not "
+                f"finish within {int(timeout)}s (last observed status: "
+                f"{observed or 'unreachable'})"
+            )
+        time.sleep(poll)
+
+
+def start_instance(instance: Any, *, agent_timeout: float = AGENT_WAIT_TIMEOUT
+                  ) -> None:
+    """Start an instance and wait until the tool can actually use it.
+
+    A VM's agent only starts answering exec/files calls ~10–15 s after
+    the start operation completes (every caller in this tool interacts
+    with the instance immediately after a start — the reboot emulation's
+    ``/run`` check, the post-restore subject launch —), so the wait is
+    absorbed here and callers stay type-agnostic. Containers need no
+    wait: exec works the moment the start returns.
+    """
     instance.start(wait=True)
+    if _is_vm(instance):
+        wait_agent_ready(instance, agent_timeout)
 
 
 def stop_instance(instance: Any) -> None:
@@ -468,12 +626,40 @@ def delete_instance(instance: Any) -> None:
 
 
 def create_snapshot(instance: Any, name: str, *, wait: bool = True) -> None:
-    """Create a stateless snapshot (proposal §4)."""
+    """Create a stateless snapshot (proposal §4) — VM-aware.
+
+    A VM snapshot captures the *host-side* disk state: guest writes
+    still sitting in the guest's page cache are not in it
+    (probe-verified — a file written seconds before the snapshot
+    restored with an empty/stale body, which exec reports as "exec
+    format error"). A running VM is therefore flushed first: the
+    guest's ``sync`` issues virtio FLUSH requests, which QEMU turns
+    into host-side fsyncs, so the snapshot contains everything the
+    guest has written. Best-effort — a sync that cannot run (e.g. the
+    empty stopped scratch VM of the capability probe) proceeds without
+    it. Containers need no flush: their writes land on the host
+    filesystem directly.
+    """
+    if _is_vm(instance):
+        try:
+            run_command(instance, ["sync"])
+        except Exception:
+            pass  # agent down / VM stopped: snapshot anyway
     instance.snapshots.create(name, stateful=False, wait=wait)
 
 
 def restore_snapshot(instance: Any, name: str, *, wait: bool = True) -> None:
-    """Restore a snapshot (proposal §4).
+    """Restore a snapshot (proposal §4), type-aware.
+
+    A container restore is passed straight through: LXD keeps a running
+    container Running (internally restarting it, which wipes ``/run``).
+    Restoring a RUNNING VM, however, "succeeds" but leaves the guest
+    Running-but-agent-dead (probe-verified) — so for VMs the restore
+    is wrapped in the recoverable recipe **stop → restore → start →
+    agent-wait**, preserving the pre-restore state: a running VM comes
+    back booted and agent-alive, a stopped VM is only restored. Callers
+    (the retry path, the ``restore`` verb, the capability probe) need
+    no type branching.
 
     The raw LXD failure is wrapped in :class:`LxdError` — notably the
     copy-on-write pools' refusal to roll back past a newer snapshot
@@ -482,13 +668,42 @@ def restore_snapshot(instance: Any, name: str, *, wait: bool = True) -> None:
     override is the host-shared pool config ``zfs.remove_snapshots``,
     which the tool never touches).
     """
+    if not _is_vm(instance):
+        try:
+            instance.restore_snapshot(name, wait=wait)
+        except pylxd_exceptions.LXDAPIException as exc:
+            raise LxdError(
+                f"cannot restore snapshot '{name}' on instance "
+                f"'{instance.name}': {exc}"
+            ) from exc
+        return
+
+    # VM recipe: restore on the stopped VM (a clean stop also flushes
+    # the guest's page cache first), then bring back what was running.
+    was_running = False
+    try:
+        was_running = instance_status(instance) == "Running"
+    except Exception as exc:
+        raise LxdError(
+            f"cannot read the state of virtual machine '{instance.name}' "
+            f"before restoring snapshot '{name}': {exc}"
+        ) from exc
+    if was_running:
+        stop_instance(instance)
     try:
         instance.restore_snapshot(name, wait=wait)
     except pylxd_exceptions.LXDAPIException as exc:
+        if was_running:  # best effort: leave the VM as it was found
+            try:
+                start_instance(instance)
+            except Exception:
+                pass
         raise LxdError(
-            f"cannot restore snapshot '{name}' on instance "
+            f"cannot restore snapshot '{name}' on virtual machine "
             f"'{instance.name}': {exc}"
         ) from exc
+    if was_running:
+        start_instance(instance)  # start + agent-wait (VM-aware)
 
 
 def delete_snapshot(instance: Any, name: str, *, wait: bool = True) -> None:

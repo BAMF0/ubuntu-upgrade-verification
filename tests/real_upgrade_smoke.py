@@ -13,6 +13,7 @@ Usage:
     .venv/bin/python tests/real_upgrade_smoke.py [--dir DIR]
                                                  [--pool POOL]
                                                  [--image IMAGE]
+                                                 [--vm]
                                                  [--timeout SECONDS]
                                                  [--keep]
 
@@ -64,6 +65,10 @@ def main() -> int:
                         help="source image (default: ubuntu:24.04)")
     parser.add_argument("--kind", default="lts", choices=["lts", "devel"],
                         help="upgrade kind (default: lts)")
+    parser.add_argument("--vm", action="store_true",
+                        help="run inside a LXD virtual machine instead of a "
+                             "container (lxd.type: vm; needs /dev/kvm and a "
+                             "VM-capable pool)")
     parser.add_argument("--retries", type=int, default=0,
                         help="upgrade retries (default: 0)")
     parser.add_argument("--timeout", type=int, default=4 * 3600,
@@ -78,8 +83,10 @@ def main() -> int:
         Path(f"/tmp/opencode/uv-real-{uuid.uuid4().hex[:8]}")
     testing_dir.mkdir(parents=True, exist_ok=True)
     (testing_dir / "upgrade-test.yaml").write_text(
-        f"lxd:\n  project: {project}\n"
-        f'image: "{args.image}"\n'
+        f"lxd:\n"
+        f"  project: {project}\n"
+        + ("  type: vm\n" if args.vm else "")
+        + f'image: "{args.image}"\n'
         "upgrade:\n"
         f"  kind: {args.kind}\n"
         "  upgrader: published\n"
@@ -87,7 +94,8 @@ def main() -> int:
         encoding="utf-8",
     )
     print(f"real-upgrade smoke: project {project}, image {args.image}, "
-          f"kind {args.kind}")
+          f"kind {args.kind}, "
+          f"{'virtual machine' if args.vm else 'container'}")
     print(f"testing directory: {testing_dir}")
     print("this runs a REAL release upgrade and can take an hour or more")
     print()

@@ -154,7 +154,7 @@ class TestUnknownKeys:
     @pytest.mark.parametrize(
         "section, valid",
         [
-            ("lxd", "project"),
+            ("lxd", "project, type"),
             ("sources", "components, mirror, pockets, ppas, proxy, replace"),
             ("packages", "hold, install, remove"),
             ("checks", "enabled"),
@@ -202,6 +202,55 @@ class TestUnknownKeys:
             "flavor, hooks, image, lxd, packages, retries, sources, "
             "timeouts, upgrade)",
         }
+
+
+class TestInstanceType:
+    """``lxd.type: container | vm`` (default container, opt-in VM)."""
+
+    def test_absent_defaults_to_container(self, tmp_path):
+        m = load_text(tmp_path, MINIMAL_MANIFEST_YAML).manifest
+        assert m.lxd.type == "container"
+
+    def test_vm_loads(self, tmp_path):
+        loaded = load_text(tmp_path,
+                           MINIMAL_MANIFEST_YAML + "lxd:\n  type: vm\n")
+        assert loaded.manifest.lxd.type == "vm"
+
+    def test_invalid_value_is_a_path_precise_error(self, tmp_path):
+        errors = load_invalid(tmp_path,
+                              MINIMAL_MANIFEST_YAML + "lxd:\n  type: qemu\n")
+        assert messages(errors) == [
+            "lxd.type: 'qemu' is invalid (valid: container, vm)"
+        ]
+
+    def test_plan_maps_vm_to_the_lxd_term(self, tmp_path):
+        loaded = load_text(tmp_path, MINIMAL_MANIFEST_YAML + "lxd:\n  type: vm\n")
+        plan = mf.resolve_plan(loaded)
+        assert plan.instance_type == "virtual-machine"
+        assert plan.manifest.lxd.type == "vm"
+
+    def test_plan_maps_the_default_to_container(self, tmp_path):
+        loaded = load_text(tmp_path, MINIMAL_MANIFEST_YAML)
+        assert mf.resolve_plan(loaded).instance_type == "container"
+
+    def test_dry_run_prints_the_instance_type(self, tmp_path):
+        loaded = load_text(tmp_path, MINIMAL_MANIFEST_YAML + "lxd:\n  type: vm\n")
+        text = mf.format_plan(mf.resolve_plan(loaded))
+        assert "instance type: virtual-machine" in text
+        # the container default is printed too (it is part of the plan)
+        default = mf.format_plan(mf.resolve_plan(
+            load_text(tmp_path, MINIMAL_MANIFEST_YAML)))
+        assert "instance type: container" in default
+
+    def test_provision_phase_title_names_the_virtual_machine(self, tmp_path):
+        loaded = load_text(tmp_path, MINIMAL_MANIFEST_YAML + "lxd:\n  type: vm\n")
+        phases = mf.resolve_plan(loaded).phases
+        assert phases[0] == "provision virtual machine (image: ubuntu:24.04)"
+
+    def test_container_phase_title_is_unchanged(self, tmp_path):
+        loaded = load_text(tmp_path, MINIMAL_MANIFEST_YAML)
+        assert mf.resolve_plan(loaded).phases[0] == \
+            "provision container (image: ubuntu:24.04)"
 
 
 class TestHookPhases:

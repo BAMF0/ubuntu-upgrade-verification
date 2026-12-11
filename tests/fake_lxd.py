@@ -124,6 +124,7 @@ class FakeInstance:
         client: "FakeClient | None" = None,
         *,
         status: str = "Stopped",
+        instance_type: str = "container",
         fail_snapshot: bool = False,
         exit_code: int = 0,
         stdout: str = "",
@@ -136,6 +137,9 @@ class FakeInstance:
         self.client = client
         self.calls: list[tuple[Any, ...]] = []
         self._status = status
+        #: Mirrors the API's ``instance.type`` ("container"/
+        #: "virtual-machine") — the wrapper's type detection reads it.
+        self.type = instance_type
         self.fail_snapshot = fail_snapshot
         self.exit_code = exit_code
         self.stdout = stdout
@@ -211,8 +215,10 @@ class FakeInstanceManager:
         # FakeClient.create_instance_kwargs lets tests configure the
         # exec behaviour of instances created through the manager (e.g.
         # the provision phase's /etc/os-release read).
-        instance = FakeInstance(config["name"], self.client,
-                                **self.client.create_instance_kwargs)
+        kwargs = dict(self.client.create_instance_kwargs)
+        if config.get("type"):
+            kwargs["instance_type"] = config["type"]
+        instance = FakeInstance(config["name"], self.client, **kwargs)
         self.client.instances_map[config["name"]] = instance
         self.created.append(instance)
         return instance

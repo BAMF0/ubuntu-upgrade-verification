@@ -41,6 +41,7 @@ until it is fully valid. CLI flags override fields where noted.
 ```yaml
 lxd:
   project: upgrade-verifications   # optional; default "upgrade-verifications"
+  type: container                  # container (default) | vm — see VM mode
 image: "ubuntu:24.04"              # required
 upgrade:                          # required
   kind: lts                       # lts | devel (see rules below)
@@ -117,6 +118,10 @@ rejected at manifest load — see the `upgrade` field below).
   to (default `upgrade-verifications`). There is no `lxd.storage`/`lxd.pool`
   field on purpose: the storage pool is *tool* configuration, resolved per
   host (see [Configuration](#configuration)).
+- **`lxd.type`** — `container` (the default; a manifest without the
+  field behaves exactly like the historical tool) or `vm` — provision
+  a LXD virtual machine instead of a container (see
+  [VM mode](#vm-mode-lxdtype-vm)).
 - **`image`** — `[remote:]alias`. The remote must be `ubuntu` or
   `ubuntu-daily` or a full simplestreams URL
   (`https://cloud-images.ubuntu.com/releases/:24.04`); a bare alias
@@ -395,7 +400,10 @@ Semantics and guard rails:
   finished;
 - restoring a *running* container keeps it Running, but LXD restarts
   it with the restore — `/run` (tmpfs) is wiped (the tool prints a
-  note).
+  note);
+- in VM mode the tool additionally stops the VM before the restore and
+  boots it again afterwards (a running VM comes back booted and
+  agent-alive — see [VM mode](#vm-mode-lxdtype-vm)).
 
 One pool-shaped caveat: **copy-on-write pools (zfs) cannot roll back
 past a newer snapshot.** Restoring `pre` while `post` exists is refused
@@ -537,8 +545,9 @@ denylist): at bootstrap the tool creates a tiny scratch instance on the
 pool (an *empty* instance — no image download), snapshots it, restores
 it and deletes it. The result is cached per (LXD version, pool) in
 `~/.config/upgrade-verify/state.json` and re-checked from the cache
-before every run. When the probe fails, the tool fails clearly with an
-actionable remediation, e.g.:
+before every run; VM runs probe with an empty *virtual machine* and
+cache under a separate `|vm` key. When the probe fails, the tool fails
+clearly with an actionable remediation, e.g.:
 
 ```
 upgrade-verify: storage pool 'default' (driver 'dir') cannot
@@ -548,6 +557,61 @@ Fix: point the tool at a snapshot-capable pool, e.g.
 or persist it:  echo 'pool = "workshop"' >> ~/.config/upgrade-verify/config.toml
 Available pools: default(dir), workshop(zfs)
 ```
+
+## VM mode (`lxd.type: vm`)
+
+By default the tool verifies inside an LXC **container**. Setting
+`lxd.type: vm` in the manifest provisions a LXD **virtual machine**
+instead — a real Ubuntu boot (kernel, initramfs, systemd, cloud-init)
+that exercises the boot path a container cannot:
+
+```yaml
+lxd:
+  project: upgrade-verifications
+  type: vm
+image: "ubuntu:24.04"
+upgrade:
+  kind: lts
+  upgrader: published
+```
+
+Everything else in the manifest works identically (hooks, sources,
+checks, retries); the differences are in provisioning, restores and
+log collection:
+
+- **Host requirements**: `/dev/kvm` must be present, and the resolved
+  pool must support snapshots *of VM volumes* — the bootstrap
+  capability probe runs a dedicated empty-VM scratch instance and
+  caches its result under a separate `|vm` key in the tool state.
+- **Fixed sizing, not manifest-configurable in v1**: the VM is created
+  with a **20 GiB root disk** (pinned on the root device) and **4 GiB
+  of memory**. Stock VM images ship a ~2.5 GiB root disk and under
+  1 GiB of RAM — far too small for a release upgrade. Provisioning
+  waits for the LXD agent (~10–15 s after every VM start; exec and
+  the files API do not work before it) and for first-boot cloud-init
+  to finish, whose growpart grows the root partition to the pinned
+  size.
+- **Restores stop the VM.** Restoring a snapshot on a *running* VM
+  "succeeds" but leaves the guest Running-but-agent-dead, so the tool
+  always stops the VM first, restores, then starts it again and waits
+  for the agent — a running VM comes back booted and agent-alive, a
+  stopped VM is only restored. This applies to upgrade retries and
+  the `restore` verb alike; callers never branch on the type.
+- **Logs of a dead VM are best-effort.** The LXD files API only works
+  on a *running, agent-alive* VM — unlike a stopped container, whose
+  rootfs the host can still read. When an attempt's logs must be
+  archived from a stopped or hung VM, the tool attempts one bounded
+  restart and then pulls them; a VM that cannot be revived yields a
+  clear warning instead (the attempt's `rc` record is still archived —
+  it is written host-side).
+- **Pool sizing**: a VM is sparse but large — the 20 GiB root disk, a
+  ~600 MiB cached qcow2 image (downloaded once, then reused), and
+  real upgrade payloads of several GiB. Give the pool headroom for
+  at least run + snapshots; run VMs that are kept for inspection
+  accumulate on the pool until `clean` removes them.
+- The reboot emulation stays a stop/start in v1 — the tool never
+  issues a real `systemctl reboot` inside the guest (a VM could take
+  one; that variant is a possible follow-up).
 
 ## Limitations
 
@@ -559,7 +623,9 @@ green result:
   emulation (which does clear `/run`, satisfying the upgrader's
   reboot-required guard, but exercises none of the boot path). A
   kernel or boot-time regression invisible to userspace checks will
-  not be caught.
+  not be caught. VM mode ([`lxd.type: vm`](#vm-mode-lxdtype-vm))
+  removes exactly this limitation — its "reboot" is still a
+  stop/start, though, not a guest-initiated one.
 - **Interactive UX is not covered.** v1 runs only
   `DistUpgradeViewNonInteractive`: every confirmation is auto-answered
   yes, conffile prompts are auto-answered "no", and no TTY interaction
@@ -597,6 +663,7 @@ green result:
 ```
 .venv/bin/pytest -q            # unit tests (no LXD; smoke deselected)
 .venv/bin/pytest -m smoke -q   # real-LXD smoke tests (needs lxd group)
+.venv/bin/pytest -m smoke_vm -q  # the VM smoke: real LXD + /dev/kvm
 ```
 
 Unit tests are hermetic — the LXD wrapper is tested against a fake pylxd
@@ -630,10 +697,17 @@ a separate opt-in script, not part of the smoke suite:
 
 ```
 .venv/bin/python tests/real_upgrade_smoke.py   # real do-release-upgrade
+.venv/bin/python tests/real_upgrade_smoke.py --vm   # … inside a real VM
 ```
 
 All smoke tests are self-cleaning even on failure and leave the host
-exactly as found.
+exactly as found. The `smoke_vm`-marked test is opt-in like the
+container smokes but additionally provisions a real virtual machine on
+the dedicated `upgrade-verify` pool (never `workshop` or `default`):
+it drives the stub upgrader through a forced per-attempt timeout and a
+retry whose pre-upgrade snapshot restore brings the VM back booted and
+agent-alive, and verifies the 20 GiB root disk, the `|vm` probe cache
+entry and the restored state inside the guest.
 
 ## Configuration
 

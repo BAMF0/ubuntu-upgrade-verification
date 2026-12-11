@@ -44,6 +44,21 @@ VALID_UPGRADERS = ("published", "proposed", "local")
 VALID_KINDS = ("lts", "devel")
 HOOK_PHASES = ("after_provision", "after_baseline", "after_upgrade")
 
+#: Manifest vocabulary for ``lxd.type`` (the default is the container
+#: mode the tool was built around; ``vm`` is opt-in).
+VALID_INSTANCE_TYPES = ("container", "vm")
+#: ``lxd.type`` → the LXD instance type used in the create body and
+#: reported by the API (``instance.type``).
+INSTANCE_TYPES: dict[str, str] = {
+    "container": "container",
+    "vm": "virtual-machine",
+}
+
+
+def lxd_instance_type(manifest: Manifest) -> str:
+    """The manifest's instance type mapped to its LXD term."""
+    return INSTANCE_TYPES[manifest.lxd.type]
+
 #: The fixed verification-check ids (spec "Verification PASS requires…",
 #: implemented by :mod:`upgrade_verify.checks`). ``checks.enabled``
 #: accepts ``"all"`` or a subset of these ids.
@@ -121,6 +136,9 @@ class DistUpgradeCfgError(Exception):
 @dataclass
 class LxdBlock:
     project: str = DEFAULT_PROJECT
+    #: ``container`` (the default, byte-identical to a pre-VM manifest)
+    #: or ``vm`` (a LXD virtual machine).
+    type: str = "container"
 
 
 @dataclass
@@ -679,11 +697,19 @@ def _validate_document(
                         hints={"frontend": _FRONTEND_HINT})
 
     # -- lxd ---------------------------------------------------------------
-    lxd_doc = _section(doc, "lxd", errors, {"project"},
+    lxd_doc = _section(doc, "lxd", errors, {"project", "type"},
                        hints={"storage": _POOL_HINT, "pool": _POOL_HINT})
     project = (_opt_str(lxd_doc.get("project"), "lxd.project", errors)
                or DEFAULT_PROJECT)
-    lxd = LxdBlock(project=project)
+    instance_type = lxd_doc.get("type")
+    if instance_type is None:
+        instance_type = "container"
+    elif instance_type not in VALID_INSTANCE_TYPES:
+        _issue(errors, "lxd.type",
+               f"'{instance_type}' is invalid (valid: "
+               f"{', '.join(VALID_INSTANCE_TYPES)})")
+        instance_type = "container"
+    lxd = LxdBlock(project=project, type=instance_type)
 
     # -- image -------------------------------------------------------------
     image_ref: ImageRef | None = None
@@ -965,6 +991,9 @@ class Plan:
     project: str
     pool: str | None
     pool_source: str | None
+    #: The LXD instance type the run provisions (``lxd.type`` mapped
+    #: through :data:`INSTANCE_TYPES`).
+    instance_type: str
     image: ImageRef
     base_release: str | None
     base_codename: str | None
@@ -1064,9 +1093,13 @@ def phase_definitions(manifest: Manifest) -> list[PhaseDef]:
 
     hooks = manifest.hooks
     timeouts = manifest.timeouts
+    # the provision title names what is actually provisioned (the
+    # container wording is the historical default, byte-identical)
+    provision_noun = ("virtual machine" if manifest.lxd.type == "vm"
+                      else "container")
     return [
         PhaseDef("provision",
-                 f"provision container (image: {manifest.image})",
+                 f"provision {provision_noun} (image: {manifest.image})",
                  _PHASE_TIMEOUT_DEFAULTS["provision"]),
         PhaseDef("hooks_after_provision",
                  f"after_provision hooks ({count(hooks.after_provision)})",
@@ -1162,6 +1195,7 @@ def resolve_plan(
         project=manifest.lxd.project,
         pool=pool,
         pool_source=pool_source,
+        instance_type=lxd_instance_type(manifest),
         image=image,
         base_release=base_release,
         base_codename=base_codename,
@@ -1202,6 +1236,7 @@ def format_plan(plan: Plan) -> str:
         add(f"LXD pool:      {plan.pool}{origin}")
     else:
         add("LXD pool:      (host default — resolved at bootstrap via LXD)")
+    add(f"instance type: {plan.instance_type}")
     add(f"flavor:        {manifest.flavor or '(none)'}")
 
     derived = ""

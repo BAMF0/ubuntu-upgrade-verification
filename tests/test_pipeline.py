@@ -542,6 +542,206 @@ class TestProvisionPhase:
 
 
 # ---------------------------------------------------------------------------
+# The provision phase in VM mode (fake LXD)
+# ---------------------------------------------------------------------------
+
+#: The fixture manifest with the instance type switched to ``vm``.
+VM_MANIFEST_YAML = VALID_MANIFEST_YAML.replace(
+    "lxd:\n  project: uv-tests\n",
+    "lxd:\n  project: uv-tests\n  type: vm\n",
+)
+
+
+class TestProvisionPhaseVm:
+    def _run_vm_provision(self, tmp_path: Path, **client_kwargs):
+        client = fake_lxd.FakeClient(project="uv-unit", **client_kwargs)
+        store = make_store(tmp_path)
+        m = load_manifest(tmp_path, VM_MANIFEST_YAML)
+        ctx = make_context(store, client=client, manifest=m)
+        ctx.image = manifest_module.parse_image_ref(m.image)
+        pipeline._BEHAVIOURS["provision"](ctx)
+        return ctx, store, client
+
+    def test_vm_provision_pins_type_config_and_root_size(self, tmp_path):
+        # exec sequence: agent probe (start), cloud-init status,
+        # os-release, architecture
+        ctx, store, client = self._run_vm_provision(
+            tmp_path, create_instance_kwargs={"exec_results": [
+                fake_lxd.FakeExecResult(0, "ok"),
+                fake_lxd.FakeExecResult(0, "status: done\n"),
+                fake_lxd.FakeExecResult(0, "noble\n"),
+                fake_lxd.FakeExecResult(0, "amd64\n"),
+            ]})
+        body, wait = client.instances.create_calls[0]
+        assert wait is True
+        assert body["type"] == "virtual-machine"
+        assert body["config"] == {"limits.memory": "4GiB"}
+        assert body["devices"]["root"] == {
+            "type": "disk", "path": "/", "pool": "workshop",
+            "size": "20GiB",
+        }
+        instance = client.instances.created[0]
+        assert instance.type == "virtual-machine"
+        assert ("start", 30, True, True) in instance.calls
+        # the agent and cloud-init waits really ran, before the
+        # os-release/architecture reads
+        executed = [call[0] for call in instance.execute_calls]
+        assert executed == [
+            ("echo", "ok"),
+            ("cloud-init", "status"),
+            ("sh", "-c", '. /etc/os-release && echo "${VERSION_CODENAME}"'),
+            ("dpkg", "--print-architecture"),
+        ]
+        assert ctx.state["instance_type"] == "virtual-machine"
+        assert ctx.state["base_codename"] == "noble"
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert any("creating virtual machine" in msg for msg in messages)
+        assert any("waiting for cloud-init" in msg for msg in messages)
+
+    def test_container_provision_body_stays_bare(self, tmp_path):
+        """The default manifest must keep producing the exact pre-VM
+        create body (no type/config keys) and no cloud-init wait."""
+        client = fake_lxd.FakeClient(
+            project="uv-unit",
+            create_instance_kwargs={"exec_results": [
+                fake_lxd.FakeExecResult(0, "noble\n"),
+                fake_lxd.FakeExecResult(0, "amd64\n"),
+            ]},
+        )
+        store = make_store(tmp_path)
+        m = load_manifest(tmp_path)
+        ctx = make_context(store, client=client, manifest=m)
+        ctx.image = manifest_module.parse_image_ref(m.image)
+        pipeline._BEHAVIOURS["provision"](ctx)
+        body, _ = client.instances.create_calls[0]
+        assert "type" not in body and "config" not in body
+        executed = [call[0] for call in client.instances.created[0]
+                    .execute_calls]
+        assert ("cloud-init", "status") not in executed
+        assert ctx.state["instance_type"] == "container"
+
+
+# ---------------------------------------------------------------------------
+# Per-attempt log archive on a dead VM (bounded restart or clear warning)
+# ---------------------------------------------------------------------------
+
+
+class TestArchiveAttemptLogsVm:
+    def _vm_ctx(self, tmp_path: Path, instance):
+        write_manifest(tmp_path, VM_MANIFEST_YAML)
+        m = manifest_module.load_manifest(tmp_path).manifest
+        client = fake_lxd.FakeClient(project="uv-unit")
+        client.instances_map[instance.name] = instance
+        store = make_store(tmp_path)
+        ctx = make_context(store, client=client, manifest=m)
+        ctx.state["instance"] = instance.name
+        return ctx, store
+
+    @staticmethod
+    def _exec_only_when_running(instance):
+        """Make the fake's exec behave like real LXD: exec into a
+        stopped instance fails (the agent/agent-APIs need it Running)."""
+        original = instance.execute
+
+        def execute(commands, environment=None, **kwargs):
+            if instance._status != "Running":
+                raise fake_lxd.api_error("Instance is not running")
+            return original(commands, environment, **kwargs)
+
+        instance.execute = execute
+
+    def test_dead_vm_is_restarted_so_its_logs_can_be_pulled(self, tmp_path):
+        instance = fake_lxd.FakeInstance(
+            "uv-vm", status="Stopped", instance_type="virtual-machine")
+        instance.files.stored["/var/log/dist-upgrade/main.log"] = \
+            b"2026-12-11 09:00:01,101 INFO release-upgrader version\n"
+        self._exec_only_when_running(instance)
+        ctx, store = self._vm_ctx(tmp_path, instance)
+
+        pipeline._archive_attempt_logs(
+            ctx, instance, 1, rc_text="unknown (vm stopped mid-upgrade)")
+
+        # the bounded restart happened: start + agent probe, then the
+        # pull succeeded
+        assert ("start", 30, True, True) in instance.calls
+        assert instance.execute_calls[0][0] == ("echo", "ok")
+        assert (store.logs_path / "attempt-1" / "rc").read_text() == \
+            "unknown (vm stopped mid-upgrade)\n"
+        assert (store.logs_path / "attempt-1" / "main.log"
+                ).read_text().startswith("2026-12-11")
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert any("bounded restart" in msg for msg in messages)
+
+    def test_agent_dead_running_vm_is_stopped_then_restarted(self, tmp_path):
+        instance = fake_lxd.FakeInstance(
+            "uv-vm", status="Running", instance_type="virtual-machine",
+            # the agent probe fails once (agent down); after the
+            # restart the default (rc 0) answers
+            exec_results=[fake_lxd.FakeExecResult(1, "", "agent down")])
+        instance.files.stored["/var/log/dist-upgrade/main.log"] = b"log\n"
+        ctx, store = self._vm_ctx(tmp_path, instance)
+
+        pipeline._archive_attempt_logs(ctx, instance, 1, rc_text="unknown")
+
+        # running-but-agent-dead: powered off first, then restarted
+        actions = [call[0] for call in instance.calls]
+        assert actions[:3] == ["state", "stop", "start"]
+        assert (store.logs_path / "attempt-1" / "main.log"
+                ).read_text() == "log\n"
+
+    def test_unrevivable_vm_warns_and_skips_the_pulls(self, tmp_path,
+                                                     monkeypatch):
+        instance = fake_lxd.FakeInstance(
+            "uv-vm", status="Stopped", instance_type="virtual-machine")
+        instance.files.stored["/var/log/dist-upgrade/main.log"] = b"log\n"
+        self._exec_only_when_running(instance)
+
+        def broken_start(**kwargs):
+            raise fake_lxd.api_error("simulated start failure")
+
+        monkeypatch.setattr(instance, "start", broken_start)
+        ctx, store = self._vm_ctx(tmp_path, instance)
+
+        pipeline._archive_attempt_logs(ctx, instance, 1, rc_text="unknown")
+
+        # clear warning; no per-file pulls were attempted; the
+        # host-side rc record is still archived
+        events = store.read_events()
+        warnings = [e["msg"] for e in events
+                    if e["type"] == "log" and e.get("level") == "warning"]
+        assert any("could not restart the virtual machine" in msg
+                   for msg in warnings)
+        assert not (store.logs_path / "attempt-1" / "main.log").exists()
+        assert (store.logs_path / "attempt-1" / "rc").read_text() == \
+            "unknown\n"
+
+    def test_container_archive_never_restarts(self, tmp_path):
+        """A stopped container keeps the pre-VM behaviour: its rootfs
+        is host-readable, so no restart is attempted."""
+        instance = fake_lxd.FakeInstance("uv-c", status="Stopped")
+        instance.files.stored["/var/log/dist-upgrade/main.log"] = b"log\n"
+        write_manifest(tmp_path, VALID_MANIFEST_YAML)
+        m = manifest_module.load_manifest(tmp_path).manifest
+        client = fake_lxd.FakeClient(project="uv-unit")
+        client.instances_map[instance.name] = instance
+        store = make_store(tmp_path)
+        ctx = make_context(store, client=client, manifest=m)
+        ctx.state["instance"] = instance.name
+
+        pipeline._archive_attempt_logs(ctx, instance, 1, rc_text="0")
+
+        # no restart was attempted (a stopped container's rootfs is
+        # host-readable); the pull worked straight away
+        assert ("stop", 30, True, True) not in instance.calls
+        assert ("start", 30, True, True) not in instance.calls
+        assert instance.execute_calls == []
+        assert (store.logs_path / "attempt-1" / "main.log"
+                ).read_text() == "log\n"
+
+
+# ---------------------------------------------------------------------------
 # The hooks runner (phases after_provision / after_baseline / after_upgrade)
 # ---------------------------------------------------------------------------
 
