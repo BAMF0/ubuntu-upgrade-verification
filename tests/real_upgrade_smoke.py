@@ -10,7 +10,7 @@ thing.
 
 Usage:
 
-    .venv/bin/python tests/real_upgrade_smoke.py [--dir DIR]
+    uv run python tests/real_upgrade_smoke.py [--dir DIR]
                                                  [--pool POOL]
                                                  [--image IMAGE]
                                                  [--vm]

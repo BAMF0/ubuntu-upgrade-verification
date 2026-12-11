@@ -7,7 +7,7 @@ inside a unique temporary project, and points the tool state at a temp
 ``XDG_CONFIG_HOME``. It asserts the host is exactly as found afterwards
 and cleans up after itself even on failure.
 
-Run explicitly: ``.venv/bin/pytest -m smoke_vm -q`` (requires lxd group
+Run explicitly: ``uv run pytest -m smoke_vm -q`` (requires lxd group
 membership; ~6–10 min: VM boot + cloud-init + a real baseline).
 
 What it verifies (the VM counterpart of the container smoke's

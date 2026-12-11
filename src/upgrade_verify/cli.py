@@ -98,7 +98,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="upgrade-verify",
         description=(
             "Verify a single Ubuntu release upgrade end-to-end inside a "
-            "disposable LXC container, isolated in its own LXD project."
+            "disposable LXD container or virtual machine, isolated in "
+            "its own LXD project."
         ),
         epilog="Exit codes: 0 pass, 1 fail, 2 tool/usage error.",
     )

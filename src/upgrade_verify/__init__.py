@@ -1,3 +1,3 @@
-"""upgrade-verify: verify an Ubuntu release upgrade inside a disposable LXC container."""
+"""upgrade-verify: verify an Ubuntu release upgrade inside a disposable LXD container or virtual machine."""
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"

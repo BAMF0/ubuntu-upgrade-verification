@@ -6,7 +6,7 @@ real projects, the default ``upgrade-verifications`` project, or the
 real ``~/.config/upgrade-verify/``. They assert the host is exactly as
 found afterwards and clean up after themselves even on failure.
 
-Run explicitly: ``.venv/bin/pytest -m smoke -q`` (requires lxd group
+Run explicitly: ``uv run pytest -m smoke -q`` (requires lxd group
 membership). The default ``pytest -q`` run deselects them.
 
 The upgrade phase runs a STUB upgrader (proposal §8: "run a stub
