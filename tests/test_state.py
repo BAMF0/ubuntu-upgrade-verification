@@ -240,6 +240,33 @@ class TestRunStore:
         assert not list(run_dir.glob("*.tmp"))
 
 
+class TestStopMarker:
+    """The out-of-band stop-request marker (verb `stop`, inc. "stop"):
+    created once, observed by existence only."""
+
+    def _run_dir(self, tmp_path: Path) -> Path:
+        _, run_dir = state.new_run_dir(tmp_path, "noble", "lts")
+        return run_dir
+
+    def test_request_stop_creates_the_marker_once(self, tmp_path: Path):
+        run_dir = self._run_dir(tmp_path)
+        path = state.request_stop(run_dir)
+        assert path == run_dir / state.STOP_MARKER_NAME
+        assert state.stop_requested(run_dir) is True
+        original = path.read_text(encoding="utf-8")
+        # the marker records a real timestamp of the FIRST request …
+        state.parse_ts(original.strip())
+        # … and a second request leaves that timestamp in place
+        state.request_stop(run_dir)
+        assert path.read_text(encoding="utf-8") == original
+
+    def test_stop_requested_is_false_without_a_marker(self, tmp_path: Path):
+        run_dir = self._run_dir(tmp_path)
+        assert state.stop_requested(run_dir) is False
+        state.request_stop(run_dir)
+        assert state.stop_requested(run_dir) is True
+
+
 class TestTimestamps:
     def test_now_iso_is_parseable_and_utc(self):
         parsed = state.parse_ts(state.now_iso())

@@ -9,12 +9,14 @@ early (a failed phase, ``no_upgrade``) still yields a coherent — if
 emptier — result: the checks list is empty and the failed phase's error
 appears under ``errors``.
 
-Schema (``schema_version`` 1): run identity and timestamps, the
+Schema (``schema_version`` 2): run identity and timestamps, the
 environment metadata (LXD version, project/pool, the architecture
 actually used, the image string), ``base``/``target`` (release,
 codename), the ``upgrader`` command record, the ``upgrades`` attempt
 count, the individually reported ``checks`` and ``assertions``, the
 ``verdict``, ``errors``, the ``snapshots`` and the ``artifacts`` paths.
+(2 = the "stop" increment: a stopped run's ``verdict_reason`` explains
+the stop under ``errors``; readers never gate on the version.)
 """
 
 from __future__ import annotations
@@ -27,7 +29,9 @@ from . import checks as checks_module
 from . import compare, state as state_module
 
 #: Version of the result.json schema written by this tool.
-RESULT_SCHEMA_VERSION = 1
+#: 1 → 2 (inc. "stop"): verdicts may now be ``stopped``; the bump is
+#: informational only — readers never gate on the schema version.
+RESULT_SCHEMA_VERSION = 2
 
 
 def build_result(state: dict[str, Any], run_dir: str | Path | None = None) -> dict[str, Any]:

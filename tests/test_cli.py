@@ -2,6 +2,8 @@
 
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -16,7 +18,7 @@ from tests.conftest import (
     write_manifest,
 )
 
-VERBS = ["run", "status", "restore", "compare", "clean"]
+VERBS = ["run", "status", "restore", "compare", "stop", "clean"]
 GLOBAL_FLAGS = ["--dir", "--manifest", "--pool"]
 
 
@@ -60,6 +62,20 @@ class TestHelp:
         for flag in ("--all", "--force", "--dry-run"):
             assert flag in out
         assert "RUN" in out
+
+    def test_stop_help_lists_wait_the_run_argument_and_the_follow_ups(
+        self, capsys
+    ):
+        assert cli.main(["stop", "--help"]) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "--wait" in out
+        assert "RUN" in out
+        # the spec-pinned help: the verdict, the kept resources, the
+        # follow-ups and the in-guest subject caveat
+        assert "'stopped' (exit 1)" in out
+        assert "restore pre" in out
+        assert "clean [RUN]" in out
+        assert "may keep running" in out
 
     # -- --version / the global options group / the new flags ----------
 
@@ -1020,6 +1036,177 @@ class TestStatusVerb:
 
 
 # ---------------------------------------------------------------------------
+# stop: out-of-band stop request (marker file; pylxd-free)
+# ---------------------------------------------------------------------------
+
+
+class TestStopVerb:
+    """``stop [RUN] [--wait]`` (inc. "stop"): drop the stop-requested
+    marker for the resolved run — and every edge case around it."""
+
+    @staticmethod
+    def _run(testing_dir, name="noble-lts-2026-12-11T09-45-00", *,
+             finished=False, pid):
+        """A fabricated run directory whose state carries the schema-2
+        ``pid`` field (``finished_at``/verdict per ``finished``)."""
+        from upgrade_verify import state as run_state
+
+        run_dir = testing_dir / "runs" / name
+        run_dir.mkdir(parents=True)
+        (run_dir / "logs").mkdir()
+        state = {
+            "schema_version": 2,
+            "run_id": name,
+            "pid": pid,
+            "instance": "uv-stop01",
+            "started_at": "2026-12-11T09:45:13+00:00",
+            "finished_at": "2026-12-11T09:46:00+00:00" if finished else None,
+            "current_phase": "verdict" if finished else "upgrade",
+            "verdict": "stopped" if finished else None,
+        }
+        run_state.write_state(run_dir, state)
+        return run_dir
+
+    def test_stop_on_an_in_flight_run_requests_the_marker(
+        self, tmp_path, capsys
+    ):
+        run_dir = self._run(tmp_path, pid=os.getpid())
+        assert cli.main(["stop", "--dir", str(tmp_path)]) == cli.EXIT_PASS
+        captured = capsys.readouterr()
+        out = captured.out
+        assert "stop requested for run noble-lts-2026-12-11T09-45-00" in out
+        assert "'stopped' (exit 1)" in out
+        # the guidance names the follow-ups and the in-guest caveat
+        assert "restore pre" in out
+        assert "clean [RUN]" in out
+        assert "may keep running" in out
+        # the result is on stdout, nothing on stderr; the marker exists
+        assert captured.err == ""
+        assert (run_dir / "stop-requested").is_file()
+
+    def test_stop_on_a_finished_run_exits_zero_without_a_marker(
+        self, tmp_path, capsys
+    ):
+        run_dir = self._run(tmp_path, finished=True, pid=os.getpid())
+        assert cli.main(["stop", "--dir", str(tmp_path)]) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "already finished" in out
+        assert "nothing to stop" in out
+        assert not (run_dir / "stop-requested").exists()
+
+    def test_stop_resolution_errors_exit_two(self, tmp_path, capsys):
+        # no runs at all
+        assert cli.main(["stop", "--dir", str(tmp_path)]) == cli.EXIT_ERROR
+        assert "no runs found" in capsys.readouterr().err
+        # unknown reference
+        self._run(tmp_path, pid=os.getpid())
+        assert cli.main(["stop", "--dir", str(tmp_path), "nope"]) == \
+            cli.EXIT_ERROR
+        assert "no run matching 'nope'" in capsys.readouterr().err
+        # ambiguous prefix
+        self._run(tmp_path, "noble-lts-2026-12-11T10-30-00",
+                  pid=os.getpid())
+        assert cli.main(["stop", "--dir", str(tmp_path), "noble-lts"]) == \
+            cli.EXIT_ERROR
+        assert "ambiguous" in capsys.readouterr().err
+
+    def test_stop_before_the_first_state_write_reports_clearly(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        """B1: new_run_dir() creates the directory before the first
+        write_state — `stop` must not crash on it."""
+        from upgrade_verify import state as run_state
+
+        run_id, run_dir = run_state.new_run_dir(tmp_path, "noble", "lts")
+        sleeps: list[float] = []
+        monkeypatch.setattr(cli.time, "sleep",
+                            lambda s: sleeps.append(s))
+        assert cli.main(["stop", "--dir", str(tmp_path)]) == cli.EXIT_ERROR
+        err = capsys.readouterr().err
+        assert f"run {run_id} has not initialised its state yet" in err
+        assert "try again" in err
+        assert sleeps  # it retried briefly before giving up
+        assert not (run_dir / "stop-requested").exists()
+
+    def test_stop_on_a_dead_pid_reports_a_stale_run(
+        self, tmp_path, capsys
+    ):
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait()  # reaped: the pid no longer exists
+        run_dir = self._run(tmp_path, pid=child.pid)
+        assert cli.main(["stop", "--dir", str(tmp_path)]) == cli.EXIT_ERROR
+        err = capsys.readouterr().err
+        assert f"the run process (pid {child.pid}) is gone" in err
+        assert "state stale" in err
+        assert "upgrade-verify clean [RUN]" in err
+        # no marker for a run that can never observe it
+        assert not (run_dir / "stop-requested").exists()
+
+    def test_stop_treats_a_permission_error_as_an_alive_run(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        """S2: the run exists but belongs to another user — report the
+        request (exit 0) instead of failing."""
+        run_dir = self._run(tmp_path, pid=12345)
+
+        def refusing_kill(pid, sig):
+            raise PermissionError
+
+        monkeypatch.setattr(cli.os, "kill", refusing_kill)
+        assert cli.main(["stop", "--dir", str(tmp_path)]) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "stop requested for run" in out
+        assert (run_dir / "stop-requested").is_file()
+
+    def test_repeat_stop_reports_the_existing_request(
+        self, tmp_path, capsys
+    ):
+        run_dir = self._run(tmp_path, pid=os.getpid())
+        assert cli.main(["stop", "--dir", str(tmp_path)]) == cli.EXIT_PASS
+        first = capsys.readouterr()
+        assert "stop requested for run" in first.out
+        original = (run_dir / "stop-requested").read_text(encoding="utf-8")
+
+        assert cli.main(["stop", "--dir", str(tmp_path)]) == cli.EXIT_PASS
+        second = capsys.readouterr()
+        assert "a stop was already requested" in second.out
+        # the marker still records the FIRST request's timestamp
+        assert (run_dir / "stop-requested").read_text(
+            encoding="utf-8") == original
+
+    def test_stop_wait_polls_until_the_run_finishes(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        from upgrade_verify import state as run_state
+
+        run_dir = self._run(tmp_path, pid=os.getpid())
+        assert cli.main(["stop", "--dir", str(tmp_path)]) == cli.EXIT_PASS
+        capsys.readouterr()
+
+        sleeps: list[float] = []
+
+        def fake_sleep(_seconds):
+            sleeps.append(_seconds)
+            if len(sleeps) == 1:
+                # the run finishes while `stop --wait` is watching
+                state = run_state.read_state(run_dir)
+                state["finished_at"] = "2026-12-11T09:47:00+00:00"
+                state["verdict"] = "stopped"
+                run_state.write_state(run_dir, state)
+
+        monkeypatch.setattr(cli.time, "sleep", fake_sleep)
+        assert cli.main(["stop", "--wait", "--dir", str(tmp_path)]) == \
+            cli.EXIT_PASS
+        captured = capsys.readouterr()
+        # the marker was already there: the repeat request is reported …
+        assert "a stop was already requested" in captured.out
+        # … the wait actually polled, and the finished verdict printed
+        assert sleeps
+        assert "finished — verdict: stopped" in captured.out
+        assert "result:" in captured.out
+
+
+# ---------------------------------------------------------------------------
 # run (real pipeline against fake LXD)
 class TestRunVerb:
     """The full non-dry run against the fake pylxd client.
@@ -1170,6 +1357,9 @@ class TestRunVerb:
         state = json.loads((run_dir / "state.json").read_text())
         assert state["verdict"] == "pass"
         assert state["finished_at"]
+        # the running pid is in the very first state write (stop's
+        # stale-run detection relies on it)
+        assert state["pid"] == os.getpid()
         assert state["instance"] in tool.instances_map
         assert state["base_codename"] == "noble"
         assert state["arch"] == "amd64"
@@ -1192,9 +1382,9 @@ class TestRunVerb:
         assert pre["os_release"]["VERSION_CODENAME"] == "noble"
         assert post["os_release"]["VERSION_CODENAME"] == "resolute"
 
-        # result.json (proposal §5 schema)
+        # result.json (proposal §5 schema; 2 since the stop increment)
         result = json.loads((run_dir / "result.json").read_text())
-        assert result["schema_version"] == 1
+        assert result["schema_version"] == 2
         assert result["run_id"] == run_dir.name
         assert result["verdict"] == "pass"
         assert result["base"] == {"release": "24.04", "codename": "noble",
@@ -1444,6 +1634,72 @@ class TestRunVerb:
         run_dir = sorted((manifest_dir / "runs").iterdir())[0]
         result = json.loads((run_dir / "result.json").read_text())
         assert result["verdict"] == "no_upgrade"
+
+    # -- Ctrl-C: the run finalizes as verdict `stopped` (inc. "stop") --
+
+    def test_ctrl_c_during_the_pipeline_stops_the_run(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        """Ctrl-C while a phase is in flight: the phase is failed with
+        the interrupt error, the rest are skipped, the verdict is
+        `stopped`, result.json is written exactly once (after the
+        finalization) and the exit code is 1."""
+        from upgrade_verify import pipeline
+
+        manifest_dir = tmp_path / "testing"
+        manifest_dir.mkdir()
+        write_manifest(manifest_dir, MINIMAL_MANIFEST_YAML)
+
+        tool = self._tool_client()
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+
+        # Ctrl-C strikes the MAIN thread while the baseline phase is in
+        # flight (KeyboardInterrupt is a BaseException: it skips the
+        # executor's per-phase error handling, exactly like the real
+        # interrupt delivered by the signal)
+        original = pipeline.Pipeline._run_with_timeout
+
+        def interrupting_run(self, spec):
+            if spec.id == "baseline":
+                raise KeyboardInterrupt
+            return original(self, spec)
+
+        monkeypatch.setattr(pipeline.Pipeline, "_run_with_timeout",
+                            interrupting_run)
+
+        assert cli.main(["run", "--dir", str(manifest_dir)]) == \
+            cli.EXIT_FAIL
+
+        out = capsys.readouterr().out
+        assert "run stopped — interrupted by the user (Ctrl-C)" in out
+        assert "verdict: stopped" in out
+        assert "result:" in out
+
+        run_dir = sorted((manifest_dir / "runs").iterdir())[0]
+        state = json.loads((run_dir / "state.json").read_text())
+        assert state["verdict"] == "stopped"
+        assert state["finished_at"]
+        assert state["verdict_reason"] == \
+            "interrupted by the user (Ctrl-C)"
+        statuses = {p["id"]: p["status"] for p in state["phases"]}
+        assert statuses["provision"] == "done"
+        assert statuses["baseline"] == "failed"
+        assert statuses["upgrade"] == "skipped"
+        assert statuses["verdict"] == "skipped"
+        baseline = next(p for p in state["phases"]
+                        if p["id"] == "baseline")
+        assert baseline["error"] == "interrupted by the user (Ctrl-C)"
+
+        # result.json reflects the finished stopped state (so the
+        # finalization completed before the normal single write)
+        result = json.loads((run_dir / "result.json").read_text())
+        assert result["schema_version"] == 2
+        assert result["verdict"] == "stopped"
+        assert result["errors"][0] == {
+            "phase": "baseline",
+            "error": "interrupted by the user (Ctrl-C)",
+        }
 
 
 # ---------------------------------------------------------------------------

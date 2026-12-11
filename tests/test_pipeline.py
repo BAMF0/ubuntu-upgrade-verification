@@ -423,6 +423,117 @@ class TestExecutorRunStop:
         ]
 
 
+class TestExecutorStop:
+    """The out-of-band stop marker (verb `stop`, inc. "stop") observed
+    at the executor's phase-loop head — and the Ctrl-C finalization."""
+
+    def test_marker_present_before_execute_skips_every_phase(
+        self, tmp_path: Path
+    ):
+        ran: list[str] = []
+        specs = [
+            spec("one", run=lambda ctx: ran.append("one")),
+            spec("two", run=lambda ctx: ran.append("two")),
+            spec("three", run=lambda ctx: ran.append("three")),
+        ]
+        store = make_store(tmp_path)
+        ctx = make_context(store)
+        state_module.request_stop(store.run_dir)
+
+        verdict = pipeline.Pipeline(ctx, specs).execute()
+
+        assert verdict == pipeline.VERDICT_STOPPED
+        assert ran == []  # nothing executed at all
+        assert [p["status"] for p in ctx.state["phases"]] == [
+            pipeline.PHASE_SKIPPED, pipeline.PHASE_SKIPPED,
+            pipeline.PHASE_SKIPPED,
+        ]
+        assert ctx.state["verdict"] == pipeline.VERDICT_STOPPED
+        assert "stop requested" in ctx.state["verdict_reason"]
+        # the final run event carries the stopped verdict + reason
+        events = store.read_events()
+        assert events[-1]["type"] == "run"
+        assert events[-1]["status"] == "finished"
+        assert events[-1]["verdict"] == pipeline.VERDICT_STOPPED
+        assert events[-1]["reason"] == ctx.state["verdict_reason"]
+        # the stop was journalled as a log line before the skips
+        messages = [e["msg"] for e in events if e["type"] == "log"]
+        assert any("stop requested" in msg for msg in messages)
+
+    def test_marker_written_mid_run_stops_before_the_next_phase(
+        self, tmp_path: Path
+    ):
+        def first(ctx):
+            state_module.request_stop(store.run_dir)
+
+        ran: list[str] = []
+        specs = [
+            spec("one", run=first),
+            spec("two", run=lambda ctx: ran.append("two")),
+        ]
+        store = make_store(tmp_path)
+        ctx = make_context(store)
+
+        verdict = pipeline.Pipeline(ctx, specs).execute()
+
+        assert verdict == pipeline.VERDICT_STOPPED
+        assert ran == []  # phase two never began
+        assert [p["status"] for p in ctx.state["phases"]] == [
+            pipeline.PHASE_DONE, pipeline.PHASE_SKIPPED,
+        ]
+        events = store.read_events()
+        assert events[-1]["verdict"] == pipeline.VERDICT_STOPPED
+
+    def test_finalize_stopped_yields_a_coherent_finished_state(
+        self, tmp_path: Path
+    ):
+        """The Ctrl-C path: the interrupted phase is failed with the
+        interrupt error, the rest skipped, verdict/finished_at set and
+        the final run event recorded — so result.json can be built."""
+        specs = [spec("one", run=lambda ctx: None), spec("two"),
+                 spec("three")]
+        store = make_store(tmp_path)
+        ctx = make_context(store)
+        executor = pipeline.Pipeline(ctx, specs)
+        # phase one completed; phase two is in flight when Ctrl-C hits
+        executor._begin(0, specs[0])
+        executor._complete(0, specs[0], pipeline.PHASE_DONE, duration=1.0)
+        executor._begin(1, specs[1])
+
+        assert executor.finalize_stopped(
+            pipeline.INTERRUPTED_MESSAGE) == pipeline.VERDICT_STOPPED
+
+        state = store.read_state()
+        assert state["verdict"] == pipeline.VERDICT_STOPPED
+        assert state["verdict_reason"] == pipeline.INTERRUPTED_MESSAGE
+        assert state["finished_at"]
+        assert [p["status"] for p in state["phases"]] == [
+            pipeline.PHASE_DONE, pipeline.PHASE_FAILED,
+            pipeline.PHASE_SKIPPED,
+        ]
+        interrupted = state["phases"][1]
+        assert interrupted["error"] == pipeline.INTERRUPTED_MESSAGE
+        assert interrupted["finished_at"]
+        events = store.read_events()
+        assert events[-1] == {
+            "ts": events[-1]["ts"], "type": "run",
+            "status": "finished", "verdict": pipeline.VERDICT_STOPPED,
+            "reason": pipeline.INTERRUPTED_MESSAGE,
+        }
+
+    def test_finalize_stopped_without_a_phase_in_flight_skips_all(
+        self, tmp_path: Path
+    ):
+        specs = [spec("one"), spec("two")]
+        store = make_store(tmp_path)
+        ctx = make_context(store)
+        executor = pipeline.Pipeline(ctx, specs)
+        # interrupted before any phase began: current_phase is None
+        assert executor.finalize_stopped("x") == pipeline.VERDICT_STOPPED
+        assert [p["status"] for p in store.read_state()["phases"]] == \
+            [pipeline.PHASE_SKIPPED, pipeline.PHASE_SKIPPED]
+
+
 # ---------------------------------------------------------------------------
 # The provision phase (fake LXD)
 # ---------------------------------------------------------------------------
@@ -1660,6 +1771,129 @@ class TestUpgradePollLoopCancel:
         assert instance.execute_calls == []
 
 
+class TestUpgradeStop:
+    """The out-of-band stop marker (verb `stop`, inc. "stop") observed
+    by the upgrade phase: at the poll-tick head (mid-attempt, the
+    attempt still archives its logs) and at the attempt-loop head
+    (before any retry snapshot restore)."""
+
+    @staticmethod
+    def _planting_run_command(store, monkeypatch):
+        """Wrap ``lxd.run_command`` so the first container exec also
+        drops the stop marker — simulating `stop` from another
+        terminal while the poll loop is between ticks."""
+        from upgrade_verify import lxd
+
+        original = lxd.run_command
+        planted = {"done": False}
+
+        def run_command(instance, argv, **kwargs):
+            if not planted["done"]:
+                planted["done"] = True
+                state_module.request_stop(store.run_dir)
+            return original(instance, argv, **kwargs)
+
+        monkeypatch.setattr(lxd, "run_command", run_command)
+
+    def test_poll_loop_returns_outcome_stopped_mid_poll(
+        self, tmp_path: Path, monkeypatch
+    ):
+        ctx, store, instance, m = upgrade_env(tmp_path)
+        self._planting_run_command(store, monkeypatch)
+
+        result = pipeline._poll_upgrade_attempt(
+            ctx, instance, deadline=time.monotonic() + 3600,
+            timeout_seconds=3600)
+
+        assert result.outcome == pipeline.OUTCOME_STOPPED
+        # the stop was journalled as a log line
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert any("stop requested" in msg for msg in messages)
+
+    def test_mid_attempt_stop_archives_and_raises_runstop(
+        self, tmp_path: Path, monkeypatch
+    ):
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, ""),                      # -c
+            fake_lxd.FakeExecResult(0, ""),                      # rm
+            fake_lxd.FakeExecResult(0, ""),                      # launch
+        ]}
+        ctx, store, instance, m = upgrade_env(
+            tmp_path, instance_kwargs=instance_kwargs)
+        seed_container_logs(instance)
+        self._planting_run_command(store, monkeypatch)
+
+        with pytest.raises(pipeline.RunStop) as excinfo:
+            pipeline._BEHAVIOURS["upgrade"](ctx)
+
+        assert excinfo.value.verdict == pipeline.VERDICT_STOPPED
+        assert "stop requested" in excinfo.value.reason
+        # the "every attempt archives" invariant holds — with the
+        # stop reason in place of an exit code
+        assert (store.logs_path / "attempt-1" / "rc").read_text() \
+            == "stopped (stop requested)\n"
+        assert (store.logs_path / "attempt-1" / "uv-stdout.log").is_file()
+        attempt = ctx.state["upgrade"]["attempts"][0]
+        assert attempt["outcome"] == pipeline.OUTCOME_STOPPED
+        assert "stop requested" in attempt["error"]
+        assert attempt["exit_code"] is None
+
+    def test_stop_during_a_retry_raises_runstop_without_a_restore(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """Attempt 1 fails, `stop` lands while its logs are archived:
+        the attempt-loop head observes the marker BEFORE the retry's
+        pre-upgrade snapshot restore — no restore, clean RunStop."""
+        manifest_yaml = (
+            'image: "ubuntu:24.04"\n'
+            "upgrade:\n"
+            "  kind: lts\n"
+            "  upgrader: published\n"
+            "retries: 1\n"
+            "timeouts:\n"
+            "  upgrade: 30s\n"
+        )
+        instance_kwargs = {"exec_results": [
+            # attempt 1: subject exits 3
+            fake_lxd.FakeExecResult(0, ""),                      # -c
+            fake_lxd.FakeExecResult(0, ""),                      # rm
+            fake_lxd.FakeExecResult(0, ""),                      # launch
+            fake_lxd.FakeExecResult(0, "uv-rc:3\n"),             # rc read
+            fake_lxd.FakeExecResult(0, "0\n---\n"),              # tail
+            fake_lxd.FakeExecResult(0, ""),                      # dpkg glob
+        ]}
+        ctx, store, instance, m = upgrade_env(
+            tmp_path, manifest_yaml, instance_kwargs=instance_kwargs)
+        seed_container_logs(instance)
+        instance.snapshot_names.append("pre-upgrade")
+
+        original_archive = pipeline._archive_attempt_logs
+
+        def archive(ctx, instance, number, *, rc_text):
+            # `stop` from another terminal while the archive runs
+            if number == 1:
+                state_module.request_stop(store.run_dir)
+            return original_archive(ctx, instance, number, rc_text=rc_text)
+
+        monkeypatch.setattr(pipeline, "_archive_attempt_logs", archive)
+
+        with pytest.raises(pipeline.RunStop) as excinfo:
+            pipeline._BEHAVIOURS["upgrade"](ctx)
+
+        assert excinfo.value.verdict == pipeline.VERDICT_STOPPED
+        assert "stop requested before attempt 2" in excinfo.value.reason
+        # NO snapshot restore happened after the marker appeared
+        assert not [call for call in instance.calls
+                    if call[0] == "restore"]
+        # the failed attempt's evidence was still archived (with its
+        # own rc text), and no second attempt was recorded
+        assert (store.logs_path / "attempt-1" / "rc").read_text() == "3\n"
+        attempts = ctx.state["upgrade"]["attempts"]
+        assert len(attempts) == 1
+        assert attempts[0]["outcome"] == pipeline.OUTCOME_FAILED
+
+
 class TestUpgradeRetry:
     def test_retry_restores_pre_upgrade_after_archiving_attempt_logs(
         self, tmp_path: Path
@@ -2020,6 +2254,34 @@ class TestHealthProbePhase:
         ctx, store, instance = self._probe_env(tmp_path)
         ctx.cancel_event.set()
         pipeline._BEHAVIOURS["health_probe"](ctx)
+        assert "health_probe" not in ctx.state
+
+    def test_stop_requested_mid_probe_ends_the_phase_cleanly(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """The probe's loop head observes the stop marker (inc.
+        "stop"): no further exec, the run ends via RunStop instead of
+        a phase failure."""
+        monkeypatch.setattr(pipeline, "PROBE_INTERVAL", 0.05)
+        ctx, store, instance = self._probe_env(tmp_path)
+        from upgrade_verify import lxd
+
+        original = lxd.run_command
+        planted = {"done": False}
+
+        def run_command(instance, argv, **kwargs):
+            if not planted["done"]:
+                planted["done"] = True
+                state_module.request_stop(store.run_dir)
+            return original(instance, argv, **kwargs)
+
+        monkeypatch.setattr(lxd, "run_command", run_command)
+
+        with pytest.raises(pipeline.RunStop) as excinfo:
+            pipeline._BEHAVIOURS["health_probe"](ctx)
+
+        assert excinfo.value.verdict == pipeline.VERDICT_STOPPED
+        assert "stop requested" in excinfo.value.reason
         assert "health_probe" not in ctx.state
 
 

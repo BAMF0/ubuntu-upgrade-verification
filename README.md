@@ -126,6 +126,7 @@ that is: `upgrade-verify run --pool <name>` (or persist it — see
 | `upgrade-verify run --project P --arg V` | Override `lxd.project`; append an extra upgrader argument (repeatable). |
 | `upgrade-verify status [RUN]` | Render a run's checklist (phases, timings, errors, verdict); `--json` prints the run's `state.json` as machine-readable JSON. |
 | `upgrade-verify status --watch` | Re-render every second until the run finishes. |
+| `upgrade-verify stop [RUN] [--wait]` | Request that an in-flight run stops at its next checkpoint (verdict `stopped`; `--wait` blocks until it finishes). |
 | `upgrade-verify restore {pre,post} [RUN]` | Switch a finished run's instance to its pre/post-upgrade snapshot; `--run RUN` is the flag form of `RUN`. |
 | `upgrade-verify restore pre --remove-newer-snapshots` | …deleting newer snapshots first (required on zfs-style pools). |
 | `upgrade-verify compare [--json] [RUN]` | Diff a run's collected pre/post states. |
@@ -143,8 +144,8 @@ machine output stays clean) and `upgrade-verify --version`; `--quiet` and
 directory (exact name or unambiguous prefix; default: the newest run in the
 testing directory).
 
-Exit codes: `0` pass and `no_upgrade`; `1` fail (or the defensive
-`aborted`); `2` tool or usage error.
+Exit codes: `0` pass and `no_upgrade`; `1` fail, `stopped` (or the
+defensive `aborted`); `2` tool or usage error.
 
 ## Verdicts
 
@@ -154,6 +155,9 @@ Exit codes: `0` pass and `no_upgrade`; `1` fail (or the defensive
   timeout, instance death); the summary names the failing entries; exit 1.
 - **`no_upgrade`** — the subject reported there is nothing to upgrade;
   environmental, not a failure; exit 0.
+- **`stopped`** — a stop was requested out of band (`stop` from another
+  terminal, or Ctrl-C): a normal finished run keeping the container,
+  snapshots and artifacts, but never a pass; exit 1.
 - **`aborted`** — a defensive verdict for a run stopped at a phase with no
   behaviour registered; should not occur with the pipeline complete.
 
@@ -166,7 +170,7 @@ assertions behind the verdict, and what a `pass` does *not* mean.
 |---|---|
 | [docs/configuration.md](docs/configuration.md) | Full manifest reference, validation rules and tool configuration (storage pool resolution, `config.toml`). |
 | [docs/commands.md](docs/commands.md) | Every verb and flag, exit codes, the pipeline, and the run directory layout. |
-| [docs/verification.md](docs/verification.md) | The eight checks, declarative assertions and the four verdicts. |
+| [docs/verification.md](docs/verification.md) | The eight checks, declarative assertions and the five verdicts. |
 | [docs/instances.md](docs/instances.md) | Container vs VM (`lxd.type`), sizing, the LXD project bootstrap and the snapshot-capability probe. |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Prerequisites, common failures and the honest limitations. |
 

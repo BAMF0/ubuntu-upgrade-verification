@@ -6,8 +6,9 @@ upgrade-verify [--dir DIR] [--manifest PATH] [--pool POOL]
 upgrade-verify --version
 ```
 
-Verbs: `run`, `status`, `restore`, `compare`, `clean`. The global flags are
-accepted **before or after the verb**; a value given after the verb wins.
+Verbs: `run`, `status`, `restore`, `compare`, `stop`, `clean`. The global
+flags are accepted **before or after the verb**; a value given after the
+verb wins.
 
 | Global flag | Meaning |
 |---|---|
@@ -25,9 +26,9 @@ accepted **before or after the verb**; a value given after the verb wins.
 
 | Code | Meaning |
 |---|---|
-| `0` | Success: `run` finished with verdict `pass` or `no_upgrade`; `status`/`compare` produced their output; `clean` finished (including an idempotent nothing-to-do). |
-| `1` | `run` finished with verdict `fail` (or the defensive `aborted`). |
-| `2` | Tool or usage error: invalid manifest, LXD unreachable, untrusted client, a pool that cannot snapshot/restore, an unreadable run, a missing snapshot, an ambiguous run reference… |
+| `0` | Success: `run` finished with verdict `pass` or `no_upgrade`; `status`/`compare` produced their output; `stop` recorded its request (including `--wait` seeing the run finish); `clean` finished (including an idempotent nothing-to-do). |
+| `1` | `run` finished with verdict `fail` (or the defensive `aborted`), or with verdict `stopped` — a stop requested via [`stop`](#stop) or Ctrl-C; a stopped run is a normal finished run, never a pass. |
+| `2` | Tool or usage error: invalid manifest, LXD unreachable, untrusted client, a pool that cannot snapshot/restore, an unreadable run, a missing snapshot, an ambiguous run reference, a stale (dead-pid) run for `stop`… |
 
 ## `run`
 
@@ -67,6 +68,16 @@ verdict: pass
 When the pipeline finishes, `run` prints the human-readable summary and
 writes `result.json` — uniformly, so an early phase failure or the
 `no_upgrade` clean stop still produce both.
+
+**Ctrl-C** ends the run cleanly with verdict `stopped` (exit 1) — the
+same outcome as requesting a stop from another terminal with
+[`stop`](#stop). The phase that was in flight is failed with the error
+`interrupted by the user (Ctrl-C)`, the remaining phases are skipped,
+and `state.json`/`events.jsonl`/`result.json` are left exactly as a
+normally finished run (the result is written once, after the
+finalization). A second Ctrl-C during that finalization exits
+immediately. The container, both snapshots and all artifacts are kept;
+the detached in-guest upgrade subject may keep running.
 
 ### The pipeline
 
@@ -108,6 +119,10 @@ stops or restarts mid-attempt (the rc file lives on tmpfs, so its loss means
 the code is unrecoverable). Every attempt — the final one included —
 archives its evidence to `logs/attempt-N/`; a retry (`retries: N`) restores
 the `pre-upgrade` snapshot *after* archiving, then re-runs the subject.
+A stop requested mid-attempt (see [`stop`](#stop)) ends the attempt at
+its next poll tick: the logs are still archived — with
+`stopped (stop requested)` as the rc record — and no retry restore
+runs.
 
 No-op detection is subject-specific: the published/proposed subject is
 preflighted with `do-release-upgrade -c`, and a NO_RELEASE_AVAILABLE exit
@@ -188,6 +203,47 @@ added/removed/upgraded. Exits 0 whether or not anything changed — a diff is
 a result, not a failure; exit 2 only when the run or its states cannot be
 resolved. `--json` prints the machine-readable form.
 
+## `stop`
+
+```
+upgrade-verify stop [--wait] [RUN]
+```
+
+Requests that an in-flight run stops. The verb drops a `stop-requested`
+marker file into the run's directory — the only thing it touches: no LXD
+is contacted, so it is safe to use from a second terminal while `run` is
+executing, exactly like `status --watch`. The pipeline observes the
+marker at its checkpoints (the phase-loop head, the upgrade poll-tick
+head, the upgrade attempt-loop head *before* any retry snapshot
+restore, and the health-probe loop head) and the run ends cleanly with
+verdict `stopped` (exit 1): the container, both snapshots and every
+artifact are kept, and `status`/`compare`/`restore`/`clean` compose with
+a stopped run as with any finished one.
+
+- **RUN** resolves like every other verb (exact name or unambiguous
+  prefix; default: the newest run in the testing directory).
+- **Already finished** → reported as such, exit 0, no marker. A stray
+  marker in a finished run's directory is harmless.
+- **Repeat `stop`** → reports the existing request, exit 0 (the marker
+  keeps the first request's timestamp).
+- **Run not initialised yet** (the directory exists but `state.json`
+  is not written) → retried briefly, then
+  *"run \<id\> has not initialised its state yet — try again"*, exit 2.
+- **Stale run** (the process recorded as `pid` in the run's very first
+  state write is gone) → *"the run process (pid N) is gone — state
+  stale; use `upgrade-verify clean [RUN]`"*, exit 2, no marker. A
+  permission error from the liveness probe means the process exists
+  under another user: the request is recorded normally.
+- **`--wait`** blocks until the run finishes (the same poll shape as
+  `status --watch`; Ctrl-C stops waiting, exit 0 — the marker stays and
+  the run still honors it) and reports the verdict. The exit code stays
+  0: the *request* succeeded; the run's own exit code belongs to `run`.
+- **The detached in-guest upgrade subject may keep running** — the
+  stop ends the verification run, not the process inside the container.
+  Follow up with `upgrade-verify restore pre` to inspect the
+  pre-upgrade system, or `upgrade-verify clean [RUN]` to remove the
+  container (and the subject with it).
+
 ## `clean`
 
 ```
@@ -232,7 +288,9 @@ e.g. `noble`; kind from the manifest, e.g. `noble-lts-2026-12-11T09-42-11`
 literal upgrader name `local`, e.g. `noble-local-2026-12-11T09-42-11`)
 containing:
 
-- **`state.json`** — run id, manifest path/sha256, project/pool/instance,
+- **`state.json`** — run id, the running process's `pid` (written in
+  the very first state write — `stop`'s stale-run check), manifest
+  path/sha256, project/pool/instance,
   start/finish times, per-phase
   `{id, status, started_at, finished_at, duration, error}` and the
   verdict; atomically replaced on every transition. The preconditions phase
@@ -248,12 +306,18 @@ containing:
   the upgrader's `main.log`), and the final `run` event carrying the
   verdict.
 - **`result.json`** — the verification result (written whenever the run
-  finishes): `schema_version`, run id, timestamps, environment metadata
+  finishes — a `stopped` run included): `schema_version`, run id,
+  timestamps, environment metadata
   (LXD version, project/pool/instance, architecture, image
   string/server/alias), `base`/`target` (release + codename), the
   `upgrader` command record, `upgrades` (attempts, retried), the
   individually reported `checks` and `assertions`, `verdict`, `errors`,
   `snapshots` and `artifacts` paths.
+- **`stop-requested`** — the `stop` verb's marker (inc. "stop"):
+  existence-only, recording the first request's timestamp. The pipeline
+  observes it at its checkpoints and ends the run with verdict
+  `stopped`; a marker stranded in a finished run's directory is
+  harmless.
 - **`states/pre.json` / `states/post.json`** — the collected instance
   states around the upgrade (parsed `/etc/os-release`, every apt sources
   file, the dpkg package set with status abbreviations, the `Essential:
@@ -295,6 +359,7 @@ More targeted invocations:
 upgrade-verify status --json                 # a run's state.json, machine-readable (once, with --watch)
 upgrade-verify run --quiet                   # no live checklist or banner — just the final summary
 upgrade-verify run --verbose                 # the resolved plan and diagnostics, on stderr
+upgrade-verify stop --wait                   # request the newest run to stop; wait for its verdict
 upgrade-verify restore pre --run noble-lts   # --run: the flag form of the positional RUN
 upgrade-verify clean --all --dry-run         # list what a whole-project clean would remove
 ```

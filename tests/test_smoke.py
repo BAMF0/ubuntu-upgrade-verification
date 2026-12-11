@@ -484,7 +484,8 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         assert (run_dir / "states" / "pre.json").is_file()
         assert (run_dir / "states" / "post.json").is_file()
         result = json.loads((run_dir / "result.json").read_text())
-        assert result["schema_version"] == 1
+        # 2 since the "stop" increment (stopped verdict; informational)
+        assert result["schema_version"] == 2
         assert result["verdict"] == "pass"
         assert result["base"]["codename"] == "noble"
         assert result["target"] == {"release": "26.04",

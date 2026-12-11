@@ -7,6 +7,7 @@ One run of the pipeline owns one directory (proposal §5):
 ├── state.json     # the run's source of truth, atomically replaced
 ├── events.jsonl   # append-only event log, one JSON object per line
 ├── result.json    # the verification result (proposal §5; inc. 7)
+├── stop-requested # out-of-band stop marker (verb `stop`; inc. "stop")
 ├── states/        # collected container states: pre.json / post.json
 └── logs/          # per-phase logs: baseline.log, flavour.log, packages.log,
                    # sources.before.txt / sources.after.txt, sources.log,
@@ -28,6 +29,14 @@ temporary file and renames it into place, so a concurrent reader
 ``events.jsonl`` is append-only: one line per phase transition (plus
 ``log`` lines and, from increment 6, ``substep`` lines — see
 :mod:`upgrade_verify.checklist` for how they are rendered).
+
+The ``stop-requested`` marker file is the out-of-band stop signal of
+the ``stop`` verb (inc. "stop"): the verb creates it from another
+process, the pipeline observes its existence at its checkpoints and
+ends the run cleanly with verdict ``stopped``. It records the time of
+the *first* request (:func:`request_stop` is idempotent — a repeated
+``stop`` reports the existing request instead of rewriting it), and a
+stray marker in a finished run's directory is harmless.
 
 This module is pure filesystem work: no LXD, no pipeline knowledge.
 """
@@ -56,13 +65,18 @@ LOGS_DIR_NAME = "logs"
 STATES_DIR_NAME = "states"
 #: Per-run JSON result (written when the run finishes; proposal §5).
 RESULT_FILE_NAME = "result.json"
+#: Out-of-band stop-request marker (verb ``stop``; existence-only —
+#: the pipeline never parses it, it only checks that it is there).
+STOP_MARKER_NAME = "stop-requested"
 
 #: Local-time stamp in a run directory name. Colons are avoided (they
 #: are invalid in LXD instance names and awkward in shell paths).
 RUN_STAMP_FORMAT = "%Y-%m-%dT%H-%M-%S"
 
 #: Version of the state.json schema written by this tool.
-STATE_SCHEMA_VERSION = 1
+#: 1 → 2 (inc. "stop"): the initial run state records ``pid`` (the
+#: running process's id — ``stop``'s stale-run liveness check).
+STATE_SCHEMA_VERSION = 2
 
 #: A run directory name ends with this stamp (used to order runs).
 _STAMP_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})$")
@@ -314,6 +328,40 @@ def read_events(run_dir: str | Path) -> list[dict[str, Any]]:
         if isinstance(event, dict):
             events.append(event)
     return events
+
+
+# ---------------------------------------------------------------------------
+# stop-requested marker (verb `stop`; observed by the pipeline)
+# ---------------------------------------------------------------------------
+
+
+def stop_marker_path(run_dir: str | Path) -> Path:
+    """The run's stop-request marker path."""
+    return Path(run_dir) / STOP_MARKER_NAME
+
+
+def request_stop(run_dir: str | Path) -> Path:
+    """Create the run's stop-request marker; idempotent.
+
+    The marker records the time of the FIRST request (exclusive
+    create), so a repeated ``stop`` leaves the original timestamp in
+    place and reports the existing request instead. Returns the
+    marker's path.
+    """
+    path = stop_marker_path(run_dir)
+    try:
+        with path.open("x", encoding="utf-8") as stream:
+            stream.write(now_iso() + "\n")
+    except FileExistsError:
+        pass  # already requested: the first request's timestamp stands
+    except OSError as exc:
+        raise StateError(f"cannot write {path}: {exc}") from exc
+    return path
+
+
+def stop_requested(run_dir: str | Path) -> bool:
+    """Whether a stop was requested for this run (existence-only)."""
+    return stop_marker_path(run_dir).is_file()
 
 
 # ---------------------------------------------------------------------------

@@ -46,6 +46,25 @@ release has not been announced yet in the meta-release feed your channel
 (`lts` vs `devel`) reads; or `-proposed`/`-d` channel specifics. Check the
 run's `logs/attempt-1/preflight.log` for the upgrader's own message.
 
+### Verdict `stopped` (a stop was requested)
+
+`upgrade-verify stop` (from another terminal) or Ctrl-C in `run` ended
+the run at its next checkpoint — on purpose, so it is not a subject
+failure, but the exit code is still 1: CI must not read a stopped run
+as a pass. The container, both snapshots and all artifacts are kept, and
+the run is inspectable like any finished one (`status`, `compare`;
+`result.json`'s `errors` names the stop reason). Follow up with
+`upgrade-verify restore pre` or `upgrade-verify clean [RUN]`. Note the
+detached in-guest upgrade subject may keep running — the stop ends the
+*verification run*, not the process inside the container.
+
+If `stop` prints *"the run process (pid N) is gone — state stale"*,
+the run died without finalizing (crash, `kill -9`, host reboot): the
+recorded state is stale and the run will never finish — remove the
+leftovers with `upgrade-verify clean [RUN]`. The same applies to a run
+interrupted by a *second* Ctrl-C during its finalization (the run
+directory then has no `finished_at`/`result.json`).
+
 ### LXD connection and privilege errors
 
 - *"no LXD unix socket found"* — LXD is not installed (or the socket lives

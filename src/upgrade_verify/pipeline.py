@@ -27,7 +27,16 @@ with verdict ``aborted`` (upgrade-verify is built incrementally):
   probe (container Running, shell reachable, systemd up), the
   post-upgrade state collection + checks/assertions
   (:mod:`upgrade_verify.checks`), and the verdict phase that combines
-  them into the run's verdict (``pass`` only when nothing failed).
+  them into the run's verdict (``pass`` only when nothing failed);
+* increment "stop": an out-of-band stop request — the
+  ``stop-requested`` marker file the ``stop`` verb drops into the run
+  dir (:mod:`upgrade_verify.state`) — is observed at the executor's
+  phase-loop head, the upgrade poll-tick head, the upgrade
+  attempt-loop head (BEFORE any retry snapshot restore) and the
+  health-probe loop head; the run then ends cleanly with verdict
+  ``stopped`` (exit 1), archiving an interrupted attempt's logs
+  first. Ctrl-C in ``run`` reaches the same verdict through
+  :meth:`Pipeline.finalize_stopped`.
 
 On every phase transition the executor appends an ``events.jsonl`` line
 and atomically rewrites ``state.json`` (see :mod:`upgrade_verify.state`),
@@ -68,7 +77,8 @@ PHASE_SKIPPED = "skipped"
 PHASE_STATUSES = (PHASE_PENDING, PHASE_RUNNING, PHASE_DONE, PHASE_FAILED,
                   PHASE_SKIPPED)
 
-# -- run verdicts (proposal §5: pass | fail | no_upgrade | aborted) --------
+# -- run verdicts (proposal §5: pass | fail | no_upgrade | aborted;
+#    inc. "stop" adds `stopped`) -------------------------------------------
 #: All enabled checks and assertions passed (reached from increment 7).
 VERDICT_PASS = "pass"
 #: A phase failed (including by timeout).
@@ -77,12 +87,20 @@ VERDICT_FAIL = "fail"
 VERDICT_ABORTED = "aborted"
 #: The subject reported there is nothing to upgrade (increment 6).
 VERDICT_NO_UPGRADE = "no_upgrade"
+#: An out-of-band stop was requested (the ``stop`` verb's marker or
+#: Ctrl-C) — a normal finished run, NOT a failure of the subject.
+VERDICT_STOPPED = "stopped"
 
 #: Error recorded for a phase whose behaviour has not landed yet.
 NOT_IMPLEMENTED_MESSAGE = (
     "phase not implemented yet — upgrade-verify is built incrementally; "
     "the behaviour for this phase arrives with a later increment"
 )
+
+#: Error recorded for the phase that was in flight when the user hit
+#: Ctrl-C (:meth:`Pipeline.finalize_stopped` — the run's ``run``
+#: command converts the interrupt into verdict ``stopped``).
+INTERRUPTED_MESSAGE = "interrupted by the user (Ctrl-C)"
 
 
 class PhaseError(Exception):
@@ -94,11 +112,14 @@ class PhaseError(Exception):
 class RunStop(Exception):
     """A phase callable raises this to stop the run *cleanly* with a
     specific verdict — used by the upgrade phase's no-op detection
-    (``do-release-upgrade -c`` → verdict ``no_upgrade``, exit 0).
+    (``do-release-upgrade -c`` → verdict ``no_upgrade``, exit 0) and
+    by the stop path (marker observed mid-run → verdict ``stopped``,
+    exit 1).
 
     The phase itself counts as ``done`` (it did its job: it determined
-    there is nothing to verify); the remaining phases are marked
-    ``skipped`` and the run finishes with the carried verdict.
+    there is nothing to verify — or, for a stop, it carried the run to
+    its next checkpoint); the remaining phases are marked ``skipped``
+    and the run finishes with the carried verdict.
     """
 
     def __init__(self, verdict: str, reason: str):
@@ -723,6 +744,22 @@ OUTCOME_SUCCESS = "success"
 OUTCOME_FAILED = "failed"
 OUTCOME_NO_UPGRADE = "no_upgrade"
 OUTCOME_CANCELLED = "cancelled"
+#: A stop was requested while the attempt was in flight (inc. "stop").
+OUTCOME_STOPPED = "stopped"
+
+
+def _stop_requested(ctx: PhaseContext) -> bool:
+    """Whether an out-of-band stop was requested for this run (the
+    ``stop-requested`` marker in the run dir — see
+    :func:`upgrade_verify.state.request_stop`)."""
+    return state_module.stop_requested(ctx.store.run_dir)
+
+
+def _raise_stopped(ctx: PhaseContext, reason: str) -> RunStop:
+    """Journal one ``log`` line and build the :class:`RunStop` that
+    ends the run with verdict ``stopped`` at the calling checkpoint."""
+    ctx.log("stop requested — ending the run with verdict 'stopped'")
+    return RunStop(VERDICT_STOPPED, reason)
 
 
 @dataclass(frozen=True)
@@ -822,7 +859,9 @@ def _poll_upgrade_attempt(
 ) -> _AttemptResult:
     """The hardened poll loop (proposal §5) — no path polls forever.
 
-    Every tick, in order: honour the phase's cancel event; read the
+    Every tick, in order: honour the phase's cancel event; observe the
+    out-of-band stop marker (→ :data:`OUTCOME_STOPPED`, the caller
+    archives and ends the run); read the
     runner's rc (present → done; malformed → immediate failure); tail
     ``main.log`` incrementally (sub-step events); check container
     liveness (not Running, or the started marker vanished after being
@@ -854,6 +893,13 @@ def _poll_upgrade_attempt(
         # tick and abort immediately — no LXD call, no state write.
         if ctx.cancel_event.is_set():
             return _AttemptResult(OUTCOME_CANCELLED)
+        # Out-of-band stop (inc. "stop"): same immediacy as the cancel
+        # check — the attempt ends before any further LXD call, and
+        # the caller archives the logs and raises RunStop.
+        if _stop_requested(ctx):
+            ctx.log("stop requested — ending the upgrade attempt at "
+                    "its next checkpoint")
+            return _AttemptResult(OUTCOME_STOPPED)
 
         rc_state, rc_value = _read_runner_rc(instance)
         if rc_state == "present":
@@ -1076,7 +1122,9 @@ def _run_upgrade_attempt(
     only) → detached runner launch → the poll loop → the per-attempt
     log archive. ``record`` (the run-state entry) is updated with the
     attempt's outcome; on cancellation nothing further is touched — the
-    executor has already failed the phase.
+    executor has already failed the phase. On an out-of-band stop
+    (inc. "stop") the attempt is still archived — with the stopped rc
+    text — and ends with outcome ``stopped``; no retry restore follows.
     """
     from . import upgrader
 
@@ -1148,10 +1196,24 @@ def _run_upgrade_attempt(
             f"{upgrader.RUN_RC_PATH} every {POLL_INTERVAL:.0f}s "
             f"(deadline {manifest_module.format_duration(timeout_seconds)})")
 
-    # -- the poll loop (bounded; observes the cancel event) --------------
+    # -- the poll loop (bounded; observes the cancel event and the
+    #    out-of-band stop marker) ------------------------------------------
     poll = _poll_upgrade_attempt(ctx, instance, deadline, timeout_seconds)
     if cancelled():
         return finish(OUTCOME_CANCELLED)
+
+    if poll.outcome == OUTCOME_STOPPED:
+        # A stop was requested mid-attempt (inc. "stop"). The "every
+        # attempt archives" invariant still holds — with the stop
+        # reason in place of an exit code — and NO retry snapshot
+        # restore follows: the run ends with verdict `stopped`.
+        _archive_attempt_logs(
+            ctx, instance, number, rc_text="stopped (stop requested)")
+        return finish(
+            OUTCOME_STOPPED,
+            error="stop requested while the upgrade attempt was in "
+                  "flight",
+        )
 
     if poll.outcome == "finished":
         exit_code = poll.exit_code
@@ -1185,7 +1247,10 @@ def _phase_upgrade(ctx: PhaseContext) -> None:
     runner and the poll loop; every attempt's logs are archived to
     ``logs/attempt-N/`` before any snapshot restore. A ``-c`` no-op
     stops the whole run cleanly (verdict ``no_upgrade``); an exhausted
-    retry budget fails the phase with the last attempt's error.
+    retry budget fails the phase with the last attempt's error. An
+    out-of-band stop (inc. "stop") ends the run cleanly with verdict
+    ``stopped`` — mid-attempt (the poll observes it) or between
+    attempts (the loop head observes it before any retry restore).
     """
     from . import lxd, upgrader
 
@@ -1225,6 +1290,13 @@ def _phase_upgrade(ctx: PhaseContext) -> None:
     for number in range(1, max_attempts + 1):
         if ctx.cancel_event.is_set():
             return  # the executor already failed this phase (timeout)
+        if _stop_requested(ctx):
+            # Out-of-band stop (inc. "stop") observed at the attempt-
+            # loop head — BEFORE the retry snapshot restore, so a
+            # stopped run never reverts the container it is about to
+            # leave behind for `restore pre`/`compare`.
+            raise _raise_stopped(
+                ctx, f"stop requested before attempt {number} started")
         if number > 1:
             ctx.log(f"attempt {number}/{max_attempts}: restoring the "
                     f"pre-upgrade snapshot first (the failed attempt's "
@@ -1256,6 +1328,12 @@ def _phase_upgrade(ctx: PhaseContext) -> None:
             raise RunStop(VERDICT_NO_UPGRADE,
                           result.error or "the subject reported no new "
                           "release")
+        if result.outcome == OUTCOME_STOPPED:
+            # Mid-attempt stop (inc. "stop"): the attempt's logs were
+            # archived by the attempt itself; end the run cleanly.
+            raise RunStop(VERDICT_STOPPED,
+                          result.error or "stop requested while the "
+                          "upgrade attempt was in flight")
         last_error = result.error or last_error
         ctx.log(f"attempt {number} failed: {last_error}")
     raise PhaseError(last_error)
@@ -1309,6 +1387,12 @@ def _phase_health_probe(ctx: PhaseContext) -> None:
     while True:
         if ctx.cancel_event.is_set():
             return  # the executor already failed this phase (timeout)
+        if _stop_requested(ctx):
+            # Out-of-band stop (inc. "stop") at the probe loop head —
+            # no further exec against the container.
+            raise _raise_stopped(
+                ctx, "stop requested while the health probe was "
+                     "waiting for systemd")
         try:
             result = lxd.run_command(
                 instance, ["sh", "-c", HEALTH_PROBE_SCRIPT])
@@ -1694,7 +1778,12 @@ class Pipeline:
           ``skipped``, verdict ``aborted``;
         * a phase raises :class:`RunStop` → ``done``, remaining phases
           ``skipped``, the run finishes cleanly with the carried verdict
-          (the upgrade phase's ``no_upgrade`` path);
+          (the upgrade phase's ``no_upgrade`` path; from inc. "stop"
+          also the ``stopped`` verdict the marker checkpoints raise);
+        * an out-of-band stop is requested (the ``stop-requested``
+          marker) → observed at the phase-loop head: that phase never
+          begins, all remaining phases are ``skipped`` and the run
+          finishes cleanly with verdict ``stopped``;
         * all phases succeed → verdict ``pass`` (from increment 7 on,
           the verdict phase may instead record ``fail``/``no_upgrade``
           in the run state itself — that value wins).
@@ -1703,6 +1792,21 @@ class Pipeline:
         verdict = VERDICT_PASS
         stop: RunStop | None = None
         for index, spec in enumerate(self.specs):
+            if _stop_requested(self.ctx):
+                # Out-of-band stop (inc. "stop") at the phase-loop head:
+                # this phase never begins (the in-flight blocking call
+                # of the previous phase has returned), the rest never
+                # runs — the run ends with verdict `stopped`.
+                self.ctx.log("stop requested — ending the run before "
+                             f"phase '{spec.id}'")
+                stop = RunStop(
+                    VERDICT_STOPPED,
+                    f"stop requested — the run ends before phase "
+                    f"'{spec.id}'",
+                )
+                self._complete(index, spec, PHASE_SKIPPED)
+                self._skip_rest(index)
+                break
             self._begin(index, spec)
             error, duration, is_abort, phase_stop = self._run_phase(spec)
             if error is None:
@@ -1737,3 +1841,45 @@ class Pipeline:
             event["reason"] = stop.reason
         self._notify(event)
         return verdict
+
+    def finalize_stopped(self, reason: str) -> str:
+        """Finish the run as ``stopped`` after an out-of-band
+        interruption — the Ctrl-C path of ``run`` (inc. "stop").
+
+        The caller has already set the context's cancel event (the
+        abandoned phase worker is thereby silenced). This method leaves
+        state.json/events.jsonl exactly as a normally finished run: the
+        phase that was in flight is failed with ``reason`` (the
+        :meth:`Pipeline.execute` contract cannot be used — the worker
+        thread was interrupted, not the phase callable), the remaining
+        phases are ``skipped``, the verdict is ``stopped`` with
+        ``finished_at`` set and the final ``run`` event is appended —
+        so the CLI can build ``result.json`` from the coherent state
+        afterwards. A second Ctrl-C during this finalization is not
+        caught: it exits immediately.
+        """
+        state = self.ctx.state
+        current = state.get("current_phase")
+        index = next(
+            (i for i, s in enumerate(self.specs) if s.id == current), -1
+        )
+        if index >= 0:
+            self._complete(index, self.specs[index], PHASE_FAILED,
+                           error=reason)
+            self._skip_rest(index)
+        else:
+            # No phase was in flight (interrupted between phases): all
+            # of them are pending — everything is skipped.
+            self._skip_rest(-1)
+        state["verdict_reason"] = reason
+        state["finished_at"] = state_module.now_iso()
+        state["verdict"] = VERDICT_STOPPED
+        self._persist()
+        self._notify({
+            "ts": state_module.now_iso(),
+            "type": "run",
+            "status": "finished",
+            "verdict": VERDICT_STOPPED,
+            "reason": reason,
+        })
+        return VERDICT_STOPPED

@@ -37,7 +37,7 @@ DOC_PAGES = (
 )
 
 #: Every verb the CLI implements, and every flag it accepts.
-VERBS = ("run", "status", "restore", "compare", "clean")
+VERBS = ("run", "status", "restore", "compare", "stop", "clean")
 FLAGS = (
     "--dir", "--manifest", "--pool",          # global
     "--version", "--quiet", "--verbose",     # global
@@ -45,6 +45,7 @@ FLAGS = (
     "--watch",                                # status
     "--json",                                 # status / compare
     "--remove-newer-snapshots", "--run",      # restore
+    "--wait",                                 # stop
     "--all", "--force",                       # clean (--dry-run shared)
 )
 
@@ -60,7 +61,7 @@ CHECK_IDS = (
     "health_probe", "upgrade_log_clean", "assertions_pass",
     "flavor_seed_preserved",
 )
-VERDICTS = ("`pass`", "`fail`", "`no_upgrade`", "`aborted`")
+VERDICTS = ("`pass`", "`fail`", "`no_upgrade`", "`aborted`", "`stopped`")
 
 
 def read(path: Path) -> str:

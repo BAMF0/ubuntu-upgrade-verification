@@ -88,6 +88,15 @@ The verdict phase combines the recorded checks and assertions:
 - **`no_upgrade`** — the subject reported there is nothing to upgrade
   (the published/proposed `-c` preflight found no new release);
   environmental, not a failure; exit code 0.
+- **`stopped`** — a stop was requested out of band: the `stop` verb from
+  another terminal, or Ctrl-C in `run`. The run is a *normal finished
+  run* — the phase in flight is failed with a clear error (`interrupted
+  by the user (Ctrl-C)` for Ctrl-C), the remaining phases are skipped,
+  an interrupted upgrade attempt still archives its logs, and
+  `state.json`/`events.jsonl`/`result.json` are coherent — but it is
+  never read as a pass: the exit code is 1. The `verdict_reason` lands
+  at the head of `result.json`'s `errors`, so the summary explains the
+  stop.
 - **`aborted`** — a defensive verdict for a run stopped at a phase with no
   behaviour registered; with the pipeline complete it should not occur — a
   phase failure is `fail`.
@@ -97,9 +106,9 @@ counts as `fail`, never as a silent pass.
 
 ## `result.json` and the summary
 
-Every finished run — `pass`, `fail`, `no_upgrade`, even an early phase
-failure — writes `result.json` into its run directory and prints the
-human-readable summary. The result carries the environment metadata (LXD
+Every finished run — `pass`, `fail`, `no_upgrade`, `stopped`, even an
+early phase failure — writes `result.json` into its run directory and
+prints the human-readable summary. The result carries the environment metadata (LXD
 version, project/pool/instance, architecture, image string/server/alias —
 the provenance to cite), the `base`/`target` releases, the upgrader command
 record, the attempt count, and every check and assertion with its status and

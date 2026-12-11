@@ -1,20 +1,22 @@
 """Command-line interface for upgrade-verify.
 
 Verbs (proposal §6): ``run``, ``status``, ``restore``, ``compare``,
-``clean``. Global flags: ``--dir``, ``--manifest``, ``--pool`` plus
-the ``--quiet``/``--verbose`` verbosity pair — every one accepted
-before or after the verb, and rendered in help under a ``global
-options`` group. The main parser alone also takes ``--version``.
-``run`` additionally accepts ``--dry-run``, ``--project`` and
-``--arg``, ``status`` accepts ``--watch`` and ``--json`` plus an
-optional ``RUN`` argument, ``restore`` takes a required
-``{pre,post}`` snapshot selector plus an optional ``RUN`` argument
-(or its equivalent flag form ``--run RUN``), ``compare`` accepts
-``--json`` plus an optional ``RUN`` argument, and ``clean`` accepts
-``--all``, ``--force``, ``--dry-run`` plus an optional ``RUN``
-argument.
+``clean``, ``stop``. Global flags: ``--dir``, ``--manifest``,
+``--pool`` plus the ``--quiet``/``--verbose`` verbosity pair — every
+one accepted before or after the verb, and rendered in help under a
+``global options`` group. The main parser alone also takes
+``--version``. ``run`` additionally accepts ``--dry-run``,
+``--project`` and ``--arg``, ``status`` accepts ``--watch`` and
+``--json`` plus an optional ``RUN`` argument, ``restore`` takes a
+required ``{pre,post}`` snapshot selector plus an optional ``RUN``
+argument (or its equivalent flag form ``--run RUN``), ``compare``
+accepts ``--json`` plus an optional ``RUN`` argument, ``stop``
+accepts ``--wait`` plus an optional ``RUN`` argument, and ``clean``
+accepts ``--all``, ``--force``, ``--dry-run`` plus an optional
+``RUN`` argument.
 
-Exit codes: ``0`` pass, ``1`` fail, ``2`` tool/usage error.
+Exit codes: ``0`` pass, ``1`` fail (or ``stopped``), ``2``
+tool/usage error.
 
 Verbosity — additive only; neither flag ever changes a command's
 RESULT or its exit code, and the two cannot be combined (rejected
@@ -71,7 +73,13 @@ force-delete and ``--dry-run`` to list without removing. A CLI
 review pass then rounded the surface off additively: ``--version``,
 the ``--quiet``/``--verbose`` pair, the ``global options`` help
 group, the main-help ``Examples:`` block, ``status --json`` and
-``restore --run``.
+``restore --run``. The "stop" increment added ``stop [RUN] [--wait]``
+— an out-of-band stop request (a marker file the pipeline observes at
+its checkpoints; pylxd-free, usable concurrently like
+``status --watch``) — plus Ctrl-C handling in ``run``: both end the
+run cleanly with verdict ``stopped`` (exit 1), keeping the container,
+snapshots and artifacts; the initial run state records the running
+``pid`` so ``stop`` can detect a stale (dead-pid) run.
 """
 
 from __future__ import annotations
@@ -79,6 +87,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 import time
 from collections.abc import Callable, Sequence
@@ -217,8 +226,11 @@ def build_parser() -> argparse.ArgumentParser:
         name: str,
         help_text: str,
         configure: Callable[[argparse.ArgumentParser], None] | None = None,
+        description: str | None = None,
     ) -> None:
-        subparser = verbs.add_parser(name, help=help_text)
+        subparser = verbs.add_parser(
+            name, help=help_text, description=description
+        )
         _add_global_flags(
             subparser,
             suppress=True,
@@ -350,6 +362,21 @@ def build_parser() -> argparse.ArgumentParser:
                  "the testing directory)",
         )
 
+    def configure_stop(stop_parser: argparse.ArgumentParser) -> None:
+        stop_parser.add_argument(
+            "--wait",
+            action="store_true",
+            help="block until the run finishes and report its verdict",
+        )
+        stop_parser.add_argument(
+            "run",
+            nargs="?",
+            default=None,
+            metavar="RUN",
+            help="run id or directory name (default: the newest run in "
+                 "the testing directory)",
+        )
+
     add_verb("run", "run an upgrade verification", configure_run)
     add_verb(
         "status", "show a run's checklist (phases, timings, verdict)",
@@ -364,6 +391,20 @@ def build_parser() -> argparse.ArgumentParser:
         "compare",
         "diff a run's pre/post-upgrade states (packages, os-release, sources)",
         configure_compare,
+    )
+    add_verb(
+        "stop",
+        "request that an in-flight run stops (verdict 'stopped', exit 1)",
+        configure_stop,
+        description=(
+            "request that an in-flight run stops; the run stops at its "
+            "next checkpoint with verdict 'stopped' (exit 1), keeping "
+            "the container, snapshots and artifacts. Follow up with "
+            "'upgrade-verify restore pre' to inspect the pre-upgrade "
+            "system or 'upgrade-verify clean [RUN]' to remove the "
+            "container — the detached in-guest upgrade subject may "
+            "keep running."
+        ),
     )
     add_verb(
         "clean",
@@ -453,9 +494,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
     that reaches the verdict phase gets its checks+assertions recorded
     and exits 0 (``pass``) or 1 (``fail``); ``result.json`` and the
     human-readable summary are written from the completed run state —
-    uniformly, so an early phase failure or the upgrade phase's
-    ``no_upgrade`` clean stop still produce both (the no-op keeps
-    exiting 0: environmental, not a failure).
+    uniformly, so an early phase failure, the upgrade phase's
+    ``no_upgrade`` clean stop or the "stop" increment's ``stopped``
+    verdict still produce both (the no-op keeps exiting 0:
+    environmental, not a failure). Ctrl-C during the pipeline (inc.
+    "stop") finalizes the run as verdict ``stopped`` — the interrupted
+    phase is failed with a clear error, ``result.json`` is still
+    written exactly once, and the exit code is 1. A second Ctrl-C
+    during that finalization exits immediately.
     """
     # The manifest is loaded and validated BEFORE any LXD/pipeline
     # import (increment 5 review follow-up): a missing or invalid
@@ -528,6 +574,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
     run_state_dict = {
         "schema_version": run_state.STATE_SCHEMA_VERSION,
         "run_id": run_id,
+        # The running process's id (inc. "stop"): written in this very
+        # first state write so any readable state.json carries it —
+        # `stop` checks it to detect a stale (dead-pid) run.
+        "pid": os.getpid(),
         "manifest": {"path": str(loaded.path), "sha256": manifest_sha},
         "image": resolved_manifest.image,
         "image_server": plan.image.server,
@@ -581,6 +631,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"upgrade-verify: run state became unwritable: {exc}",
               file=sys.stderr)
         return EXIT_ERROR
+    except KeyboardInterrupt:
+        # Ctrl-C (inc. "stop"): set the cancel event so the abandoned
+        # phase worker is silenced (the context's guards make its
+        # state/event writes no-ops), then finalize the run as
+        # `stopped` BEFORE the normal result write below — so
+        # result.json is written exactly once, from the coherent
+        # finished state. A second Ctrl-C during this finalization is
+        # not caught: it exits immediately.
+        context.cancel_event.set()
+        executor.finalize_stopped(pipeline.INTERRUPTED_MESSAGE)
+        verdict = pipeline.VERDICT_STOPPED
 
     # -- result.json + human-readable summary ------------------------------
     # The verdict phase recorded the checks' verdict in the run state;
@@ -615,6 +676,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
             "events are coherent and 'upgrade-verify status' renders them.",
             file=sys.stderr,
         )
+        return EXIT_FAIL
+    if verdict == pipeline.VERDICT_STOPPED:
+        # The run ended at the user's request (the `stop` marker from
+        # another terminal, or Ctrl-C here): a normal finished run —
+        # container, snapshots and artifacts kept — but never read as
+        # a pass, hence exit 1 (inc. "stop").
+        reason = run_state_dict.get("verdict_reason") \
+            or pipeline.INTERRUPTED_MESSAGE
+        print(f"run stopped — {reason}", flush=True)
+        print(f"verdict: {verdict}", flush=True)
+        print(f"result: {run_dir / 'result.json'}", flush=True)
         return EXIT_FAIL
     if verdict == pipeline.VERDICT_NO_UPGRADE:
         # User decision (proposal §6): the subject reported there is
@@ -806,6 +878,154 @@ def _watch_run_json(
         return None
 
     return _poll_run(run_dir, interval=interval, tick=tick)
+
+
+# ---------------------------------------------------------------------------
+# stop: request that an in-flight run stops (marker file; pylxd-free)
+# ---------------------------------------------------------------------------
+
+
+#: How many times ``stop`` re-reads a just-created run's state.json
+#: before reporting "not initialised" (B1: :func:`new_run_dir` creates
+#: the directory before the first ``write_state``). Attempts ×
+#: interval is a brief wait; the sleep goes through ``cli.time`` so
+#: tests can script it.
+STOP_STATE_ATTEMPTS = 10
+#: Sleep between those retries (seconds).
+STOP_STATE_INTERVAL = 0.2
+
+
+def _cmd_stop(args: argparse.Namespace) -> int:
+    """Request that an in-flight run stops (inc. "stop"): create the
+    run's ``stop-requested`` marker; the pipeline observes it at its
+    checkpoints and the run ends cleanly with verdict ``stopped``
+    (exit 1), keeping the container, both snapshots and all artifacts.
+
+    Pylxd-free by design — the verb only touches the run directory,
+    so it is safe to use concurrently with a live ``run`` (exactly
+    like ``status --watch``). ``RUN`` resolves like every other verb
+    (default: the newest run). Edge cases: an already-finished run is
+    reported as such (exit 0, no marker); a not-yet-initialised run
+    (directory created, state.json not yet written) is retried briefly
+    and then reported clearly (exit 2); a run whose recorded process
+    is gone is stale (exit 2, pointing at ``clean``); a repeated stop
+    reports the existing request (exit 0). ``--wait`` then polls until
+    the run finishes and reports its verdict (exit 0 — the request
+    succeeded; the run's own exit code belongs to ``run``).
+    """
+    from . import state as run_state
+
+    testing_dir = Path(args.dir) if args.dir else Path.cwd()
+    try:
+        run_dir = run_state.resolve_run(testing_dir, args.run)
+    except run_state.StateError as exc:
+        print(f"upgrade-verify: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    _verbose_line(args, f"run directory: {run_dir.resolve()}")
+
+    # B1: the run directory exists for a moment before its first
+    # state.json write (new_run_dir creates it; _cmd_run writes the
+    # state right after) — retry briefly instead of crashing. A stop
+    # request is only meaningful once the run records itself.
+    state: dict[str, Any] | None = None
+    for _ in range(STOP_STATE_ATTEMPTS):
+        try:
+            state = run_state.read_state(run_dir)
+            break
+        except run_state.StateError:
+            time.sleep(STOP_STATE_INTERVAL)
+    if state is None:
+        print(
+            f"upgrade-verify: run {run_dir.name} has not initialised "
+            "its state yet — try again",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+
+    run_id = state.get("run_id") or run_dir.name
+
+    if state.get("finished_at"):
+        print(f"run {run_id} is already finished — nothing to stop")
+        return EXIT_PASS
+
+    # Stale-run detection (the pid is recorded in the very first state
+    # write, so any readable state.json carries it). A dead pid means
+    # the run is stale and will never observe the marker. Permission
+    # errors mean the process exists under another user → alive; any
+    # other liveness error proves nothing — treat the run as alive
+    # (the marker is idempotent and harmless either way).
+    pid = state.get("pid")
+    if pid is not None:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            print(
+                f"upgrade-verify: the run process (pid {pid}) is gone — "
+                "state stale; use 'upgrade-verify clean [RUN]'",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+        except PermissionError:
+            pass  # exists, but belongs to another user → alive
+        except (TypeError, ValueError, OSError):
+            pass  # not a usable pid: liveness cannot be disproved
+
+    already = run_state.stop_requested(run_dir)
+    if not already:
+        try:
+            run_state.request_stop(run_dir)
+        except run_state.StateError as exc:
+            print(f"upgrade-verify: {exc}", file=sys.stderr)
+            return EXIT_ERROR
+
+    # The request's result output (stdout): what was requested, and
+    # the follow-ups the stopped run composes with.
+    if already:
+        print(f"a stop was already requested for run {run_id} — the "
+              "run stops at its next checkpoint")
+    else:
+        print(f"stop requested for run {run_id} — the run stops at "
+              "its next checkpoint with verdict 'stopped' (exit 1)")
+    print("the container, both snapshots and all artifacts are kept; "
+          "the detached in-guest upgrade subject may keep running")
+    print("follow up with 'upgrade-verify status --watch', then "
+          "'upgrade-verify restore pre' to inspect the pre-upgrade "
+          "system or 'upgrade-verify clean [RUN]' to remove the "
+          "container")
+
+    if args.wait:
+        if not args.quiet:
+            print(f"waiting for run {run_id} to finish…")
+        return _wait_run_finished(run_dir, run_id)
+    return EXIT_PASS
+
+
+def _wait_run_finished(
+    run_dir: Path, run_id: str, *, interval: float = WATCH_INTERVAL
+) -> int:
+    """``stop --wait``: poll the run (the shared ``--watch`` shape)
+    until it finishes, then report its verdict. Exit 0 — the stop
+    request itself succeeded; the run's own exit code is the ``run``
+    invocation's. Ctrl-C stops waiting and exits 0 (the marker stays:
+    the run still honors it)."""
+    from . import state as run_state
+
+    def tick() -> int | None:
+        try:
+            state = run_state.read_state(run_dir)
+        except run_state.StateError as exc:
+            print(f"upgrade-verify: {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        if not state.get("finished_at"):
+            return None
+        print(f"run {run_id} finished — verdict: {state.get('verdict')}")
+        print(f"result: {run_dir / 'result.json'}")
+        return EXIT_PASS
+
+    return _poll_run(
+        run_dir, interval=interval, tick=tick,
+        on_interrupt=lambda: print(),
+    )
 
 
 def _clean_project_name(
@@ -1255,7 +1475,10 @@ def dispatch(args: argparse.Namespace) -> int:
     Increment 8: every verb is implemented — ``run`` (full pipeline,
     result.json + summary), ``status``/``status --watch``,
     ``restore {pre,post}``, ``compare`` and the complete ``clean``
-    (run-scoped default, ``--all``, ``--force``, ``--dry-run``).
+    (run-scoped default, ``--all``, ``--force``, ``--dry-run``); the
+    "stop" increment added ``stop [RUN] [--wait]`` (an out-of-band
+    stop request, and Ctrl-C in ``run``, both ending with verdict
+    ``stopped``).
     ``--quiet`` and ``--verbose`` are mutually exclusive — checked
     here, after parsing and before any verb runs.
     """
@@ -1275,6 +1498,8 @@ def dispatch(args: argparse.Namespace) -> int:
         return _cmd_restore(args)
     if args.verb == "compare":
         return _cmd_compare(args)
+    if args.verb == "stop":
+        return _cmd_stop(args)
     if args.verb == "clean":
         return _cmd_clean(args)
     raise AssertionError(  # pragma: no cover — argparse rejects others

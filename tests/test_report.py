@@ -93,7 +93,7 @@ class TestBuildResult:
         state = complete_state(tmp_path)
         result = report.build_result(state, run_dir)
 
-        assert result["schema_version"] == 1
+        assert result["schema_version"] == report.RESULT_SCHEMA_VERSION
         assert result["run_id"] == "noble-lts-2026-12-11T09-00-00"
         assert result["started_at"] == state["started_at"]
         assert result["finished_at"] == state["finished_at"]
