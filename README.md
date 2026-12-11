@@ -124,9 +124,9 @@ that is: `upgrade-verify run --pool <name>` (or persist it — see
 | `upgrade-verify run` | Run a verification: provision, upgrade, check. |
 | `upgrade-verify run --dry-run` | Validate the manifest and print the resolved plan; no LXD touched. |
 | `upgrade-verify run --project P --arg V` | Override `lxd.project`; append an extra upgrader argument (repeatable). |
-| `upgrade-verify status [RUN]` | Render a run's checklist (phases, timings, errors, verdict). |
+| `upgrade-verify status [RUN]` | Render a run's checklist (phases, timings, errors, verdict); `--json` prints the run's `state.json` as machine-readable JSON. |
 | `upgrade-verify status --watch` | Re-render every second until the run finishes. |
-| `upgrade-verify restore {pre,post} [RUN]` | Switch a finished run's instance to its pre/post-upgrade snapshot. |
+| `upgrade-verify restore {pre,post} [RUN]` | Switch a finished run's instance to its pre/post-upgrade snapshot; `--run RUN` is the flag form of `RUN`. |
 | `upgrade-verify restore pre --remove-newer-snapshots` | …deleting newer snapshots first (required on zfs-style pools). |
 | `upgrade-verify compare [--json] [RUN]` | Diff a run's collected pre/post states. |
 | `upgrade-verify clean [RUN]` | Remove a run's instance (and the project once empty). |
@@ -134,9 +134,14 @@ that is: `upgrade-verify run --pool <name>` (or persist it — see
 
 All verbs accept the global flags `--dir DIR` (testing directory, default:
 current directory), `--manifest PATH` (default: `DIR/upgrade-test.yaml`) and
-`--pool POOL`, before or after the verb (a value after the verb wins). The
-optional `RUN` argument names a run directory (exact name or unambiguous
-prefix; default: the newest run in the testing directory).
+`--pool POOL`, before or after the verb (a value after the verb wins), plus
+`--quiet` (silence progress narration; each command's result output and
+errors stay), `--verbose` (extra diagnostics on stderr, e.g. the resolved
+plan and the resolved run/testing directory — stdout is never touched, so
+machine output stays clean) and `upgrade-verify --version`; `--quiet` and
+`--verbose` cannot be combined. The optional `RUN` argument names a run
+directory (exact name or unambiguous prefix; default: the newest run in the
+testing directory).
 
 Exit codes: `0` pass and `no_upgrade`; `1` fail (or the defensive
 `aborted`); `2` tool or usage error.

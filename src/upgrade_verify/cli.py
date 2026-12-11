@@ -1,15 +1,47 @@
 """Command-line interface for upgrade-verify.
 
 Verbs (proposal §6): ``run``, ``status``, ``restore``, ``compare``,
-``clean``. Global flags: ``--dir``, ``--manifest``, ``--pool``; ``run``
-additionally accepts ``--dry-run``, ``--project`` and ``--arg``,
-``status`` accepts ``--watch`` plus an optional ``RUN`` argument,
-``restore`` takes a required ``{pre,post}`` snapshot selector plus an
-optional ``RUN`` argument, ``compare`` accepts ``--json`` plus an
-optional ``RUN`` argument, and ``clean`` accepts ``--all``,
-``--force``, ``--dry-run`` plus an optional ``RUN`` argument.
+``clean``. Global flags: ``--dir``, ``--manifest``, ``--pool`` plus
+the ``--quiet``/``--verbose`` verbosity pair — every one accepted
+before or after the verb, and rendered in help under a ``global
+options`` group. The main parser alone also takes ``--version``.
+``run`` additionally accepts ``--dry-run``, ``--project`` and
+``--arg``, ``status`` accepts ``--watch`` and ``--json`` plus an
+optional ``RUN`` argument, ``restore`` takes a required
+``{pre,post}`` snapshot selector plus an optional ``RUN`` argument
+(or its equivalent flag form ``--run RUN``), ``compare`` accepts
+``--json`` plus an optional ``RUN`` argument, and ``clean`` accepts
+``--all``, ``--force``, ``--dry-run`` plus an optional ``RUN``
+argument.
 
 Exit codes: ``0`` pass, ``1`` fail, ``2`` tool/usage error.
+
+Verbosity — additive only; neither flag ever changes a command's
+RESULT or its exit code, and the two cannot be combined (rejected
+with exit 2 in :func:`dispatch`, after parsing):
+
+* ``--quiet`` silences streamed/periodic progress narration on
+  stdout while keeping each command's result output and every error
+  (errors are on stderr regardless). Per verb: ``run`` skips the
+  live checklist (the pipeline gets ``on_event=None``), the
+  ``starting run`` banner and the pre-summary lines, but still
+  writes ``state.json``/``result.json`` and still prints the final
+  human-readable summary — and the ``no_upgrade`` result lines.
+  ``clean`` suppresses the destructive run's narration ("cleaning
+  …", "removing …", "deleting …"): on success it prints nothing and
+  the exit code carries the outcome, while a ``--dry-run``'s
+  listing — the requested result — is never suppressed. ``status``,
+  ``compare`` and ``restore`` are no-ops under ``--quiet`` (their
+  printed output IS the result).
+* ``--verbose`` ADDS diagnostics on stderr only — stdout, including
+  machine output such as ``status --json``, is never touched. The
+  real ``run`` writes its resolved plan
+  (:func:`manifest.format_plan`) to stderr before executing, and
+  every verb that resolves a directory writes one line: ``run
+  directory: <abs path>`` for ``status``/``restore``/``compare``
+  and run-scoped ``clean``; ``run`` and the whole-project ``clean
+  --all``/``--force`` resolve no run, so they print ``testing
+  directory: <abs path>`` instead.
 
 Increment 2 implemented ``run --dry-run`` (validated plan, no LXD).
 Increment 3 implemented the scaffolding ``clean`` (project instances,
@@ -35,7 +67,11 @@ flight, clear errors when the container or snapshot is gone), and
 ``clean`` gains its final shape — run-scoped by default (the newest
 run's container plus, when the project becomes empty, the project),
 ``--all`` for the whole tool project, ``--force`` for a raw project
-force-delete and ``--dry-run`` to list without removing.
+force-delete and ``--dry-run`` to list without removing. A CLI
+review pass then rounded the surface off additively: ``--version``,
+the ``--quiet``/``--verbose`` pair, the ``global options`` help
+group, the main-help ``Examples:`` block, ``status --json`` and
+``restore --run``.
 """
 
 from __future__ import annotations
@@ -49,6 +85,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from . import __version__ as TOOL_VERSION
 from . import config, manifest
 
 #: Exit code: verification passed.
@@ -59,36 +96,81 @@ EXIT_FAIL = 1
 EXIT_ERROR = 2
 
 
-def _add_global_flags(
-    parser: argparse.ArgumentParser, *, suppress: bool = False
-) -> None:
-    """Add the global ``--dir``/``--manifest``/``--pool`` flags to ``parser``.
+def _verbose_line(args: argparse.Namespace, line: str) -> None:
+    """Write one ``--verbose`` diagnostic — to stderr, never stdout.
 
-    Used both on the main parser (real defaults) and on every subparser
-    (``suppress=True``): subparser defaults are suppressed so a flag placed
-    *before* the verb is not clobbered, while a value given *after* the verb
-    still wins.
+    Verbose diagnostics are strictly additive and never share a stream
+    with a command's (possibly machine-readable) result output.
     """
+    if args.verbose:
+        print(line, file=sys.stderr)
+
+
+def _narrate(args: argparse.Namespace, line: str) -> None:
+    """Print a progress-narration line unless ``--quiet`` silenced it.
+
+    Narration only — a command's result output never goes through here
+    (``--quiet`` never changes a RESULT). The destructive ``clean``
+    goes silent; a ``clean --dry-run``'s whole output is the requested
+    listing, so a dry run keeps its narration untouched.
+    """
+    if args.dry_run or not args.quiet:
+        print(line)
+
+
+def _add_global_flags(
+    parser: argparse.ArgumentParser,
+    *,
+    suppress: bool = False,
+    group: argparse._ArgumentGroup | None = None,
+) -> None:
+    """Add the global flags to ``parser`` (or to ``group``).
+
+    Covers ``--dir``/``--manifest``/``--pool`` and the
+    ``--quiet``/``--verbose`` verbosity pair. Used both on the main
+    parser (real defaults) and on every subparser (``suppress=True``):
+    subparser defaults are suppressed so a flag placed *before* the
+    verb is not clobbered, while a value given *after* the verb still
+    wins. ``group`` — an argument group created by the caller — only
+    changes where help renders the flags; parsing is identical.
+    """
+    target: argparse.ArgumentParser | argparse._ArgumentGroup = \
+        group or parser
     default = argparse.SUPPRESS if suppress else None
-    parser.add_argument(
+    target.add_argument(
         "--dir",
         default=default,
         metavar="DIR",
         help="testing directory holding upgrade-test.yaml and runs/ "
         "(default: current directory)",
     )
-    parser.add_argument(
+    target.add_argument(
         "--manifest",
         default=default,
         metavar="PATH",
         help="path to the manifest (default: DIR/upgrade-test.yaml)",
     )
-    parser.add_argument(
+    target.add_argument(
         "--pool",
         default=default,
         metavar="POOL",
         help="LXD storage pool for the tool project "
         "(default: $UPV_POOL, then config.toml, then host default)",
+    )
+    flag_default = argparse.SUPPRESS if suppress else False
+    target.add_argument(
+        "--quiet",
+        action="store_true",
+        default=flag_default,
+        help="suppress progress narration; the command's result "
+        "output and errors stay",
+    )
+    target.add_argument(
+        "--verbose",
+        action="store_true",
+        default=flag_default,
+        help="add diagnostics on stderr (the resolved plan, "
+        "run/testing directory)",
     )
 
 
@@ -101,9 +183,31 @@ def build_parser() -> argparse.ArgumentParser:
             "disposable LXD container or virtual machine, isolated in "
             "its own LXD project."
         ),
-        epilog="Exit codes: 0 pass, 1 fail, 2 tool/usage error.",
+        epilog=(
+            "Examples:\n"
+            "  upgrade-verify run --dry-run     validate the manifest "
+            "and print the resolved plan\n"
+            "  upgrade-verify run               run a verification "
+            "end-to-end\n"
+            "  upgrade-verify status --watch    follow a run's live "
+            "checklist until its verdict\n"
+            "\n"
+            "Exit codes: 0 pass, 1 fail, 2 tool/usage error."
+        ),
+        # RawDescription keeps the epilog's Examples: block on its own
+        # lines; per-argument help still wraps normally.
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    _add_global_flags(parser)
+    # Main parser only (the subparsers deliberately do not repeat it).
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"upgrade-verify {TOOL_VERSION}",
+        help=f"show the upgrade-verify version ({TOOL_VERSION}) and exit",
+    )
+    _add_global_flags(
+        parser, group=parser.add_argument_group("global options")
+    )
 
     verbs = parser.add_subparsers(
         title="verbs", dest="verb", metavar="VERB", required=True
@@ -115,7 +219,11 @@ def build_parser() -> argparse.ArgumentParser:
         configure: Callable[[argparse.ArgumentParser], None] | None = None,
     ) -> None:
         subparser = verbs.add_parser(name, help=help_text)
-        _add_global_flags(subparser, suppress=True)
+        _add_global_flags(
+            subparser,
+            suppress=True,
+            group=subparser.add_argument_group("global options"),
+        )
         if configure is not None:
             configure(subparser)
 
@@ -149,6 +257,13 @@ def build_parser() -> argparse.ArgumentParser:
             help="keep re-rendering the checklist until the run finishes",
         )
         status_parser.add_argument(
+            "--json",
+            action="store_true",
+            help="print the run's state.json as JSON instead of the "
+            "checklist; with --watch, emit it once after the run "
+            "finishes",
+        )
+        status_parser.add_argument(
             "run",
             nargs="?",
             default=None,
@@ -171,6 +286,17 @@ def build_parser() -> argparse.ArgumentParser:
                  "target first — required by copy-on-write pools "
                  "(e.g. zfs), which cannot roll back past a newer "
                  "snapshot",
+        )
+        restore_parser.add_argument(
+            # dest: the positional already owns "run" — a shared dest
+            # would make the two argv positions fight over one slot.
+            "--run",
+            dest="run_flag",
+            default=None,
+            metavar="RUN",
+            help="run id or directory name — alternative to the "
+                 "positional RUN (default: the newest run in the "
+                 "testing directory)",
         )
         restore_parser.add_argument(
             "run",
@@ -298,6 +424,7 @@ def _run_dry_run(args: argparse.Namespace) -> int:
     loaded = _load_manifest(args)
     if loaded is None:
         return EXIT_ERROR
+    _verbose_line(args, f"testing directory: {loaded.dir.resolve()}")
     pool, pool_source = _resolve_pool(args.pool)
     plan = manifest.resolve_plan(
         loaded,
@@ -336,6 +463,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     loaded = _load_manifest(args)
     if loaded is None:
         return EXIT_ERROR
+    _verbose_line(args, f"testing directory: {loaded.dir.resolve()}")
     from . import checklist, lxd, pipeline, report  # lazy: dry runs stay pylxd-free
     from . import state as run_state
 
@@ -348,6 +476,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
     plan = manifest.resolve_plan(
         loaded, project=args.project, extra_args=args.arg
     )
+    if args.verbose:
+        # The same resolved-plan block the dry run prints — a
+        # diagnostic on stderr, so stdout stays exactly as it was.
+        # trailer=False: this is a REAL run, so the block must not
+        # end with the dry run's "no LXD resources were touched"
+        # claim (it would be false here).
+        sys.stderr.write(manifest.format_plan(plan, trailer=False))
     resolved_manifest = plan.manifest
     project = plan.project
 
@@ -387,7 +522,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return EXIT_ERROR
 
     specs = pipeline.phase_specs(resolved_manifest)
-    live = checklist.LiveChecklist(specs)
+    # --quiet: no live checklist — the pipeline then gets on_event=None
+    # (its default) and streams nothing.
+    live = None if args.quiet else checklist.LiveChecklist(specs)
     run_state_dict = {
         "schema_version": run_state.STATE_SCHEMA_VERSION,
         "run_id": run_id,
@@ -425,16 +562,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"upgrade-verify: {exc}", file=sys.stderr)
         return EXIT_ERROR
 
-    print(f"starting run {run_id}")
-    print(f"  run dir:  {run_dir}")
-    origin = f" (from {pool_source})" if pool_source else ""
-    print(f"  LXD:      project '{project}', pool '{pool}'{origin}")
-    if resolved_manifest.lxd.type == "vm":
-        print(f"  instance: virtual machine "
-              f"(root disk {lxd.VM_ROOT_SIZE}, memory {lxd.VM_MEMORY})")
-    print(f"  image:    {resolved_manifest.image} "
-          f"(server {plan.image.server}, alias '{plan.image.alias}')")
-    print(flush=True)
+    if not args.quiet:
+        print(f"starting run {run_id}")
+        print(f"  run dir:  {run_dir}")
+        origin = f" (from {pool_source})" if pool_source else ""
+        print(f"  LXD:      project '{project}', pool '{pool}'{origin}")
+        if resolved_manifest.lxd.type == "vm":
+            print(f"  instance: virtual machine "
+                  f"(root disk {lxd.VM_ROOT_SIZE}, memory {lxd.VM_MEMORY})")
+        print(f"  image:    {resolved_manifest.image} "
+              f"(server {plan.image.server}, alias '{plan.image.alias}')")
+        print(flush=True)
 
     # -- execute -----------------------------------------------------------
     try:
@@ -449,8 +587,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     # both artifacts are materialized here from the COMPLETED state
     # (finished_at set) — uniformly for pass, fail, no_upgrade and the
     # defensive aborted path, so every finished run has a result.json.
-    print()
-    print(f"run directory: {run_dir}", flush=True)
+    if not args.quiet:
+        print()
+        print(f"run directory: {run_dir}", flush=True)
     result: dict | None = None
     try:
         result = report.build_result(run_state_dict, run_dir)
@@ -535,7 +674,12 @@ def _render_run(
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    """Render a run's checklist; ``--watch`` refreshes until it finishes."""
+    """Render a run's checklist; ``--watch`` refreshes until it finishes.
+
+    ``--json`` prints the run's ``state.json`` as pretty JSON instead —
+    machine output, so nothing else lands on stdout; with ``--watch``
+    the JSON is emitted exactly once, after the run finishes.
+    """
     from . import state as run_state
 
     testing_dir = Path(args.dir) if args.dir else Path.cwd()
@@ -544,21 +688,56 @@ def _cmd_status(args: argparse.Namespace) -> int:
     except run_state.StateError as exc:
         print(f"upgrade-verify: {exc}", file=sys.stderr)
         return EXIT_ERROR
+    _verbose_line(args, f"run directory: {run_dir.resolve()}")
+    if args.json:
+        if args.watch:
+            return _watch_run_json(run_dir)
+        return _render_run_json(run_dir)
     if not args.watch:
         return _render_run(run_dir)
     return _watch_run(run_dir)
 
 
-def _watch_run(
-    run_dir: Path, *, interval: float = WATCH_INTERVAL
+def _render_run_json(run_dir: Path) -> int:
+    """Print a run's state.json as pretty JSON; exit 2 when unreadable.
+
+    The machine-readable counterpart of :func:`_render_run`: the
+    recorded state is the whole stdout (serialized exactly the way
+    ``state.json`` itself is written), and an unreadable state takes
+    the usual exit-2 tool-error path.
+    """
+    from . import state as run_state
+
+    try:
+        state = run_state.read_state(run_dir)
+    except run_state.StateError as exc:
+        print(f"upgrade-verify: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    sys.stdout.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    return EXIT_PASS
+
+
+def _poll_run(
+    run_dir: Path,
+    *,
+    interval: float,
+    tick: Callable[[], int | None],
+    on_interrupt: Callable[[], None] | None = None,
 ) -> int:
-    """Live-refresh the checklist until the run finishes (Ctrl-C exits)."""
+    """The shared ``--watch`` loop: poll ``run_dir`` until it finishes.
+
+    Tolerates the run directory existing a moment before its first
+    state.json write (about 30 missing ticks) instead of failing;
+    Ctrl-C runs ``on_interrupt`` (the text watcher refreshes the
+    prompt line) and exits 0. ``tick`` runs whenever the state file is
+    readable: ``None`` keeps watching, an exit code ends the loop and
+    is returned. The ``--json`` watcher passes no ``on_interrupt`` so
+    its stdout stays machine-clean.
+    """
     from . import state as run_state
 
     missing_state = 0
     while True:
-        # The run directory may exist a moment before its first
-        # state.json write; tolerate that briefly instead of failing.
         if not run_state.state_path(run_dir).is_file():
             missing_state += 1
             if missing_state > 30:
@@ -569,20 +748,64 @@ def _watch_run(
                 return EXIT_ERROR
         else:
             missing_state = 0
-            code = _render_run(run_dir, clear=True)
-            if code != EXIT_PASS:
+            code = tick()
+            if code is not None:
                 return code
-            try:
-                finished = run_state.read_state(run_dir).get("finished_at")
-            except run_state.StateError:
-                finished = None
-            if finished:
-                return EXIT_PASS
         try:
             time.sleep(interval)
         except KeyboardInterrupt:
-            print()
+            if on_interrupt is not None:
+                on_interrupt()
             return EXIT_PASS
+
+
+def _watch_run(
+    run_dir: Path, *, interval: float = WATCH_INTERVAL
+) -> int:
+    """Live-refresh the checklist until the run finishes (Ctrl-C exits)."""
+    from . import state as run_state
+
+    def tick() -> int | None:
+        code = _render_run(run_dir, clear=True)
+        if code != EXIT_PASS:
+            return code
+        try:
+            finished = run_state.read_state(run_dir).get("finished_at")
+        except run_state.StateError:
+            finished = None
+        return EXIT_PASS if finished else None
+
+    return _poll_run(
+        run_dir, interval=interval, tick=tick, on_interrupt=lambda: print()
+    )
+
+
+def _watch_run_json(
+    run_dir: Path, *, interval: float = WATCH_INTERVAL
+) -> int:
+    """``status --json --watch``: one JSON dump, once the run finishes.
+
+    The same poll loop as the text watcher (a state file that appears
+    shortly is tolerated; Ctrl-C exits 0 without printing anything),
+    but nothing is rendered while the run is live — the single JSON
+    dump appears only after the run's ``finished_at`` is set.
+    """
+    from . import state as run_state
+
+    def tick() -> int | None:
+        try:
+            state = run_state.read_state(run_dir)
+        except run_state.StateError as exc:
+            print(f"upgrade-verify: {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        if state.get("finished_at"):
+            sys.stdout.write(
+                json.dumps(state, indent=2, sort_keys=True) + "\n"
+            )
+            return EXIT_PASS
+        return None
+
+    return _poll_run(run_dir, interval=interval, tick=tick)
 
 
 def _clean_project_name(
@@ -648,11 +871,14 @@ def _cmd_restore(args: argparse.Namespace) -> int:
 
     The snapshot names are the ones the run's snapshot phases recorded
     in its ``state.json`` (``snapshots.pre``/``snapshots.post``), so the
-    run directory is the only input — no manifest is read. Refuses while
-    the run is still in flight, and reports clear errors when the run
-    never took the snapshot, or when the container/snapshot no longer
-    exists (e.g. after ``clean``). The run's artifacts and state are
-    never modified — restore only touches LXD.
+    run directory is the only input — no manifest is read. The run is
+    named by the optional positional ``RUN`` argument or by its flag
+    form ``--run RUN`` — both at once is a usage error, neither means
+    the newest run. Refuses while the run is still in flight, and
+    reports clear errors when the run never took the snapshot, or when
+    the container/snapshot no longer exists (e.g. after ``clean``). The
+    run's artifacts and state are never modified — restore only touches
+    LXD.
 
     Copy-on-write pools (zfs) cannot roll back past a newer snapshot:
     without ``--remove-newer-snapshots`` such a restore is refused with
@@ -663,13 +889,25 @@ def _cmd_restore(args: argparse.Namespace) -> int:
     from . import lxd  # lazy: non-LXD verbs stay pylxd-free
     from . import state as run_state
 
+    # --run is the flag form of the optional positional RUN; giving
+    # both is ambiguous, so it is rejected rather than silently
+    # picking a winner.
+    if args.run is not None and args.run_flag is not None:
+        print(
+            "upgrade-verify: give the run either positionally or with "
+            "--run, not both",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    run_ref = args.run if args.run is not None else args.run_flag
     testing_dir = Path(args.dir) if args.dir else Path.cwd()
     try:
-        run_dir = run_state.resolve_run(testing_dir, args.run)
+        run_dir = run_state.resolve_run(testing_dir, run_ref)
         state = run_state.read_state(run_dir)
     except run_state.StateError as exc:
         print(f"upgrade-verify: {exc}", file=sys.stderr)
         return EXIT_ERROR
+    _verbose_line(args, f"run directory: {run_dir.resolve()}")
     run_id = state.get("run_id") or run_dir.name
 
     if not state.get("finished_at"):
@@ -799,6 +1037,7 @@ def _clean_run_scope(
     except run_state.StateError as exc:
         print(f"upgrade-verify: {exc}", file=sys.stderr)
         return EXIT_ERROR
+    _verbose_line(args, f"run directory: {run_dir.resolve()}")
     run_id = state.get("run_id") or run_dir.name
     project = state.get("project")
     if not project:
@@ -810,14 +1049,14 @@ def _clean_run_scope(
         return EXIT_ERROR
     instance_name = state.get("instance")
 
-    print(f"cleaning run {run_id} (LXD project '{project}')")
+    _narrate(args, f"cleaning run {run_id} (LXD project '{project}')")
     try:
         client = lxd.connect(project=project)
     except lxd.LxdError as exc:
         print(f"upgrade-verify: {exc}", file=sys.stderr)
         return EXIT_ERROR
     if not lxd.project_exists(client, project):
-        print("project is absent — nothing to clean.")
+        _narrate(args, "project is absent — nothing to clean.")
         return EXIT_PASS
 
     target = None
@@ -828,20 +1067,20 @@ def _clean_run_scope(
             None,
         )
     if instance_name is None:
-        print("the run provisioned no container — nothing to remove")
+        _narrate(args, "the run provisioned no container — nothing to remove")
     elif target is None:
-        print(f"container '{instance_name}' is already gone")
+        _narrate(args, f"container '{instance_name}' is already gone")
     elif args.dry_run:
         print("dry run — would remove:")
         print(f"  - {_describe_instance(target)}")
     else:
-        print(f"removing {_describe_instance(target)}")
+        _narrate(args, f"removing {_describe_instance(target)}")
         try:
             lxd.delete_instance(target)
         except lxd.LxdError as exc:
             print(f"upgrade-verify: {exc}", file=sys.stderr)
             return EXIT_ERROR
-        print(f"container '{instance_name}' removed")
+        _narrate(args, f"container '{instance_name}' removed")
 
     # project teardown: delete the project once it is empty
     if args.dry_run:
@@ -857,17 +1096,17 @@ def _clean_run_scope(
                   "(empty afterwards)")
             print("dry run — nothing is removed.")
         else:
-            print(f"deleting the now-empty project '{project}'…")
+            _narrate(args, f"deleting the now-empty project '{project}'…")
             try:
                 lxd.delete_project(client, project)
             except lxd.LxdError as exc:
                 print(f"upgrade-verify: {exc}", file=sys.stderr)
                 return EXIT_ERROR
-            print(f"project '{project}' deleted.")
+            _narrate(args, f"project '{project}' deleted.")
     else:
         names = ", ".join(entry.name for entry in remaining)
-        print(f"project '{project}' still contains "
-              f"{len(remaining)} instance(s): {names} — kept")
+        _narrate(args, f"project '{project}' still contains "
+                       f"{len(remaining)} instance(s): {names} — kept")
     return EXIT_PASS
 
 
@@ -883,6 +1122,7 @@ def _clean_project_scope(
     absent project is reported, not an error."""
     from . import lxd  # lazy: dry runs and non-clean verbs stay pylxd-free
 
+    _verbose_line(args, f"testing directory: {testing_dir.resolve()}")
     try:
         project, manifest_path = _clean_project_name(testing_dir, args.manifest)
     except manifest.ManifestLoadError as exc:
@@ -905,26 +1145,26 @@ def _clean_project_scope(
             f" (from {manifest_path})" if manifest_path
             else " (default project name — no manifest found)"
         )
-        print(f"cleaning LXD project '{project}'{origin}")
+        _narrate(args, f"cleaning LXD project '{project}'{origin}")
         if not lxd.project_exists(client, project):
-            print("project is absent — nothing to clean.")
+            _narrate(args, "project is absent — nothing to clean.")
             return EXIT_PASS
         # The pool line is informational; it belongs with the resources
         # that exist (increment 3 review follow-up).
         pool, pool_source = _resolve_pool(args.pool, host_default=host_pool)
         if pool:
-            print(f"LXD pool: {pool} (from {pool_source})")
+            _narrate(args, f"LXD pool: {pool} (from {pool_source})")
         elif host_error:
-            print(f"LXD pool: unresolved (host default unavailable: "
-                  f"{host_error})")
+            _narrate(args, f"LXD pool: unresolved (host default "
+                           f"unavailable: {host_error})")
         instances = lxd.project_instances(client)
         label = ("would remove" if args.dry_run
                  else "instances to remove")
-        print(f"{label} ({len(instances)}):")
+        _narrate(args, f"{label} ({len(instances)}):")
         for instance in instances:
-            print(f"  - {_describe_instance(instance)}")
+            _narrate(args, f"  - {_describe_instance(instance)}")
         if not instances:
-            print("  (none)")
+            _narrate(args, "  (none)")
         if args.dry_run:
             print("dry run — nothing is removed.")
             if args.force:
@@ -934,17 +1174,17 @@ def _clean_project_scope(
                 print(f"project '{project}' would be deleted afterwards")
             return EXIT_PASS
         if args.force:
-            print(f"force-deleting project '{project}' "
-                  "(all contents are removed with it)…")
+            _narrate(args, f"force-deleting project '{project}' "
+                           "(all contents are removed with it)…")
             lxd.delete_project(client, project, force=True)
         else:
             if instances:
-                print("deleting instances…")
+                _narrate(args, "deleting instances…")
                 for instance in instances:
                     lxd.delete_instance(instance)
-            print(f"deleting project '{project}'…")
+            _narrate(args, f"deleting project '{project}'…")
             lxd.delete_project(client, project)
-        print(f"project '{project}' deleted.")
+        _narrate(args, f"project '{project}' deleted.")
         return EXIT_PASS
     except lxd.LxdError as exc:
         print(f"upgrade-verify: {exc}", file=sys.stderr)
@@ -994,6 +1234,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     except run_state.StateError as exc:
         print(f"upgrade-verify: {exc}", file=sys.stderr)
         return EXIT_ERROR
+    _verbose_line(args, f"run directory: {run_dir.resolve()}")
     try:
         pre = compare.load_state_file(compare.state_file_path(run_dir, "pre"))
         post = compare.load_state_file(compare.state_file_path(run_dir, "post"))
@@ -1015,7 +1256,15 @@ def dispatch(args: argparse.Namespace) -> int:
     result.json + summary), ``status``/``status --watch``,
     ``restore {pre,post}``, ``compare`` and the complete ``clean``
     (run-scoped default, ``--all``, ``--force``, ``--dry-run``).
+    ``--quiet`` and ``--verbose`` are mutually exclusive — checked
+    here, after parsing and before any verb runs.
     """
+    if args.quiet and args.verbose:
+        print(
+            "upgrade-verify: --quiet and --verbose cannot be combined",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
     if args.verb == "run":
         if args.dry_run:
             return _run_dry_run(args)

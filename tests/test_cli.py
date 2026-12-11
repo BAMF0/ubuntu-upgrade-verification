@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from upgrade_verify import cli, config
+from upgrade_verify import __version__, cli, config
 from tests import fake_lxd
 from tests.conftest import (
     FIXTURES,
@@ -60,6 +60,49 @@ class TestHelp:
         for flag in ("--all", "--force", "--dry-run"):
             assert flag in out
         assert "RUN" in out
+
+    # -- --version / the global options group / the new flags ----------
+
+    def test_version_flag_prints_the_version_and_exits_zero(self, capsys):
+        assert cli.main(["--version"]) == cli.EXIT_PASS
+        assert capsys.readouterr().out == f"upgrade-verify {__version__}\n"
+
+    def test_version_is_main_parser_only(self, capsys):
+        # the subparsers deliberately do not repeat --version
+        assert cli.main(["run", "--version"]) == cli.EXIT_ERROR
+
+    def test_main_help_lists_the_version_string(self, capsys):
+        assert cli.main(["--help"]) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "--version" in out
+        assert __version__ in out
+
+    def test_main_help_keeps_the_examples_epilog(self, capsys):
+        assert cli.main(["--help"]) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "Examples:" in out
+        assert "upgrade-verify run --dry-run" in out
+        assert "upgrade-verify status --watch" in out
+        assert "Exit codes: 0 pass, 1 fail, 2 tool/usage error." in out
+
+    @pytest.mark.parametrize("argv", [["--help"], ["run", "--help"]])
+    def test_global_flags_are_grouped_under_global_options(self, argv,
+                                                            capsys):
+        assert cli.main(argv) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "global options:" in out
+        # every global flag (old and new) renders in that group, not in
+        # the default one
+        section = out.split("global options:", 1)[1]
+        for flag in GLOBAL_FLAGS + ["--quiet", "--verbose"]:
+            assert flag in section
+
+    def test_quiet_and_verbose_are_listed_in_help(self, capsys):
+        for argv in (["--help"], ["run", "--help"], ["status", "--help"]):
+            assert cli.main(argv) == cli.EXIT_PASS
+            out = capsys.readouterr().out
+            assert "--quiet" in out
+            assert "--verbose" in out
 
 
 class TestExitCodes:
@@ -153,6 +196,45 @@ class TestParsing:
         args = cli.build_parser().parse_args(["status"])
         assert not hasattr(args, "project")
         assert not hasattr(args, "arg")
+
+    # -- --quiet / --verbose ---------------------------------------------
+
+    def test_quiet_and_verbose_default_false(self):
+        args = cli.build_parser().parse_args(["status"])
+        assert args.quiet is False
+        assert args.verbose is False
+
+    def test_quiet_and_verbose_are_accepted_before_and_after_the_verb(self):
+        args = cli.build_parser().parse_args(["--quiet", "status"])
+        assert args.quiet is True
+        assert args.verbose is False
+        args = cli.build_parser().parse_args(["status", "--verbose"])
+        assert args.verbose is True
+        assert args.quiet is False
+        # one before and one after the verb still add up
+        args = cli.build_parser().parse_args(["--verbose", "run", "--quiet"])
+        assert args.quiet is True
+        assert args.verbose is True
+
+    def test_quiet_and_verbose_cannot_be_combined(self, capsys):
+        assert cli.main(["--quiet", "--verbose", "status"]) == cli.EXIT_ERROR
+        err = capsys.readouterr().err
+        assert "upgrade-verify: --quiet and --verbose cannot be combined" \
+            in err
+        # after the verb just the same
+        assert cli.main(["status", "--quiet", "--verbose"]) == cli.EXIT_ERROR
+        assert "--quiet and --verbose cannot be combined" \
+            in capsys.readouterr().err
+
+    # -- restore --run: the flag form of the positional RUN ---------------
+
+    def test_restore_run_flag_parses(self):
+        args = cli.build_parser().parse_args(
+            ["restore", "pre", "--run", "noble-lts"]
+        )
+        assert args.which == "pre"
+        assert args.run is None       # the positional was not given
+        assert args.run_flag == "noble-lts"
 
 
 class TestRunDryRun:
@@ -679,6 +761,48 @@ class TestCleanVerb:
             cli.EXIT_ERROR
         assert "records no LXD project" in capsys.readouterr().err
 
+    # -- --quiet: the destructive clean goes silent; results stay ---------
+
+    def test_clean_all_quiet_removes_everything_in_silence(
+        self, tmp_path, manifest_dir, capsys, monkeypatch
+    ):
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        scratch = tool.add_instance("scratch-1", status="Running")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(
+            ["clean", "--all", "--quiet", "--dir", str(manifest_dir)]
+        ) == cli.EXIT_PASS
+        captured = capsys.readouterr()
+        # narration silenced: nothing on stdout, the exit code carries it
+        assert captured.out == ""
+        assert "cleaning LXD project" not in captured.out
+        # the deletion still happened
+        assert ("stop", 30, True, True) in scratch.calls
+        assert ("delete", True) in scratch.calls
+        assert tool.instances_map == {}
+        assert "uv-tests" not in tool.projects.projects
+
+    def test_clean_quiet_does_not_suppress_the_dry_run_listing(
+        self, tmp_path, manifest_dir, capsys, monkeypatch
+    ):
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        self._run_container(tool, "scratch-1")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(
+            ["clean", "--all", "--dry-run", "--quiet",
+             "--dir", str(manifest_dir)]
+        ) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        # --dry-run's listing IS the requested result — never suppressed
+        assert "would remove (1):" in out
+        assert "- container 'scratch-1' (Running)" in out
+        assert "dry run — nothing is removed." in out
+        assert tool.instances_map
+
 
 # ---------------------------------------------------------------------------
 # status / status --watch (fabricated run directories; no LXD anywhere)
@@ -825,6 +949,75 @@ class TestStatusVerb:
         assert cli.main(["status", "--watch", "--dir", str(tmp_path)]) == \
             cli.EXIT_PASS
 
+    # -- --json: the machine-readable form --------------------------------
+
+    def test_json_prints_the_recorded_state(self, tmp_path, capsys):
+        run_dir = fabricate_run(tmp_path, "noble-lts-2026-12-11T09-45-00")
+        assert cli.main(["status", "--json", "--dir", str(tmp_path)]) == \
+            cli.EXIT_PASS
+        out = capsys.readouterr().out
+        state = json.loads((run_dir / "state.json").read_text())
+        assert json.loads(out) == state
+        # machine-clean stdout: nothing but the state.json content
+        # (serialized the same way the state file itself is written)
+        assert out == (run_dir / "state.json").read_text(encoding="utf-8")
+
+    def test_json_on_a_corrupt_state_exits_two(self, tmp_path, capsys):
+        run_dir = fabricate_run(tmp_path, "noble-lts-2026-12-11T09-45-00")
+        (run_dir / "state.json").write_text("{oops", encoding="utf-8")
+        assert cli.main(["status", "--json", "--dir", str(tmp_path)]) == \
+            cli.EXIT_ERROR
+        assert "not valid JSON" in capsys.readouterr().err
+
+    def test_json_watch_emits_the_state_once_the_run_finishes(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        from upgrade_verify import state as run_state
+
+        run_dir = fabricate_run(tmp_path, "noble-lts-2026-12-11T09-45-00",
+                                finished=False)
+        sleeps = []
+
+        def fake_sleep(_seconds):
+            sleeps.append(_seconds)
+            if len(sleeps) == 1:
+                # the run finishes while we are watching
+                state = run_state.read_state(run_dir)
+                state["finished_at"] = "2026-12-11T09:45:21+00:00"
+                state["verdict"] = "aborted"
+                run_state.write_state(run_dir, state)
+
+        monkeypatch.setattr(cli.time, "sleep", fake_sleep)
+        assert cli.main(
+            ["status", "--json", "--watch", "--dir", str(tmp_path)]
+        ) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        state = json.loads((run_dir / "state.json").read_text())
+        assert json.loads(out) == state
+        # one-shot: the JSON appears exactly once, and no checklist
+        # rendering ever hit stdout while the run was live
+        assert out.count('"run_id"') == 1
+        assert "run in progress" not in out
+        assert sleeps  # actually polled while the run was live
+
+    # -- --verbose: diagnostics on stderr, result untouched -----------
+
+    def test_verbose_adds_the_run_directory_to_stderr_only(
+        self, tmp_path, capsys
+    ):
+        run_dir = fabricate_run(tmp_path, "noble-lts-2026-12-11T09-45-00")
+        assert cli.main(["status", "--dir", str(tmp_path)]) == cli.EXIT_PASS
+        plain = capsys.readouterr()
+        assert cli.main(["status", "--verbose", "--dir", str(tmp_path)]) == \
+            cli.EXIT_PASS
+        verbose = capsys.readouterr()
+        # the diagnostic lands on stderr (and only there) …
+        assert f"run directory: {run_dir.resolve()}" in verbose.err
+        assert plain.err == ""
+        # … while the checklist — the verb's result — is unchanged
+        assert verbose.out == plain.out
+        assert "verdict: aborted" in verbose.out
+
 
 # ---------------------------------------------------------------------------
 # run (real pipeline against fake LXD)
@@ -865,18 +1058,26 @@ class TestRunVerb:
 
         monkeypatch.setattr(lxd, "connect", connect)
 
-    def _tool_client(self, *, upgraded: bool = True):
+    def _tool_client(self, *, upgraded: bool = True, no_upgrade: bool = False):
         """A fake client whose container walks the full pipeline.
 
         ``upgraded``: the post-state collector describes a resolute
         container (the checks pass) or an unchanged noble one (the
-        release/sources checks fail).
+        release/sources checks fail). ``no_upgrade``: the ``-c``
+        preflight reports no new release, so the run stops cleanly
+        with verdict ``no_upgrade`` before the subject is launched
+        (the rest of the scripted results is then never consumed).
         """
         fixture = (FIXTURES / "ubuntu.sources").read_text(encoding="utf-8")
         main_log = self.MAIN_LOG
         post_state = collector_output(
             codename="resolute" if upgraded else "noble",
             release="26.04" if upgraded else "24.04",
+        )
+        preflight = (
+            fake_lxd.FakeExecResult(1, "No new release found.\n")
+            if no_upgrade
+            else fake_lxd.FakeExecResult(0, "New release '26.04' available.\n")
         )
         return fake_lxd.FakeClient(
             project="uv-tests",
@@ -903,8 +1104,7 @@ class TestRunVerb:
                     # pre-upgrade snapshot: state collection
                     fake_lxd.FakeExecResult(0, collector_output()),
                     # upgrade attempt
-                    fake_lxd.FakeExecResult(                 # -c preflight
-                        0, "New release '26.04' available.\n"),
+                    preflight,                               # -c preflight
                     fake_lxd.FakeExecResult(0, ""),          # rm markers
                     fake_lxd.FakeExecResult(0, ""),          # launch
                     fake_lxd.FakeExecResult(0, "uv-rc:0\n"), # poll: rc
@@ -1152,6 +1352,98 @@ class TestRunVerb:
         assert not (manifest_dir / "runs").exists()
         # no instance was provisioned
         assert tool.instances.created == []
+
+    # -- --quiet / --verbose (results stay, only narration/diagnostics
+    #    move) ------------------------------------------------------------
+
+    def test_run_quiet_suppresses_the_stream_but_keeps_the_summary(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        manifest_dir = tmp_path / "testing"
+        manifest_dir.mkdir()
+        write_manifest(manifest_dir, MINIMAL_MANIFEST_YAML)
+
+        tool = self._tool_client()
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["run", "--quiet", "--dir", str(manifest_dir)]) == \
+            cli.EXIT_PASS
+
+        out = capsys.readouterr().out
+        # no live checklist, no banner, no lifecycle lines
+        assert "[✓] 12/14  health probe" not in out
+        assert "[▶]" not in out
+        assert "starting run" not in out
+        assert "run dir:" not in out
+        assert "run directory:" not in out
+        # the result output stays: the summary block …
+        assert "== upgrade-verify summary — run noble-lts-" in out
+        assert "verdict: pass" in out
+        # … and the artifacts were still written
+        run_dir = sorted((manifest_dir / "runs").iterdir())[0]
+        result = json.loads((run_dir / "result.json").read_text())
+        assert result["verdict"] == "pass"
+        state = json.loads((run_dir / "state.json").read_text())
+        assert state["finished_at"]
+
+    def test_run_verbose_writes_the_plan_to_stderr(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        manifest_dir = tmp_path / "testing"
+        manifest_dir.mkdir()
+        write_manifest(manifest_dir, MINIMAL_MANIFEST_YAML)
+
+        tool = self._tool_client()
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["run", "--verbose", "--dir", str(manifest_dir)]) == \
+            cli.EXIT_PASS
+
+        captured = capsys.readouterr()
+        # the resolved plan is a stderr diagnostic; stdout is untouched
+        assert "== upgrade-verify dry run — resolved plan ==" in captured.err
+        assert "planned phases:" in captured.err
+        assert f"testing directory: {manifest_dir.resolve()}" \
+            in captured.err
+        assert "resolved plan" not in captured.out
+        # this is a REAL run: the plan content is there, but the
+        # dry-run trailer (a false claim while LXD resources are
+        # being created) is not
+        assert "dry run complete" not in captured.err
+        assert "no LXD resources were touched" not in captured.err
+        # the default stdout output is all still there
+        assert "starting run noble-lts-" in captured.out
+        assert "[✓] 12/14  health probe" in captured.out
+        assert "verdict: pass" in captured.out
+
+    def test_run_quiet_still_prints_the_no_upgrade_result(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        """The ``no_upgrade`` lines are result output, not narration:
+        ``--quiet`` keeps them (and the run still exits 0)."""
+        manifest_dir = tmp_path / "testing"
+        manifest_dir.mkdir()
+        write_manifest(manifest_dir, MINIMAL_MANIFEST_YAML)
+
+        tool = self._tool_client(no_upgrade=True)
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["run", "--quiet", "--dir", str(manifest_dir)]) == \
+            cli.EXIT_PASS
+
+        out = capsys.readouterr().out
+        # the narration is silenced …
+        assert "starting run" not in out
+        assert "[▶]" not in out
+        assert "run directory:" not in out
+        # … but the no_upgrade result lines still print
+        assert "no upgrade available — do-release-upgrade -c reported " \
+            "no new release: No new release found." in out
+        assert "verdict: no_upgrade" in out
+        # the artifacts were still written
+        run_dir = sorted((manifest_dir / "runs").iterdir())[0]
+        result = json.loads((run_dir / "result.json").read_text())
+        assert result["verdict"] == "no_upgrade"
 
 
 # ---------------------------------------------------------------------------
@@ -1413,6 +1705,44 @@ class TestRestoreVerb:
         assert ("restore", "pre-upgrade", True) in old.calls
         out = capsys.readouterr().out
         assert "run noble-lts-2026-12-11T09-45-00" in out
+
+    def test_restore_run_flag_selects_the_named_run(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        fabricate_restorable_run(testing_dir, "noble-lts-2026-12-11T09-45-00",
+                                 instance="uv-old")
+        fabricate_restorable_run(testing_dir, "noble-devel-2026-12-11T10-30-00",
+                                 instance="uv-new")
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        old = self._container(tool, "uv-old")
+        new = self._container(tool, "uv-new")
+        self._fake_connect(monkeypatch, tmp_path, tool)
+        # --run is the flag form of the positional RUN argument
+        assert cli.main(
+            ["restore", "pre", "--run", "noble-devel",
+             "--dir", str(testing_dir)]
+        ) == cli.EXIT_PASS
+        assert ("restore", "pre-upgrade", True) in new.calls
+        assert ("restore", "pre-upgrade", True) not in old.calls
+        out = capsys.readouterr().out
+        assert "run noble-devel-2026-12-11T10-30-00" in out
+
+    def test_restore_positional_and_run_flag_are_rejected_together(
+        self, tmp_path, capsys
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        fabricate_restorable_run(testing_dir)
+        assert cli.main(
+            ["restore", "pre", "noble-lts", "--run", "noble-devel",
+             "--dir", str(testing_dir)]
+        ) == cli.EXIT_ERROR
+        err = capsys.readouterr().err
+        assert "upgrade-verify: give the run either positionally or with " \
+            "--run, not both" in err
 
     def test_restore_refuses_while_the_run_is_in_flight(
         self, tmp_path, capsys, monkeypatch

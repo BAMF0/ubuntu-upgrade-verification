@@ -1,7 +1,9 @@
 # Command reference
 
 ```
-upgrade-verify [--dir DIR] [--manifest PATH] [--pool POOL] <verb> [args]
+upgrade-verify [--dir DIR] [--manifest PATH] [--pool POOL]
+               [--quiet] [--verbose] <verb> [args]
+upgrade-verify --version
 ```
 
 Verbs: `run`, `status`, `restore`, `compare`, `clean`. The global flags are
@@ -12,6 +14,12 @@ accepted **before or after the verb**; a value given after the verb wins.
 | `--dir DIR` | Testing directory holding `upgrade-test.yaml` and `runs/` (default: current directory). |
 | `--manifest PATH` | Path to the manifest (default: `DIR/upgrade-test.yaml`). |
 | `--pool POOL` | LXD storage pool for the tool project (default: `$UPV_POOL`, then `config.toml`, then the host default — see [configuration.md](configuration.md#storage-pool-resolution)). |
+| `--quiet` | Suppress progress narration on stdout while keeping every command's **result** output and all errors (errors are on stderr regardless). `run` skips the live checklist, the `starting run` banner and the pre-summary lines but still writes `state.json`/`result.json` and still prints the final summary (the `no_upgrade` lines stay); `clean` prints nothing on success — the exit code carries the outcome — while `--dry-run`'s listing is the requested result and is never suppressed; `status`, `compare` and `restore` are unaffected (their printed output IS the result). |
+| `--verbose` | Add diagnostics on **stderr only** — stdout, including machine output such as `status --json`, never changes. `run` writes its resolved plan (the same block `run --dry-run` prints) before executing, and every verb logs one line: `run directory: <abs path>` for `status`/`restore`/`compare` and run-scoped `clean`, `testing directory: <abs path>` for `run` and the whole-project `clean --all`/`--force` (no run is resolved there). |
+| `--version` | Print `upgrade-verify <version>` and exit 0 (main parser only — not repeated on the verbs). |
+
+`--quiet` and `--verbose` are mutually exclusive; giving both is a usage error
+(exit 2).
 
 ## Exit codes
 
@@ -110,7 +118,7 @@ load via the `Sources:From` validation.
 ## `status`
 
 ```
-upgrade-verify status [--watch] [RUN]
+upgrade-verify status [--watch] [--json] [RUN]
 ```
 
 `status` renders a run's checklist (phases, timings, errors, verdict) from
@@ -124,16 +132,26 @@ verdict was `fail`; exit 2 when the run or its state cannot be read.
 terminal while `run` is executing, since the state file is replaced
 atomically and the event log is append-only.
 
+`--json` prints the run's `state.json` verbatim as pretty JSON instead of
+the checklist — the machine-readable form, with nothing else on stdout
+(and the usual exit 2 for an unreadable state). Combined with `--watch` the
+poll loop behaves the same (a state file that appears shortly is
+tolerated; Ctrl-C exits 0), but the JSON is emitted exactly **once**, only
+after the run's `finished_at` is set — nothing is streamed while the run
+is live.
+
 ## `restore`
 
 ```
-upgrade-verify restore {pre,post} [--remove-newer-snapshots] [RUN]
+upgrade-verify restore {pre,post} [--remove-newer-snapshots] [--run RUN] [RUN]
 ```
 
 Switches a finished run's instance to its pre- or post-upgrade snapshot —
 the names the run's snapshot phases recorded (`snapshots.pre`/
 `snapshots.post` in its `state.json`); the run directory is the only input
-(no manifest is read).
+(no manifest is read). The run is named by the optional positional `RUN`
+argument or by its flag form `--run RUN` — giving both is a usage error
+(exit 2); neither means the newest run in the testing directory.
 
 - Refuses while the run is still in flight (wait for the verdict).
 - A run whose snapshot phase never completed records no snapshot for that
@@ -260,3 +278,23 @@ The provisioned instance gets a unique per-run name (recorded in
 `state.json`), is created in the tool project on the resolved pool, and its
 base codename is read from the instance's `/etc/os-release` and recorded in
 the run state.
+
+## Examples
+
+The core workflow — validate, run, follow:
+
+```
+upgrade-verify run --dry-run      # validate the manifest and print the resolved plan
+upgrade-verify run                # run a verification end-to-end
+upgrade-verify status --watch     # follow the live checklist from a second terminal
+```
+
+More targeted invocations:
+
+```
+upgrade-verify status --json                 # a run's state.json, machine-readable (once, with --watch)
+upgrade-verify run --quiet                   # no live checklist or banner — just the final summary
+upgrade-verify run --verbose                 # the resolved plan and diagnostics, on stderr
+upgrade-verify restore pre --run noble-lts   # --run: the flag form of the positional RUN
+upgrade-verify clean --all --dry-run         # list what a whole-project clean would remove
+```

@@ -1216,8 +1216,14 @@ def _fmt_list(values: Sequence[str]) -> str:
     return "[" + ", ".join(values) + "]"
 
 
-def format_plan(plan: Plan) -> str:
-    """Render the resolved plan as human-readable text (§6 --dry-run)."""
+def format_plan(plan: Plan, *, trailer: bool = True) -> str:
+    """Render the resolved plan as human-readable text (§6 --dry-run).
+
+    ``trailer`` controls the closing ``dry run complete`` line: its
+    claim that no LXD resources were touched is only true for a dry
+    run, so the real ``run --verbose`` diagnostic renders the same
+    block without it (``trailer=False``).
+    """
     manifest = plan.manifest
     sources = manifest.sources
     assertions = manifest.assertions
@@ -1314,6 +1320,7 @@ def format_plan(plan: Plan) -> str:
         for warning in plan.warnings:
             add(f"  - {warning}")
 
-    add("")
-    add("dry run complete — no LXD resources were touched.")
+    if trailer:
+        add("")
+        add("dry run complete — no LXD resources were touched.")
     return "\n".join(lines) + "\n"

@@ -40,10 +40,11 @@ DOC_PAGES = (
 VERBS = ("run", "status", "restore", "compare", "clean")
 FLAGS = (
     "--dir", "--manifest", "--pool",          # global
+    "--version", "--quiet", "--verbose",     # global
     "--dry-run", "--project", "--arg",        # run
     "--watch",                                # status
-    "--remove-newer-snapshots",               # restore
-    "--json",                                 # compare
+    "--json",                                 # status / compare
+    "--remove-newer-snapshots", "--run",      # restore
     "--all", "--force",                       # clean (--dry-run shared)
 )
 
