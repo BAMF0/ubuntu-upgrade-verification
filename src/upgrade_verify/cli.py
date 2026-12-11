@@ -2,25 +2,29 @@
 
 Verbs (proposal §6): ``run``, ``status``, ``restore``, ``compare``,
 ``clean``. Global flags: ``--dir``, ``--manifest``, ``--pool``; ``run``
-additionally accepts ``--dry-run``, ``--project`` and ``--arg``, and
+additionally accepts ``--dry-run``, ``--project`` and ``--arg``,
+``status`` accepts ``--watch`` plus an optional ``RUN`` argument, and
 ``clean`` accepts ``--force``.
 
 Exit codes: ``0`` pass, ``1`` fail, ``2`` tool/usage error.
 
 Increment 2 implemented ``run --dry-run`` (validated plan, no LXD).
-Increment 3 additionally implements the scaffolding ``clean``: it
-resolves the tool project (from the testing directory's manifest, else
-the default project name), lists and deletes its instances, then the
-(now empty) project — idempotently, and ``--force`` maps to a raw
-``?force=1`` project deletion. Run-scoped clean (runs/ directories,
-``--all``), ``restore`` and ``compare`` arrive with later increments;
-each remains a not-implemented stub that exits ``2``.
+Increment 3 implemented the scaffolding ``clean`` (project instances,
+then the project; ``--force`` force-deletes it). Increment 4 implements
+the real ``run`` — bootstrap, provision, pipeline execution with
+run-state (``state.json``/``events.jsonl``) and the live checklist —
+and ``status``/``status --watch`` rendering a run's checklist from its
+state/events. The pipeline stops cleanly at the first phase that is not
+implemented yet (verdict ``aborted``, exit code 1) until increments 5–7
+land; ``restore`` and ``compare`` remain stubs exiting ``2``.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import sys
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -116,6 +120,21 @@ def build_parser() -> argparse.ArgumentParser:
                  "starting with '-')",
         )
 
+    def configure_status(status_parser: argparse.ArgumentParser) -> None:
+        status_parser.add_argument(
+            "--watch",
+            action="store_true",
+            help="keep re-rendering the checklist until the run finishes",
+        )
+        status_parser.add_argument(
+            "run",
+            nargs="?",
+            default=None,
+            metavar="RUN",
+            help="run id or directory name (default: the newest run in "
+                 "the testing directory)",
+        )
+
     def configure_clean(clean_parser: argparse.ArgumentParser) -> None:
         clean_parser.add_argument(
             "--force",
@@ -126,7 +145,10 @@ def build_parser() -> argparse.ArgumentParser:
         )
 
     add_verb("run", "run an upgrade verification", configure_run)
-    add_verb("status", "show the status of runs")
+    add_verb(
+        "status", "show a run's checklist (phases, timings, verdict)",
+        configure_status,
+    )
     add_verb("restore", "restore a run's container to its pre/post-upgrade snapshot")
     add_verb("compare", "diff a run's pre/post-upgrade states")
     add_verb(
@@ -166,18 +188,27 @@ def _resolve_pool(
     return pool, _POOL_SOURCE_LABELS.get(source)
 
 
-def _run_dry_run(args: argparse.Namespace) -> int:
-    """Load, validate and print the plan; never touch LXD (exit 0)."""
+def _load_manifest(
+    args: argparse.Namespace,
+) -> manifest.LoadedManifest | None:
+    """Load and validate the manifest, printing tool errors; ``None`` on error."""
     testing_dir = Path(args.dir) if args.dir else Path.cwd()
     try:
-        loaded = manifest.load_manifest(testing_dir, args.manifest)
+        return manifest.load_manifest(testing_dir, args.manifest)
     except manifest.ManifestLoadError as exc:
         print(f"upgrade-verify: {exc}", file=sys.stderr)
-        return EXIT_ERROR
+        return None
     except manifest.ManifestValidationError as exc:
         print("upgrade-verify: invalid manifest:", file=sys.stderr)
         for issue in exc.errors:
             print(f"  {issue}", file=sys.stderr)
+        return None
+
+
+def _run_dry_run(args: argparse.Namespace) -> int:
+    """Load, validate and print the plan; never touch LXD (exit 0)."""
+    loaded = _load_manifest(args)
+    if loaded is None:
         return EXIT_ERROR
     pool, pool_source = _resolve_pool(args.pool)
     plan = manifest.resolve_plan(
@@ -189,6 +220,242 @@ def _run_dry_run(args: argparse.Namespace) -> int:
     )
     sys.stdout.write(manifest.format_plan(plan))
     return EXIT_PASS
+
+
+# ---------------------------------------------------------------------------
+# run (real): bootstrap + provision + pipeline with run-state
+# ---------------------------------------------------------------------------
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    """Execute the pipeline for real (proposal §5).
+
+    Bootstrap (connect, resolve the pool, ensure the project, verify
+    snapshot capability) happens before the run directory is created —
+    failures there are tool errors (exit 2, nothing recorded). The run
+    directory, ``state.json`` and ``events.jsonl`` then track the
+    pipeline live. A phase that is not implemented yet stops the run
+    cleanly with verdict ``aborted`` (exit 1) — expected at the current
+    stage of implementation.
+    """
+    from . import checklist, lxd, pipeline  # lazy: dry runs stay pylxd-free
+    from . import state as run_state
+
+    loaded = _load_manifest(args)
+    if loaded is None:
+        return EXIT_ERROR
+    try:
+        manifest_sha = hashlib.sha256(loaded.path.read_bytes()).hexdigest()
+    except OSError as exc:
+        print(f"upgrade-verify: cannot hash manifest {loaded.path}: {exc}",
+              file=sys.stderr)
+        return EXIT_ERROR
+    plan = manifest.resolve_plan(
+        loaded, project=args.project, extra_args=args.arg
+    )
+    resolved_manifest = plan.manifest
+    project = plan.project
+
+    # -- bootstrap (tool errors exit 2 before any run state exists) ------
+    try:
+        client = lxd.connect(project=project)
+        host_client = lxd.connect()
+        host_pool = lxd.host_default_pool(host_client)
+        bridge = lxd.host_bridge(host_client)
+    except lxd.LxdError as exc:
+        print(f"upgrade-verify: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    pool, pool_source = _resolve_pool(args.pool, host_default=host_pool)
+    if pool is None:
+        print(
+            "upgrade-verify: cannot resolve a storage pool — pass --pool, "
+            f"set ${config.POOL_ENV_VAR} or 'pool' in {config.config_file()}",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    try:
+        lxd.ensure_project(client, project, pool, bridge)
+        lxd.check_pool_capability(client, pool)
+    except lxd.LxdError as exc:
+        print(f"upgrade-verify: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    # -- run directory + initial state ------------------------------------
+    base = plan.base_codename or plan.image.alias
+    kind = resolved_manifest.upgrade.kind or resolved_manifest.upgrade.upgrader
+    try:
+        run_id, run_dir = run_state.new_run_dir(loaded.dir, base, kind)
+        store = run_state.RunStore(run_dir)
+    except run_state.StateError as exc:
+        print(f"upgrade-verify: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    specs = pipeline.phase_specs(resolved_manifest)
+    live = checklist.LiveChecklist(specs)
+    run_state_dict = {
+        "schema_version": run_state.STATE_SCHEMA_VERSION,
+        "run_id": run_id,
+        "manifest": {"path": str(loaded.path), "sha256": manifest_sha},
+        "image": resolved_manifest.image,
+        "image_server": plan.image.server,
+        "image_alias": plan.image.alias,
+        "project": project,
+        "pool": pool,
+        "instance": None,
+        "base_release": plan.base_release,
+        "base_codename": plan.base_codename,
+        "upgrade_kind": kind,
+        "upgrader": resolved_manifest.upgrade.upgrader,
+        "started_at": run_state.now_iso(),
+        "finished_at": None,
+        "current_phase": None,
+        "verdict": None,
+    }
+    context = pipeline.PhaseContext(
+        client=client,
+        project=project,
+        pool=pool,
+        manifest=resolved_manifest,
+        image=plan.image,
+        run_id=run_id,
+        store=store,
+        state=run_state_dict,
+    )
+    executor = pipeline.Pipeline(context, specs, on_event=live)
+    try:
+        store.write_state(run_state_dict)
+    except run_state.StateError as exc:
+        print(f"upgrade-verify: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    print(f"starting run {run_id}")
+    print(f"  run dir:  {run_dir}")
+    origin = f" (from {pool_source})" if pool_source else ""
+    print(f"  LXD:      project '{project}', pool '{pool}'{origin}")
+    print(f"  image:    {resolved_manifest.image} "
+          f"(server {plan.image.server}, alias '{plan.image.alias}')")
+    print(flush=True)
+
+    # -- execute -----------------------------------------------------------
+    try:
+        verdict = executor.execute()
+    except run_state.StateError as exc:
+        print(f"upgrade-verify: run state became unwritable: {exc}",
+              file=sys.stderr)
+        return EXIT_ERROR
+
+    # -- summary -----------------------------------------------------------
+    print()
+    print(f"run directory: {run_dir}", flush=True)
+    stop_phase = run_state_dict.get("current_phase")
+    stopped = next(
+        (entry for entry in run_state_dict.get("phases", [])
+         if entry.get("id") == stop_phase),
+        None,
+    )
+    if verdict == pipeline.VERDICT_ABORTED:
+        detail = f": {stopped['error']}" if stopped and stopped.get("error") else ""
+        print(
+            f"upgrade-verify: run aborted at phase '{stop_phase}'{detail}",
+            file=sys.stderr,
+        )
+        print(
+            "This stop is expected at the current stage of implementation: "
+            "phases are being filled in by later increments; state and "
+            "events are coherent and 'upgrade-verify status' renders them.",
+            file=sys.stderr,
+        )
+        return EXIT_FAIL
+    if verdict == pipeline.VERDICT_FAIL:
+        detail = f": {stopped['error']}" if stopped and stopped.get("error") else ""
+        print(
+            f"upgrade-verify: run failed at phase '{stop_phase}'{detail}",
+            file=sys.stderr,
+        )
+        return EXIT_FAIL
+    print(f"verdict: {verdict}", flush=True)
+    return EXIT_PASS
+
+
+# ---------------------------------------------------------------------------
+# status / status --watch
+# ---------------------------------------------------------------------------
+
+#: Refresh interval of ``status --watch`` (seconds).
+WATCH_INTERVAL = 1.0
+
+
+def _render_run(
+    run_dir: Path,
+    *,
+    clear: bool = False,
+) -> int:
+    """Render one run's checklist once; exit code 2 on unreadable state."""
+    from . import checklist
+    from . import state as run_state
+
+    try:
+        run_state_data = run_state.read_state(run_dir)
+        events = run_state.read_events(run_dir)
+    except run_state.StateError as exc:
+        print(f"upgrade-verify: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    if clear and sys.stdout.isatty():
+        sys.stdout.write("\x1b[2J\x1b[H")  # clear screen, cursor home
+    sys.stdout.write(checklist.render(run_state_data, events))
+    sys.stdout.flush()
+    return EXIT_PASS
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    """Render a run's checklist; ``--watch`` refreshes until it finishes."""
+    from . import state as run_state
+
+    testing_dir = Path(args.dir) if args.dir else Path.cwd()
+    try:
+        run_dir = run_state.resolve_run(testing_dir, args.run)
+    except run_state.StateError as exc:
+        print(f"upgrade-verify: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    if not args.watch:
+        return _render_run(run_dir)
+    return _watch_run(run_dir)
+
+
+def _watch_run(
+    run_dir: Path, *, interval: float = WATCH_INTERVAL
+) -> int:
+    """Live-refresh the checklist until the run finishes (Ctrl-C exits)."""
+    from . import state as run_state
+
+    missing_state = 0
+    while True:
+        # The run directory may exist a moment before its first
+        # state.json write; tolerate that briefly instead of failing.
+        if not run_state.state_path(run_dir).is_file():
+            missing_state += 1
+            if missing_state > 30:
+                print(
+                    f"upgrade-verify: run state never appeared in {run_dir}",
+                    file=sys.stderr,
+                )
+                return EXIT_ERROR
+        else:
+            missing_state = 0
+            code = _render_run(run_dir, clear=True)
+            if code != EXIT_PASS:
+                return code
+            try:
+                finished = run_state.read_state(run_dir).get("finished_at")
+            except run_state.StateError:
+                finished = None
+            if finished:
+                return EXIT_PASS
+        try:
+            time.sleep(interval)
+        except KeyboardInterrupt:
+            print()
+            return EXIT_PASS
 
 
 def _clean_project_name(
@@ -270,19 +537,17 @@ def _cmd_clean(args: argparse.Namespace) -> int:
 def dispatch(args: argparse.Namespace) -> int:
     """Execute a parsed verb; return the process exit code.
 
-    Increment 3: ``run --dry-run`` and the scaffolding ``clean`` are
-    implemented; every other verb (and ``run`` without ``--dry-run``)
-    is a stub exiting ``2``. Real run behaviour arrives with the later
-    increments.
+    Increment 4: ``run --dry-run``, the real ``run`` (pipeline with
+    run-state; stops cleanly at the first not-yet-implemented phase),
+    ``status``/``status --watch`` and the scaffolding ``clean`` are
+    implemented. ``restore`` and ``compare`` remain stubs exiting ``2``.
     """
     if args.verb == "run":
         if args.dry_run:
             return _run_dry_run(args)
-        print(
-            "upgrade-verify: 'run' without --dry-run is not implemented yet",
-            file=sys.stderr,
-        )
-        return EXIT_ERROR
+        return _cmd_run(args)
+    if args.verb == "status":
+        return _cmd_status(args)
     if args.verb == "clean":
         return _cmd_clean(args)
     print(f"upgrade-verify: '{args.verb}' is not implemented yet", file=sys.stderr)

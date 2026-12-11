@@ -1,0 +1,330 @@
+"""Run-state persistence: run-dir layout, state.json and events.jsonl.
+
+One run of the pipeline owns one directory (proposal §5):
+
+```
+<testing-dir>/runs/<base>-<kind>-<YYYY-MM-DDTHH-MM-SS>/
+├── state.json     # the run's source of truth, atomically replaced
+├── events.jsonl   # append-only event log, one JSON object per line
+└── logs/          # per-phase logs (filled by later increments)
+```
+
+``state.json`` records the run id, manifest path/hash, start/finish
+times, the current phase, every phase's
+``{id, status, started_at, finished_at, duration, error}`` and the
+verdict. Every mutation goes through :func:`write_state`, which writes a
+temporary file and renames it into place, so a concurrent reader
+(:verb:`status --watch` from another process) never sees a torn file.
+
+``events.jsonl`` is append-only: one line per phase transition (plus
+``log`` lines and, from increment 6, ``substep`` lines — see
+:mod:`upgrade_verify.checklist` for how they are rendered).
+
+This module is pure filesystem work: no LXD, no pipeline knowledge.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import re
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+#: Name of the runs directory inside a testing directory.
+RUNS_DIR_NAME = "runs"
+#: Run-state file (atomically replaced; the run's source of truth).
+STATE_FILE_NAME = "state.json"
+#: Append-only event log (one JSON object per line).
+EVENTS_FILE_NAME = "events.jsonl"
+#: Per-run log directory (phase logs land here from later increments).
+LOGS_DIR_NAME = "logs"
+
+#: Local-time stamp in a run directory name. Colons are avoided (they
+#: are invalid in LXD instance names and awkward in shell paths).
+RUN_STAMP_FORMAT = "%Y-%m-%dT%H-%M-%S"
+
+#: Version of the state.json schema written by this tool.
+STATE_SCHEMA_VERSION = 1
+
+#: A run directory name ends with this stamp (used to order runs).
+_STAMP_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})$")
+
+#: How many times :func:`new_run_dir` retries when the same second
+#: collides with an existing run directory.
+_NEW_RUN_DIR_ATTEMPTS = 5
+
+
+class StateError(Exception):
+    """A run directory or its state/events could not be read or written."""
+
+
+# ---------------------------------------------------------------------------
+# Timestamps
+# ---------------------------------------------------------------------------
+
+
+def utc_now() -> datetime.datetime:
+    """Timezone-aware current UTC time."""
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def now_iso() -> str:
+    """Current UTC time as an ISO-8601 string (second precision)."""
+    return utc_now().isoformat(timespec="seconds")
+
+
+def parse_ts(value: str) -> datetime.datetime:
+    """Parse a state-file timestamp; naive values are treated as UTC."""
+    moment = datetime.datetime.fromisoformat(value)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    return moment
+
+
+# ---------------------------------------------------------------------------
+# Run-directory creation and discovery
+# ---------------------------------------------------------------------------
+
+
+def runs_dir(testing_dir: str | Path) -> Path:
+    """The ``<testing-dir>/runs`` directory (not created here)."""
+    return Path(testing_dir) / RUNS_DIR_NAME
+
+
+def new_run_dir(
+    testing_dir: str | Path,
+    base: str,
+    kind: str,
+    *,
+    now_fn: Callable[[], datetime.datetime] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> tuple[str, Path]:
+    """Create a uniquely named run directory; return ``(run_id, path)``.
+
+    The name is ``<base>-<kind>-<YYYY-MM-DDTHH-MM-SS>`` in local time
+    (the stamp is human-friendly and sorts chronologically). A collision
+    with an existing directory — two runs started in the same second —
+    waits for the next second and retries; ``now_fn``/``sleep_fn`` are
+    injectable for tests. The ``logs/`` subdirectory is created too.
+    """
+    moment_fn = now_fn or datetime.datetime.now
+    wait = sleep_fn or time.sleep
+    root = runs_dir(testing_dir)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise StateError(f"cannot create {root}: {exc}") from exc
+    for _ in range(_NEW_RUN_DIR_ATTEMPTS):
+        run_id = f"{base}-{kind}-{moment_fn().strftime(RUN_STAMP_FORMAT)}"
+        run_dir = root / run_id
+        try:
+            run_dir.mkdir()
+        except FileExistsError:
+            wait(1.0)
+            continue
+        except OSError as exc:
+            raise StateError(f"cannot create {run_dir}: {exc}") from exc
+        try:
+            (run_dir / LOGS_DIR_NAME).mkdir()
+        except OSError as exc:
+            raise StateError(f"cannot create {run_dir / LOGS_DIR_NAME}: {exc}") from exc
+        return run_id, run_dir
+    raise StateError(
+        f"cannot create a unique run directory under {root} "
+        f"(tried {_NEW_RUN_DIR_ATTEMPTS} times; collision every time)"
+    )
+
+
+def _run_sort_key(path: Path) -> tuple[str, str]:
+    """Sort key ordering runs chronologically by their name stamp."""
+    match = _STAMP_RE.search(path.name)
+    return (match.group(1) if match else "", path.name)
+
+
+def list_runs(testing_dir: str | Path) -> list[Path]:
+    """All run directories under ``<testing-dir>/runs``, oldest first."""
+    root = runs_dir(testing_dir)
+    if not root.is_dir():
+        return []
+    return sorted(
+        (path for path in root.iterdir() if path.is_dir()),
+        key=_run_sort_key,
+    )
+
+
+def resolve_run(testing_dir: str | Path, ref: str | None = None) -> Path:
+    """Resolve a run directory: ``ref``, or the newest run by default.
+
+    ``ref`` may be a full run id/directory name or an unambiguous name
+    prefix. Raises :class:`StateError` when there are no runs at all,
+    the reference matches nothing, or a prefix is ambiguous.
+    """
+    runs = list_runs(testing_dir)
+    if not runs:
+        raise StateError(
+            f"no runs found under {runs_dir(testing_dir)} — "
+            "start one with 'upgrade-verify run'"
+        )
+    if ref is None:
+        return runs[-1]
+    for run in runs:
+        if run.name == ref:
+            return run
+    matches = [run for run in runs if run.name.startswith(ref)]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        names = ", ".join(run.name for run in matches)
+        raise StateError(f"run reference '{ref}' is ambiguous: matches {names}")
+    names = ", ".join(run.name for run in runs)
+    raise StateError(f"no run matching '{ref}' under {runs_dir(testing_dir)} "
+                     f"(available: {names})")
+
+
+# ---------------------------------------------------------------------------
+# state.json (atomic tmp+rename)
+# ---------------------------------------------------------------------------
+
+
+def state_path(run_dir: str | Path) -> Path:
+    return Path(run_dir) / STATE_FILE_NAME
+
+
+def events_path(run_dir: str | Path) -> Path:
+    return Path(run_dir) / EVENTS_FILE_NAME
+
+
+def logs_dir(run_dir: str | Path) -> Path:
+    return Path(run_dir) / LOGS_DIR_NAME
+
+
+def write_state(run_dir: str | Path, state: dict[str, Any]) -> None:
+    """Atomically persist ``state`` as the run's ``state.json``.
+
+    The payload is written to a sibling temporary file and renamed into
+    place, so concurrent readers never observe a partial file.
+    """
+    path = state_path(run_dir)
+    tmp_path = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path.write_text(
+            json.dumps(state, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, path)
+    except TypeError as exc:
+        raise StateError(f"cannot encode run state for {path}: {exc}") from exc
+    except OSError as exc:
+        raise StateError(f"cannot write {path}: {exc}") from exc
+
+
+def read_state(run_dir: str | Path) -> dict[str, Any]:
+    """Load the run's ``state.json``; :class:`StateError` if unreadable."""
+    path = state_path(run_dir)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError as exc:
+        raise StateError(f"run state not found: {path}") from exc
+    except OSError as exc:
+        raise StateError(f"cannot read {path}: {exc}") from exc
+    try:
+        state = json.loads(text)
+    except ValueError as exc:
+        raise StateError(f"{path} is not valid JSON ({exc})") from exc
+    if not isinstance(state, dict):
+        raise StateError(f"{path} must contain a JSON object")
+    return state
+
+
+# ---------------------------------------------------------------------------
+# events.jsonl (append-only)
+# ---------------------------------------------------------------------------
+
+
+def append_event(run_dir: str | Path, event: dict[str, Any]) -> None:
+    """Append one event as a single JSON line to ``events.jsonl``."""
+    path = events_path(run_dir)
+    try:
+        line = json.dumps(event) + "\n"
+    except TypeError as exc:
+        raise StateError(f"cannot encode event for {path}: {exc}") from exc
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(line)
+    except OSError as exc:
+        raise StateError(f"cannot append to {path}: {exc}") from exc
+
+
+def read_events(run_dir: str | Path) -> list[dict[str, Any]]:
+    """All events from ``events.jsonl``, oldest first.
+
+    Unparseable lines are skipped rather than fatal: the file is written
+    by appending one line at a time, so a concurrent reader can catch a
+    partially written trailing line (this is exactly what
+    :verb:`status --watch` does while a run is live).
+    """
+    path = events_path(run_dir)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise StateError(f"cannot read {path}: {exc}") from exc
+    events: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+# ---------------------------------------------------------------------------
+# RunStore: one run's filesystem handle
+# ---------------------------------------------------------------------------
+
+
+class RunStore:
+    """Filesystem handle for one run directory.
+
+    A thin, injectable wrapper over the module-level functions so the
+    pipeline executor and the CLI can hold "the run's storage" as one
+    object.
+    """
+
+    def __init__(self, run_dir: str | Path):
+        self.run_dir = Path(run_dir)
+
+    @property
+    def state_path(self) -> Path:
+        return state_path(self.run_dir)
+
+    @property
+    def events_path(self) -> Path:
+        return events_path(self.run_dir)
+
+    @property
+    def logs_path(self) -> Path:
+        return logs_dir(self.run_dir)
+
+    def write_state(self, state: dict[str, Any]) -> None:
+        write_state(self.run_dir, state)
+
+    def read_state(self) -> dict[str, Any]:
+        return read_state(self.run_dir)
+
+    def append_event(self, event: dict[str, Any]) -> None:
+        append_event(self.run_dir, event)
+
+    def read_events(self) -> list[dict[str, Any]]:
+        return read_events(self.run_dir)

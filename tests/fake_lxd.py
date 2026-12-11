@@ -166,7 +166,11 @@ class FakeInstanceManager:
     def create(self, config: dict[str, Any], wait: bool = False,
                target: str | None = None) -> FakeInstance:
         self.create_calls.append((dict(config), wait))
-        instance = FakeInstance(config["name"], self.client)
+        # FakeClient.create_instance_kwargs lets tests configure the
+        # exec behaviour of instances created through the manager (e.g.
+        # the provision phase's /etc/os-release read).
+        instance = FakeInstance(config["name"], self.client,
+                                **self.client.create_instance_kwargs)
         self.client.instances_map[config["name"]] = instance
         self.created.append(instance)
         return instance
@@ -319,6 +323,7 @@ class FakeClient:
         pools: dict[str, str] | None = None,
         default_profile_devices: dict[str, Any] | None = None,
         trusted: bool = True,
+        create_instance_kwargs: dict[str, Any] | None = None,
     ):
         self.project = project
         self.host_info = {
@@ -326,6 +331,9 @@ class FakeClient:
             "environment": {"server_version": SERVER_VERSION},
         }
         self.instances_map: dict[str, FakeInstance] = {}
+        #: Applied to instances created via the manager (see
+        #: FakeInstanceManager.create) — e.g. {"stdout": "noble\n"}.
+        self.create_instance_kwargs = dict(create_instance_kwargs or {})
         self.instances = FakeInstanceManager(self)
         self.profiles = FakeProfileManager(
             self,

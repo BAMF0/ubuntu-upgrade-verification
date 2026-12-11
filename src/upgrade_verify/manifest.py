@@ -970,29 +970,100 @@ def build_upgrader_command(manifest: Manifest) -> UpgraderCommand:
     return UpgraderCommand(argv=argv + extra)
 
 
-def planned_phases(manifest: Manifest) -> list[str]:
-    """The fixed pipeline (proposal §5), annotated with manifest values."""
+# ---------------------------------------------------------------------------
+# The fixed pipeline (proposal §5)
+# ---------------------------------------------------------------------------
+
+#: Default per-phase timeouts for the phases NOT covered by the
+#: manifest's ``timeouts`` block (seconds; spec: "per-phase timeouts
+#: with sensible defaults"). Provision includes the image download.
+_PHASE_TIMEOUT_DEFAULTS = {
+    "provision": 30 * 60,
+    "preconditions": 10 * 60,
+    "reboot": 5 * 60,
+    "snapshot": 10 * 60,
+    "checks": 10 * 60,
+    "verdict": 60,
+}
+
+
+@dataclass(frozen=True)
+class PhaseDef:
+    """One phase of the fixed pipeline: identity, title and timeout.
+
+    Pure plan data: the executor (:mod:`upgrade_verify.pipeline`)
+    attaches behaviour by :attr:`id` and runs the phases in the order
+    :func:`phase_definitions` returns.
+    """
+
+    id: str
+    title: str
+    #: Per-phase timeout in seconds.
+    timeout: int
+
+
+def phase_definitions(manifest: Manifest) -> list[PhaseDef]:
+    """The fixed 14-phase pipeline (proposal §5), as plan data.
+
+    Titles are annotated with manifest values (image, hook counts,
+    attempts); timeouts come from ``manifest.timeouts`` where the block
+    covers the phase, else from :data:`_PHASE_TIMEOUT_DEFAULTS`.
+    """
 
     def count(commands: list[str]) -> str:
         return f"{len(commands)} command" + ("s" if len(commands) != 1 else "")
 
     hooks = manifest.hooks
+    timeouts = manifest.timeouts
     return [
-        f"provision container (image: {manifest.image})",
-        f"after_provision hooks ({count(hooks.after_provision)})",
-        "preconditions (flavour seed, sources, packages)",
-        "baseline (apt update && apt full-upgrade)",
-        "reboot emulation (container stop/start)",
-        f"after_baseline hooks ({count(hooks.after_baseline)})",
-        "snapshot pre-upgrade",
-        f"upgrade (attempts: {1 + manifest.retries})",
-        "snapshot post-upgrade",
-        f"after_upgrade hooks ({count(hooks.after_upgrade)})",
-        "reboot emulation (container stop/start)",
-        "health probe",
-        "checks + assertions",
-        "verdict (result.json + summary)",
+        PhaseDef("provision",
+                 f"provision container (image: {manifest.image})",
+                 _PHASE_TIMEOUT_DEFAULTS["provision"]),
+        PhaseDef("hooks_after_provision",
+                 f"after_provision hooks ({count(hooks.after_provision)})",
+                 timeouts.hook),
+        PhaseDef("preconditions",
+                 "preconditions (flavour seed, sources, packages)",
+                 _PHASE_TIMEOUT_DEFAULTS["preconditions"]),
+        PhaseDef("baseline",
+                 "baseline (apt update && apt full-upgrade)",
+                 timeouts.baseline),
+        PhaseDef("reboot_baseline",
+                 "reboot emulation (container stop/start)",
+                 _PHASE_TIMEOUT_DEFAULTS["reboot"]),
+        PhaseDef("hooks_after_baseline",
+                 f"after_baseline hooks ({count(hooks.after_baseline)})",
+                 timeouts.hook),
+        PhaseDef("snapshot_pre_upgrade",
+                 "snapshot pre-upgrade",
+                 _PHASE_TIMEOUT_DEFAULTS["snapshot"]),
+        PhaseDef("upgrade",
+                 f"upgrade (attempts: {1 + manifest.retries})",
+                 timeouts.upgrade),
+        PhaseDef("snapshot_post_upgrade",
+                 "snapshot post-upgrade",
+                 _PHASE_TIMEOUT_DEFAULTS["snapshot"]),
+        PhaseDef("hooks_after_upgrade",
+                 f"after_upgrade hooks ({count(hooks.after_upgrade)})",
+                 timeouts.hook),
+        PhaseDef("reboot_post_upgrade",
+                 "reboot emulation (container stop/start)",
+                 _PHASE_TIMEOUT_DEFAULTS["reboot"]),
+        PhaseDef("health_probe",
+                 "health probe",
+                 timeouts.probe),
+        PhaseDef("checks",
+                 "checks + assertions",
+                 _PHASE_TIMEOUT_DEFAULTS["checks"]),
+        PhaseDef("verdict",
+                 "verdict (result.json + summary)",
+                 _PHASE_TIMEOUT_DEFAULTS["verdict"]),
     ]
+
+
+def planned_phases(manifest: Manifest) -> list[str]:
+    """The fixed pipeline's phase titles, in order (dry-run rendering)."""
+    return [phase.title for phase in phase_definitions(manifest)]
 
 
 def resolve_plan(
