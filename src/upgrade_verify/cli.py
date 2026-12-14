@@ -1,7 +1,7 @@
 """Command-line interface for upgrade-verify.
 
 Verbs (proposal §6): ``run``, ``status``, ``restore``, ``compare``,
-``clean``, ``stop``. Global flags: ``--dir``, ``--manifest``,
+``clean``, ``stop``, ``init``. Global flags: ``--dir``, ``--manifest``,
 ``--pool`` plus the ``--quiet``/``--verbose`` verbosity pair — every
 one accepted before or after the verb, and rendered in help under a
 ``global options`` group. The main parser alone also takes
@@ -13,7 +13,9 @@ argument (or its equivalent flag form ``--run RUN``), ``compare``
 accepts ``--json`` plus an optional ``RUN`` argument, ``stop``
 accepts ``--wait`` plus an optional ``RUN`` argument, and ``clean``
 accepts ``--all``, ``--force``, ``--dry-run`` plus an optional
-``RUN`` argument.
+``RUN`` argument. ``init`` — the pylxd-free scaffolding verb — takes
+``--image``, ``--type``, ``--upgrader``, ``--kind``, ``--flavor``,
+``--local-dir``, ``--annotated``, ``--yes`` and ``--force``.
 
 Exit codes: ``0`` pass, ``1`` fail (or ``stopped``), ``2``
 tool/usage error.
@@ -239,6 +241,64 @@ def build_parser() -> argparse.ArgumentParser:
         if configure is not None:
             configure(subparser)
 
+    def configure_init(init_parser: argparse.ArgumentParser) -> None:
+        init_parser.add_argument(
+            "--image",
+            default=None,
+            metavar="IMAGE",
+            help="image reference to start from (e.g. ubuntu:24.04)",
+        )
+        init_parser.add_argument(
+            "--type",
+            choices=list(manifest.VALID_INSTANCE_TYPES),
+            default=None,
+            metavar="TYPE",
+            help="LXD instance type (default: container)",
+        )
+        init_parser.add_argument(
+            "--upgrader",
+            choices=list(manifest.VALID_UPGRADERS),
+            default=None,
+            metavar="UPGRADER",
+            help="upgrade subject to run (default: published)",
+        )
+        init_parser.add_argument(
+            "--kind",
+            choices=list(manifest.VALID_KINDS),
+            default=None,
+            metavar="KIND",
+            help="upgrade kind, lts or devel (default: lts)",
+        )
+        init_parser.add_argument(
+            "--flavor",
+            default=None,
+            metavar="FLAVOR",
+            help="flavour profile id (default: none)",
+        )
+        init_parser.add_argument(
+            "--local-dir",
+            default=None,
+            metavar="DIR",
+            help="absolute path to the local upgrader checkout "
+                 "(only with --upgrader local)",
+        )
+        init_parser.add_argument(
+            "--annotated",
+            action="store_true",
+            help="write the full commented template instead of the lean "
+                 "scaffold (every top-level section present)",
+        )
+        init_parser.add_argument(
+            "--yes",
+            action="store_true",
+            help="answer every field with its default; never prompt",
+        )
+        init_parser.add_argument(
+            "--force",
+            action="store_true",
+            help="overwrite the target file if it already exists",
+        )
+
     def configure_run(run_parser: argparse.ArgumentParser) -> None:
         run_parser.add_argument(
             "--dry-run",
@@ -377,6 +437,20 @@ def build_parser() -> argparse.ArgumentParser:
                  "the testing directory)",
         )
 
+    add_verb(
+        "init",
+        "scaffold a new upgrade-test.yaml (interactive; --yes takes "
+        "the defaults)",
+        configure_init,
+        description=(
+            "scaffold an upgrade-test.yaml for a new verification: "
+            "answer a handful of prompts (or pass the values as flags, "
+            "or take the defaults with --yes). The document is "
+            "validated with the real manifest validator before it is "
+            "written. No LXD access: init never contacts or provisions "
+            "anything."
+        ),
+    )
     add_verb("run", "run an upgrade verification", configure_run)
     add_verb(
         "status", "show a run's checklist (phases, timings, verdict)",
@@ -475,6 +549,37 @@ def _run_dry_run(args: argparse.Namespace) -> int:
         extra_args=args.arg,
     )
     sys.stdout.write(manifest.format_plan(plan))
+    return EXIT_PASS
+
+
+# ---------------------------------------------------------------------------
+# init: scaffold a new upgrade-test.yaml (no LXD access at any point)
+# ---------------------------------------------------------------------------
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    """Scaffold an ``upgrade-test.yaml``; never touches LXD.
+
+    All flow — prompting, validation through the real validator,
+    lean vs annotated emission — lives in :mod:`upgrade_verify.scaffold`;
+    this maps its outcomes to the CLI's exit codes: usage problems and
+    invalid flag values are tool errors (exit 2, nothing written).
+    """
+    from . import scaffold  # lazy: mirrors the per-verb imports below
+
+    try:
+        path = scaffold.run(args)
+    except scaffold.InitError as exc:
+        print(f"upgrade-verify: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except manifest.ManifestValidationError as exc:
+        print("upgrade-verify: invalid manifest:", file=sys.stderr)
+        for issue in exc.errors:
+            print(f"  {issue}", file=sys.stderr)
+        return EXIT_ERROR
+    print(f"wrote {path}")
+    print("next: validate the plan with 'upgrade-verify run --dry-run' "
+          "(no LXD access)")
     return EXIT_PASS
 
 
@@ -1478,7 +1583,9 @@ def dispatch(args: argparse.Namespace) -> int:
     (run-scoped default, ``--all``, ``--force``, ``--dry-run``); the
     "stop" increment added ``stop [RUN] [--wait]`` (an out-of-band
     stop request, and Ctrl-C in ``run``, both ending with verdict
-    ``stopped``).
+    ``stopped``). The "init" increment added the scaffolding
+    ``init`` (an interactive or flag-driven upgrade-test.yaml
+    generator; pylxd-free).
     ``--quiet`` and ``--verbose`` are mutually exclusive — checked
     here, after parsing and before any verb runs.
     """
@@ -1492,6 +1599,8 @@ def dispatch(args: argparse.Namespace) -> int:
         if args.dry_run:
             return _run_dry_run(args)
         return _cmd_run(args)
+    if args.verb == "init":
+        return _cmd_init(args)
     if args.verb == "status":
         return _cmd_status(args)
     if args.verb == "restore":

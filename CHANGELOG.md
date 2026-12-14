@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the project versions
 with [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+- **Added** — `upgrade-verify init`: an interactive (or flag-driven, or
+  `--yes`) scaffolder that writes a valid `upgrade-test.yaml` for a new
+  verification. Prompts image, instance type, upgrader, kind, flavor and
+  (for `upgrader: local`) the checkout directory; a per-field resolution
+  rule lets flags win over `--yes` over prompts over non-TTY defaults.
+  The candidate document is validated with the real manifest validator
+  before anything is written (invalid custom entries re-prompt
+  interactively; bad flag values exit 2 with the validator's
+  path-precise error). Output is lean (only the chosen fields) or, with
+  `--annotated`, the full commented template. `init` never touches LXD.
+
 ## 1.0.0 — 2026-12-11
 
 First stable release: a standalone, YAML-manifest-driven CLI that verifies a

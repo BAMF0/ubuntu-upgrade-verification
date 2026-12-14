@@ -37,16 +37,18 @@ DOC_PAGES = (
 )
 
 #: Every verb the CLI implements, and every flag it accepts.
-VERBS = ("run", "status", "restore", "compare", "stop", "clean")
+VERBS = ("init", "run", "status", "restore", "compare", "stop", "clean")
 FLAGS = (
     "--dir", "--manifest", "--pool",          # global
     "--version", "--quiet", "--verbose",     # global
+    "--image", "--type", "--upgrader", "--kind", "--flavor",  # init
+    "--local-dir", "--annotated", "--yes",    # init
     "--dry-run", "--project", "--arg",        # run
     "--watch",                                # status
     "--json",                                 # status / compare
     "--remove-newer-snapshots", "--run",      # restore
     "--wait",                                 # stop
-    "--all", "--force",                       # clean (--dry-run shared)
+    "--all", "--force",                       # clean; --force shared with init
 )
 
 #: The manifest's top-level fields (schema drift here is a doc bug).

@@ -930,6 +930,24 @@ def _validate_document(
     )
 
 
+def validate_document(doc: dict[Any, Any]) -> Manifest:
+    """Validate an already-built manifest document (the real validator).
+
+    The single validation entry point for callers that assemble a
+    document programmatically (``upgrade-verify init``): they get the
+    exact same fail-fast checks as a file-loaded manifest — including
+    the ``local`` ``Sources:From`` check — without duplicating the
+    schema. Raises :class:`ManifestValidationError` when the document
+    is invalid; returns the parsed :class:`Manifest` otherwise.
+    """
+    errors: list[ManifestIssue] = []
+    warnings: list[str] = []
+    parsed = _validate_document(doc, errors, warnings)
+    if errors:
+        raise ManifestValidationError(errors)
+    return parsed
+
+
 def load_manifest(
     dir: str | Path, path: str | Path | None = None
 ) -> LoadedManifest:

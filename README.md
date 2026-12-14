@@ -123,6 +123,7 @@ that is: `upgrade-verify run --pool <name>` (or persist it — see
 
 | Command | Purpose |
 |---|---|
+| `upgrade-verify init` | Scaffold a new `upgrade-test.yaml` (interactive prompts; `--yes` takes the defaults; `--annotated` writes the fully commented template). |
 | `upgrade-verify run` | Run a verification: provision, upgrade, check. |
 | `upgrade-verify run --dry-run` | Validate the manifest and print the resolved plan; no LXD touched. |
 | `upgrade-verify run --project P --arg V` | Override `lxd.project`; append an extra upgrader argument (repeatable). |

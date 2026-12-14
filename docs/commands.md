@@ -6,7 +6,7 @@ upgrade-verify [--dir DIR] [--manifest PATH] [--pool POOL]
 upgrade-verify --version
 ```
 
-Verbs: `run`, `status`, `restore`, `compare`, `stop`, `clean`. The global
+Verbs: `init`, `run`, `status`, `restore`, `compare`, `stop`, `clean`. The global
 flags are accepted **before or after the verb**; a value given after the
 verb wins.
 
@@ -39,6 +39,62 @@ verb wins.
 | `0` | Success: `run` finished with verdict `pass` or `no_upgrade`; `status`/`compare` produced their output; `stop` recorded its request (including `--wait` seeing the run finish); `clean` finished (including an idempotent nothing-to-do). |
 | `1` | `run` finished with verdict `fail` (or the defensive `aborted`), or with verdict `stopped` — a stop requested via [`stop`](#stop) or Ctrl-C; a stopped run is a normal finished run, never a pass. |
 | `2` | Tool or usage error: invalid manifest, LXD unreachable, untrusted client, a pool that cannot snapshot/restore, an unreadable run, a missing snapshot, an ambiguous run reference, a stale (dead-pid) run for `stop`… |
+
+## `init`
+
+```
+upgrade-verify init [--image IMAGE] [--type TYPE] [--upgrader UPGRADER]
+                    [--kind KIND] [--flavor FLAVOR] [--local-dir DIR]
+                    [--annotated] [--yes] [--force]
+```
+
+Scaffolds a new `upgrade-test.yaml` in the testing directory (`--dir`,
+default: current directory; `--manifest PATH` writes elsewhere — the
+same path resolution every verb uses to *read* the manifest). `init`
+never touches LXD; like `run --dry-run` it is entirely local work.
+
+The fields and their sources, per field: a flag value, else `--yes`
+(the default), else an interactive prompt (when stdin is a TTY), else
+the non-TTY fallback — and the no-default fields (`image`;
+`upgrade.local.dir` when the upgrader is `local`) are a clear error
+when nothing supplies them.
+
+| Flag | Meaning |
+|---|---|
+| `--image IMAGE` | Image reference to start from (default with `--yes`: the newest LTS alias). |
+| `--type TYPE` | LXD instance type: `container` (default) or `vm`. |
+| `--upgrader UPGRADER` | Upgrade subject: `published` (default), `proposed` or `local`. |
+| `--kind KIND` | Upgrade kind: `lts` (default) or `devel`; only for `published`/`proposed`. |
+| `--flavor FLAVOR` | Flavour profile id (see [configuration.md](configuration.md#flavor)); default none. |
+| `--local-dir DIR` | Absolute path to the local upgrader checkout (only with `--upgrader local`). |
+| `--annotated` | Write the full commented template — every top-level section present, optional fields shown with their defaults as comments — instead of the lean scaffold. |
+| `--yes` | Answer every field with its default; never prompt. |
+| `--force` | Overwrite an existing manifest (default: an existing file is refused with exit 2). |
+
+The prompts show each field's valid options with the default (a custom
+entry is always accepted — the validator catches a bad one and the
+field is re-prompted). The candidate document is validated with the
+real manifest validator before anything is written, so an invalid
+manifest is never written: a bad *flag* value or a local-upgrader
+`Sources:From` mismatch is reported with the validator's path-precise
+error and exit 2, with nothing written.
+
+The default output is **lean** — only the fields explicitly chosen
+(`image` + `upgrade` always; `lxd` and `flavor` only when non-default):
+
+```yaml
+image: ubuntu:24.04
+
+upgrade:
+  kind: lts
+  upgrader: published
+
+flavor: ubuntu-desktop
+```
+
+Existing files are refused without `--force`; afterwards the tool
+prints the written path and points at `run --dry-run` as the next
+step.
 
 ## `run`
 
