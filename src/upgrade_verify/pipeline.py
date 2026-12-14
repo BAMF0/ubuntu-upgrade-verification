@@ -43,7 +43,13 @@ with verdict ``aborted`` (upgrade-verify is built incrementally):
   lines — as throttled ``substep`` events flagged ``progress: True``
   (no new event type; the log captures stay byte-identical); the
   checklist renders such progress sub-steps as one self-updating
-  line, unlike the upgrade sub-steps' bounded milestone list.
+  line, unlike the upgrade sub-steps' bounded milestone list. The
+  upgrade phase's package installation (dark from the outside:
+  ``cache.commit()`` forks a pty and ``main.log`` goes quiet) gets the
+  same treatment: the poll loop tails ``apt-term.log`` alongside
+  ``main.log`` (one exec per tick) and emits at most one throttled
+  install-progress substep per tick, plus a heartbeat substep when
+  neither log produced anything for ~30 s.
 
 On every phase transition the executor appends an ``events.jsonl`` line
 and atomically rewrites ``state.json`` (see :mod:`upgrade_verify.state`),
@@ -63,6 +69,8 @@ abandoned worker can no longer mutate the run's state or event log.
 
 from __future__ import annotations
 
+import base64
+import re
 import threading
 import time
 import uuid
@@ -249,7 +257,8 @@ def _emit_phase_substep(ctx: PhaseContext, phase: str, msg: str) -> None:
     predecessors, so the checklist renders one self-updating line —
     live as an in-place rewrite, in the full render collapsed to the
     last one (see :mod:`upgrade_verify.checklist`). The name stays
-    general: the upgrade phase's apt progress will reuse this flag.
+    general: the upgrade phase's install progress and heartbeat reuse
+    this emitter.
     """
     ctx.notify({
         "ts": state_module.now_iso(),
@@ -914,6 +923,22 @@ def _make_snapshot_phase(which: str) -> Callable[[PhaseContext], None]:
 #: same cadence as the main.log tail).
 POLL_INTERVAL = 2.0
 
+#: apt-term.log line prefixes worth one progress substep each — the
+#: beats of the package installation dpkg runs inside
+#: ``cache.commit()``. Downloads never appear in apt-term.log (no
+#: ``Get:`` lines), so the fetch window keeps its heartbeat-only
+#: narration.
+APT_TERM_NOTEWORTHY_PREFIXES = (
+    "Unpacking", "Setting up", "Preparing to unpack",
+    "Processing triggers", "Selecting previously", "dpkg:", "dpkg-deb:",
+)
+
+#: Longest stretch (seconds) without a substep event (from either
+#: tail) before a liveness heartbeat substep is emitted — mirrors
+#: :data:`BASELINE_HEARTBEAT_SECONDS`. Display only: it never extends
+#: an attempt deadline nor replaces the poll loop's liveness checks.
+UPGRADE_HEARTBEAT_SECONDS = 30.0
+
 #: Attempt outcomes recorded in the run state (state.upgrade.attempts[]).
 OUTCOME_SUCCESS = "success"
 OUTCOME_FAILED = "failed"
@@ -1002,28 +1027,149 @@ def _read_started_marker(instance: Any) -> bool | None:
     return result.exit_code == 0
 
 
-def _tail_main_log(instance: Any, offset: int) -> tuple[str, int]:
-    """The bytes of ``main.log`` past ``offset``, plus the file's current
-    size.
-
-    One exec returns both (``wc -c`` then ``tail -c +offset+1``), so the
-    new offset is byte-exact even if the decode of a split multi-byte
-    character is lossy. A missing file yields ``("", 0)``.
-    """
-    from . import lxd, upgrader
-
-    script = (f"wc -c < {upgrader.MAIN_LOG_PATH} 2>/dev/null || echo 0; "
-              f"echo ---; "
-              f"tail -c +{offset + 1} {upgrader.MAIN_LOG_PATH} "
-              f"2>/dev/null || true")
-    result = lxd.run_command(instance, ["sh", "-c", script])
-    head, _, rest = result.stdout.partition("\n")
+def _parse_main_tail(text: str) -> tuple[str, int]:
+    """The ``"<size>\\n---\\n<chunk>"`` exec output of a main.log read:
+    the bytes past the offset, plus the file's current size."""
+    head, _, rest = text.partition("\n")
     try:
         size = int(head.strip() or "0")
     except ValueError:
-        return "", offset
+        return "", 0
     chunk = rest[4:] if rest.startswith("---\n") else ""
     return chunk, size
+
+
+def _parse_tail_output(text: str) -> tuple[str, int, str, int]:
+    """Parse the combined-tail exec output into
+    ``(main_chunk, main_size, term_chunk, term_size)``.
+
+    The script emits the apt-term tail first as base64 (a pty log —
+    raw bytes, and its own choice of separators: ``\\r`` as well as
+    ``\\n``), then the main.log tail raw in the plain
+    ``<size>\\n---\\n<chunk>`` form. The sections are separated by
+    header lines (``"uv-term <size>"`` / ``"uv-main <size>"``); the
+    header text contains a space and a hyphen, characters the base64
+    alphabet does not have, so a base64 line can never impersonate a
+    header and the split is unambiguous whatever the logs contain.
+
+    Output that does not start with the ``uv-term`` header is the
+    plain main-only form (:func:`_parse_main_tail`) with no apt-term
+    data — the same tolerance of empty or malformed exec results the
+    original main.log tail had.
+    """
+    if not text.startswith("uv-term "):
+        main = _parse_main_tail(text)
+        return main[0], main[1], "", 0
+    head, _, rest = text.partition("\n")
+    try:
+        term_size = int(head[len("uv-term "):].strip())
+    except ValueError:
+        return "", 0, "", 0
+    # The base64 section runs to the "uv-main" header line; a base64
+    # line cannot start with the header text (the hyphen and the
+    # space are not in the base64 alphabet), so the FIRST header-like
+    # line is ours. An empty term tail emits no b64 line at all.
+    lines = rest.split("\n")
+    main_index = next(
+        (i for i, line in enumerate(lines)
+         if line.startswith("uv-main ")), -1)
+    if main_index < 0:
+        # No main section (the exec output was cut short before the
+        # header): no main data, but KEEP the already-parsed term size
+        # — reporting 0 would make the caller treat the file as
+        # truncated, reset the term offset and re-read (and re-emit)
+        # the apt-term tail.
+        return "", 0, "", term_size
+    try:
+        term_chunk = base64.b64decode("".join(lines[:main_index])) \
+            .decode("utf-8", errors="replace")
+    except ValueError:
+        # binascii.Error (bad padding/characters) is a ValueError.
+        term_chunk = ""
+    main_section = (lines[main_index][len("uv-main "):] + "\n"
+                    + "\n".join(lines[main_index + 1:]))
+    main_chunk, main_size = _parse_main_tail(main_section)
+    return main_chunk, main_size, term_chunk, term_size
+
+
+def _tail_upgrade_logs(
+    instance: Any, main_offset: int, term_offset: int
+) -> tuple[str, int, str, int]:
+    """Byte-offset tails of ``main.log`` AND ``apt-term.log`` in ONE
+    exec: ``(main_chunk, main_size, term_chunk, term_size)``.
+
+    Byte-offset tailing with the original main.log recipe (``wc -c``
+    for the exact new offset, ``tail -c +N`` for the bytes past it),
+    but both files at once — the poll tick must not double its LXD
+    round-trips. The apt-term tail is base64-wrapped so its content
+    cannot collide with the section separators (see
+    :func:`_parse_tail_output`). A missing file yields no bytes and
+    its previous offset (reported size 0) — the caller decides what
+    a shrinking file means.
+    """
+    from . import lxd, upgrader
+
+    script = (
+        f'echo "uv-term $(wc -c < {upgrader.APT_TERM_LOG_PATH} '
+        f'2>/dev/null || echo 0)"; '
+        f'tail -c +{term_offset + 1} {upgrader.APT_TERM_LOG_PATH} '
+        f'2>/dev/null | base64; '
+        f'echo "uv-main $(wc -c < {upgrader.MAIN_LOG_PATH} '
+        f'2>/dev/null || echo 0)"; '
+        f'echo ---; '
+        f'tail -c +{main_offset + 1} {upgrader.MAIN_LOG_PATH} '
+        f'2>/dev/null || true'
+    )
+    result = lxd.run_command(instance, ["sh", "-c", script])
+    return _parse_tail_output(result.stdout)
+
+
+class _AptTermProgress:
+    """Byte-offset ``apt-term.log`` tail → throttled progress substeps.
+
+    The pty log separates progress fragments with ``\\r`` as well as
+    ``\\n`` (``(Reading database ... 5%\\r...``), so the feed splits on
+    both and keeps a trailing partial fragment buffered until one of
+    them completes it. Only fragments starting with one of
+    :data:`APT_TERM_NOTEWORTHY_PREFIXES` count; each :meth:`feed`
+    returns at most ONE line — the most recent meaningful fragment —
+    because apt emits roughly one such line per package (1000+ over a
+    full upgrade) and the archived ``apt-term.log`` stays the complete
+    record. The volume bound is therefore one event per poll tick
+    (``POLL_INTERVAL`` = 2 s, so at most ~30 events per minute);
+    intermediate lines may be dropped from the events.
+    :meth:`flush` surfaces a trailing meaningful fragment at the
+    attempt's end.
+    """
+
+    def __init__(self) -> None:
+        self._pending = ""
+
+    def reset(self) -> None:
+        """Forget the buffered partial fragment (the log file was
+        truncated/rotated)."""
+        self._pending = ""
+
+    def feed(self, chunk: str) -> str | None:
+        """Buffer ``chunk``; the LAST meaningful complete fragment in
+        it, or ``None`` when it added none."""
+        self._pending += chunk
+        fragments = re.split("[\r\n]", self._pending)
+        self._pending = fragments.pop()  # partial tail — wait for its \r/\n
+        return self._last_meaningful(fragments)
+
+    def flush(self) -> str | None:
+        """The buffered partial fragment, if it is meaningful."""
+        line, self._pending = self._pending, ""
+        return self._last_meaningful([line])
+
+    @staticmethod
+    def _last_meaningful(fragments: list[str]) -> str | None:
+        for fragment in reversed(fragments):
+            text = fragment.strip()
+            if text.startswith(APT_TERM_NOTEWORTHY_PREFIXES):
+                return text
+        return None
 
 
 def _poll_upgrade_attempt(
@@ -1031,6 +1177,7 @@ def _poll_upgrade_attempt(
     instance: Any,
     deadline: float,
     timeout_seconds: int,
+    started: float | None = None,
 ) -> _AttemptResult:
     """The hardened poll loop (proposal §5) — no path polls forever.
 
@@ -1038,22 +1185,37 @@ def _poll_upgrade_attempt(
     out-of-band stop marker (→ :data:`OUTCOME_STOPPED`, the caller
     archives and ends the run); read the
     runner's rc (present → done; malformed → immediate failure); tail
-    ``main.log`` incrementally (sub-step events); check container
+    ``main.log`` and ``apt-term.log`` incrementally (sub-step and
+    throttled progress events); check container
     liveness (not Running, or the started marker vanished after being
-    seen → immediate failure with an unrecoverable exit code); finally
-    the per-attempt deadline. Transient LXD errors are tolerated within
+    seen → immediate failure with an unrecoverable exit code); a
+    heartbeat progress substep when nothing was emitted for
+    :data:`UPGRADE_HEARTBEAT_SECONDS` (display only); finally the
+    per-attempt deadline. Transient LXD errors are tolerated within
     the tick loop (the deadline still bounds the attempt).
     """
     from . import lxd, logparse, upgrader
 
+    if started is None:
+        started = time.monotonic()
     parser = logparse.IncrementalParser()
+    apt_progress = _AptTermProgress()
     offset = 0
+    term_offset = 0
     marker_seen = False
     transient_errors = 0
+    last_substep = time.monotonic()
+
+    def emitted() -> None:
+        # Any substep (milestone, progress or heartbeat) resets the
+        # heartbeat clock.
+        nonlocal last_substep
+        last_substep = time.monotonic()
 
     def tail() -> None:
-        nonlocal offset
-        chunk, size = _tail_main_log(instance, offset)
+        nonlocal offset, term_offset
+        chunk, size, term_chunk, term_size = _tail_upgrade_logs(
+            instance, offset, term_offset)
         if size < offset:
             # The log shrank (truncated/rotated, e.g. by a snapshot
             # restore): re-parse from the start on the next tick.
@@ -1061,7 +1223,29 @@ def _poll_upgrade_attempt(
             parser.reset()
         for step in parser.feed(chunk):
             _emit_substep(ctx, step.step_id, step.msg)
+            emitted()
         offset = size
+        if term_size < term_offset:
+            # Same shrinking-file handling as main.log: forget the
+            # partial fragment and re-read from the start.
+            term_offset = 0
+            apt_progress.reset()
+        line = apt_progress.feed(term_chunk)
+        if line is not None:
+            _emit_phase_substep(ctx, "upgrade", line)
+            emitted()
+        term_offset = term_size
+
+    def heartbeat() -> None:
+        quiet = time.monotonic() - last_substep
+        if quiet < UPGRADE_HEARTBEAT_SECONDS:
+            return
+        elapsed = time.monotonic() - started
+        _emit_phase_substep(
+            ctx, "upgrade",
+            f"still working — no new log output for {quiet:.0f}s "
+            f"(elapsed {_fmt_seconds(elapsed)})")
+        emitted()
 
     while True:
         # REQUIRED (increment 4 review): observe the cancel event every
@@ -1081,6 +1265,11 @@ def _poll_upgrade_attempt(
             tail()
             for step in parser.flush():
                 _emit_substep(ctx, step.step_id, step.msg)
+                emitted()
+            line = apt_progress.flush()
+            if line is not None:
+                _emit_phase_substep(ctx, "upgrade", line)
+                emitted()
             return _AttemptResult("finished", exit_code=rc_value)
         if rc_state == "malformed":
             return _AttemptResult(
@@ -1093,6 +1282,12 @@ def _poll_upgrade_attempt(
             tail()
         except Exception:
             pass  # best-effort: the liveness check below reports the cause
+
+        # Display-only liveness floor: even with both logs quiet (or
+        # apt-term.log missing entirely), a heartbeat substep proves
+        # the loop is alive. It never extends the deadline below and
+        # never masks the liveness checks above.
+        heartbeat()
 
         status: str | None
         try:
@@ -1373,7 +1568,8 @@ def _run_upgrade_attempt(
 
     # -- the poll loop (bounded; observes the cancel event and the
     #    out-of-band stop marker) ------------------------------------------
-    poll = _poll_upgrade_attempt(ctx, instance, deadline, timeout_seconds)
+    poll = _poll_upgrade_attempt(ctx, instance, deadline, timeout_seconds,
+                                 started=started)
     if cancelled():
         return finish(OUTCOME_CANCELLED)
 

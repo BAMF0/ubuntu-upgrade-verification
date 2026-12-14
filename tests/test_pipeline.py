@@ -8,6 +8,7 @@ events stream's in-process socketpair).
 
 from __future__ import annotations
 
+import base64
 import json
 import time
 from pathlib import Path
@@ -2484,6 +2485,413 @@ class TestUpgradeNoOpDetection:
             pipeline.VERDICT_FAIL
         assert "preflight failed with exit code 2" \
             in ctx.state["phases"][0]["error"]
+
+
+class TestAptTermTail:
+    """Unit tests for the combined tail: parse and apt-term splitting."""
+
+    def test_combined_output_parses_both_sections(self):
+        """The structured format: a base64-wrapped apt-term section in
+        front of the plain main.log section, however binary the pty
+        content."""
+        term_bytes = (b"(Reading database ... \r"
+                      b"(Reading database ... 5%\r"
+                      b"Preparing to unpack .../libc6.deb ...\r\n"
+                      b"Unpacking libc6 (2.44-1ubuntu2.2) over (2.39) ...\r")
+        main = "2026-12-14 10:00:00,1 DEBUG openCache()\n"
+        b64 = base64.b64encode(term_bytes).decode("ascii")
+        text = (f"uv-term {len(term_bytes)}\n{b64}\n"
+                f"uv-main {len(main.encode())}\n---\n{main}")
+        main_chunk, main_size, term_chunk, term_size = \
+            pipeline._parse_tail_output(text)
+        assert main_chunk == main
+        assert main_size == len(main.encode())
+        assert term_chunk == term_bytes.decode("utf-8", errors="replace")
+        assert term_size == len(term_bytes)
+
+    def test_multiline_base64_wrapping_is_joinable(self):
+        """base64 wraps long output; the parse joins the lines."""
+        term_bytes = b"Setting up libc6 (2.44-1ubuntu2.2) ...\n" * 3
+        wrapped = base64.encodebytes(term_bytes).decode("ascii")
+        text = (f"uv-term {len(term_bytes)}\n{wrapped}"
+                f"uv-main 0\n---\n")
+        _, _, term_chunk, term_size = pipeline._parse_tail_output(text)
+        assert term_chunk == term_bytes.decode()
+        assert term_size == len(term_bytes)
+
+    def test_legacy_main_only_output_still_parses(self):
+        """An exec result without the structured header is the plain
+        main-only form — the poll loop's original tail format."""
+        main = "2026-12-14 10:00:00,1 DEBUG openCache()\n"
+        main_chunk, main_size, term_chunk, term_size = \
+            pipeline._parse_tail_output(f"21\n---\n{main}")
+        assert (main_chunk, main_size) == (main, 21)
+        assert (term_chunk, term_size) == ("", 0)
+
+    def test_empty_and_garbage_output_yields_no_data(self):
+        for text in ("", "oops\n", "uv-term notanumber\n"):
+            assert pipeline._parse_tail_output(text) == ("", 0, "", 0)
+
+    def test_missing_uv_main_header_keeps_the_parsed_term_size(self):
+        """A truncated exec result (uv-term header parsed, uv-main
+        never arrived) must NOT report term size 0: that would make
+        the poll loop treat the file as truncated, reset the term
+        offset and re-read (re-emitting) the apt-term tail."""
+        term = b"Unpacking libc6 (2.44-1ubuntu2.2) over (2.39) ...\r"
+        b64 = base64.b64encode(term).decode()
+        text = f"uv-term {len(term)}\n{b64}\nno uv-main header follows"
+        main_chunk, main_size, term_chunk, term_size = \
+            pipeline._parse_tail_output(text)
+        # the parsed size is preserved: the caller keeps its byte
+        # offset and never re-reads the already-consumed bytes
+        assert term_size == len(term)
+        assert main_chunk == "" and main_size == 0
+        # no term chunk either — the b64 section's end is unknown
+        # without the header, so nothing is decoded and re-fed
+        assert term_chunk == ""
+
+
+
+class TestAptTermProgressFeed:
+    """Unit tests for the throttled apt-term progress emitter."""
+
+    def test_splits_on_carriage_return_and_newline_and_filters(self):
+        feed = pipeline._AptTermProgress()
+        chunk = ("(Reading database ... \r"
+                 "(Reading database ... 5%\r"
+                 "(Reading database ... 44404 files and directories "
+                 "currently installed.)\r"
+                 "Preparing to unpack .../libc6.deb ...\r"
+                 "Unpacking libc6 (2.44-1ubuntu2.2) over (2.39) ...\r"
+                 "Log started: 2026-12-14  14:16:33\n"
+                 "Setting up libc6:amd64 (2.44-1ubuntu2.2) ...\n"
+                 "dpkg: error processing foo configured to not "
+                 "installed\r")
+        # exactly ONE line back: the most recent meaningful fragment,
+        # however many fragments the chunk carried
+        assert feed.feed(chunk) == ("dpkg: error processing foo "
+                                    "configured to not installed")
+        assert feed.feed("\r\n dpkg-deb: building package 'bar'\n") == \
+            "dpkg-deb: building package 'bar'"
+
+    def test_prefix_filter_matches_the_meaningful_beats(self):
+        feed = pipeline._AptTermProgress()
+        meaningful = [
+            "Unpacking libc6 (2.44-1ubuntu2.2) over (2.39) ...",
+            "Setting up libc6:amd64 (2.44-1ubuntu2.2) ...",
+            "Preparing to unpack .../libc6_2.44_amd64.deb ...",
+            "Processing triggers for libc-bin (2.44-1ubuntu2.2) ...",
+            "Selecting previously unselected package libssl4:amd64.",
+            "dpkg: error processing blah",
+            "dpkg-deb: building package 'baz'",
+        ]
+        noise = [
+            "(Reading database ... 5%)",
+            "Log started: 2026-12-14  14:16:33",
+            "Get:1 http://archive.ubuntu.com/…",  # downloads: absent
+        ]
+        for line in meaningful:
+            assert pipeline._AptTermProgress().feed(line + "\n") == \
+                line
+        for line in noise:
+            assert pipeline._AptTermProgress().feed(line + "\n") is None
+
+    def test_throttle_at_most_one_event_per_feed(self):
+        """One chunk with hundreds of package lines yields ONE line —
+        the most recent — so the per-tick event volume is bounded."""
+        feed = pipeline._AptTermProgress()
+        chunk = "".join(
+            f"Unpacking pkg{i} (1.0) ...\n" for i in range(500)
+        ) + "Setting up lastpkg (1.0) ...\n"
+        assert feed.feed(chunk) == "Setting up lastpkg (1.0) ..."
+
+    def test_partial_fragment_is_buffered_until_completed(self):
+        feed = pipeline._AptTermProgress()
+        assert feed.feed("Unpacking lib") is None
+        assert feed.feed("c6 (2.44-1ubuntu2.2) over (2.39) ...\r") == \
+            "Unpacking libc6 (2.44-1ubuntu2.2) over (2.39) ..."
+
+    def test_flush_surfaces_a_trailing_meaningful_fragment(self):
+        feed = pipeline._AptTermProgress()
+        # the \r\n completes the first fragment; the second line is
+        # partial and stays buffered
+        assert feed.feed(
+            "Unpacking a (1) ...\r\nSetting up b (2) ...") == \
+            "Unpacking a (1) ..."
+        assert feed.flush() == "Setting up b (2) ..."
+        # quiet tails: no leftover state
+        assert feed.flush() is None
+
+    def test_reset_drops_a_buffered_partial_fragment(self):
+        """reset() forgets a buffered partial fragment: the following
+        feed must not stitch the stale fragment onto fresh bytes, and
+        flush() must not surface it either."""
+        feed = pipeline._AptTermProgress()
+        # the \r completes the first fragment (returned); the second
+        # line is partial and stays buffered
+        assert feed.feed("Setting up libc6 (2.44) ...\r\n"
+                         "Unpacking lib") == "Setting up libc6 (2.44) ..."
+        feed.reset()
+        # the stale partial must not join the new chunk's fragments
+        # nor reappear at the attempt's end
+        assert feed.feed("Setting up libc-bin (2.44) ...\r\n") == \
+            "Setting up libc-bin (2.44) ..."
+        assert feed.flush() is None
+
+
+
+class TestUpgradeInstallProgress:
+    """The poll loop surfaces the package installation live."""
+
+    @staticmethod
+    def _combined(main: str = "", term: bytes = b"") -> str:
+        """The combined-tail exec result for (main, term) tails."""
+        b64 = base64.b64encode(term).decode("ascii")
+        out = f"uv-term {len(term)}\n"
+        if b64:
+            out += b64 + "\n"
+        out += f"uv-main {len(main.encode())}\n---\n{main}"
+        return out
+
+    def _poll(self, tmp_path, monkeypatch, extra_exec):
+        """A one-shot poll loop env: fast ticks, no heartbeats (the
+        interval is pinned far above any test runtime), scriptable
+        exec results."""
+        monkeypatch.setattr(pipeline, "POLL_INTERVAL", 0.0)
+        monkeypatch.setattr(pipeline, "UPGRADE_HEARTBEAT_SECONDS", 3600.0)
+        ctx, store, instance, m = upgrade_env(tmp_path)
+        instance.exec_results.extend(extra_exec)
+        result = pipeline._poll_upgrade_attempt(
+            ctx, instance, deadline=time.monotonic() + 3600,
+            timeout_seconds=3600)
+        return ctx, store, instance, result
+
+    def test_install_progress_events_carry_phase_and_progress_flag(
+        self, tmp_path: Path, monkeypatch
+    ):
+        term1 = (b"(Reading database ... 5%\r"
+                 b"Preparing to unpack .../libc6.deb ...\r"
+                 b"Unpacking libc6 (2.44-1ubuntu2.2) over (2.39) ...\r")
+        term2 = (b"Setting up libc6:amd64 (2.44-1ubuntu2.2) ...\r"
+                 b"Selecting previously unselected pkg libssl4:amd64.\r"
+                 b"dpkg-deb: building package 'core'\r")
+        extra = [
+            fake_lxd.FakeExecResult(0, ""),   # t1: rc absent
+            fake_lxd.FakeExecResult(          # t1: combined tail
+                0, self._combined(term=term1)),
+            fake_lxd.FakeExecResult(0, ""),   # t1: marker present
+            fake_lxd.FakeExecResult(0, "uv-rc:0\n"),  # t2: rc present
+            fake_lxd.FakeExecResult(          # t2: combined tail
+                0, self._combined(term=term2)),
+        ]
+        ctx, store, instance, result = self._poll(tmp_path, monkeypatch, extra)
+        assert result.outcome == "finished" and result.exit_code == 0
+        progress = [e for e in store.read_events()
+                    if e["type"] == "substep" and e.get("progress")]
+        # exactly one progress event per tick, the most recent line:
+        assert [e["msg"] for e in progress] == [
+            "Unpacking libc6 (2.44-1ubuntu2.2) over (2.39) ...",
+            "dpkg-deb: building package 'core'",
+        ]
+        assert all(e["phase"] == "upgrade" for e in progress)
+
+    def test_one_event_per_tick_with_dropped_intermediates(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """The throttle: a tick seeing many meaningful lines emits ONE
+        event; the archived apt-term.log stays the complete record."""
+        many = b"".join(f"Unpacking pkg{i} (1.0) ...\n".encode()
+                        for i in range(300))
+        extra = [
+            fake_lxd.FakeExecResult(0, ""),   # t1: rc absent
+            fake_lxd.FakeExecResult(0, self._combined(term=many)),
+            fake_lxd.FakeExecResult(0, ""),   # t1: marker present
+            fake_lxd.FakeExecResult(0, "uv-rc:0\n"),  # t2: rc present
+            fake_lxd.FakeExecResult(0, ""),
+        ]
+        ctx, store, instance, result = self._poll(
+            tmp_path, monkeypatch, extra)
+        progress = [e for e in store.read_events()
+                    if e["type"] == "substep" and e.get("progress")]
+        assert [e["msg"] for e in progress] == \
+            ["Unpacking pkg299 (1.0) ..."]
+
+    def test_one_tail_exec_per_tick(self, tmp_path: Path, monkeypatch):
+        """The two tails ride ONE exec per tick — the combined-tail
+        script carries main.log AND apt-term.log in a single
+        round-trip."""
+        extra = [
+            fake_lxd.FakeExecResult(0, ""),   # t1: rc absent
+            fake_lxd.FakeExecResult(          # t1: combined tail
+                0, self._combined(main="x", term=b"Unpacking a (1) ...\r")),
+            fake_lxd.FakeExecResult(0, ""),   # t1: marker present
+            fake_lxd.FakeExecResult(0, "uv-rc:0\n"),  # t2: rc present
+            fake_lxd.FakeExecResult(0, self._combined()),
+        ]
+        ctx, store, instance, result = self._poll(
+            tmp_path, monkeypatch, extra)
+        # t1 (rc, tail, marker) + t2 (rc, tail): five execs, one of
+        # which is the combined tail — never one exec per file
+        assert len(instance.execute_calls) == 5
+        tails = [argv for argv, _ in instance.execute_calls
+                 if "uv-term" in argv[2]]
+        assert len(tails) == 2
+
+    def test_missing_or_empty_apt_term_yields_no_progress_events(
+        self, tmp_path: Path, monkeypatch
+    ):
+        main = ("2026-12-14 10:00:00,1 DEBUG openCache()\n"
+                "2026-12-14 10:00:05,2 DEBUG cache.commit() returned "
+                "True\n")
+        extra = [
+            fake_lxd.FakeExecResult(0, ""),   # t1: rc absent
+            fake_lxd.FakeExecResult(0, self._combined(main=main)),
+            fake_lxd.FakeExecResult(0, ""),   # t1: marker present
+            fake_lxd.FakeExecResult(0, "uv-rc:0\n"),  # t2: rc present
+            fake_lxd.FakeExecResult(0, self._combined()),
+        ]
+        ctx, store, instance, result = self._poll(tmp_path, monkeypatch, extra)
+        events = [e for e in store.read_events()
+                  if e["type"] == "substep"]
+        # milestones parsed from main.log; none flagged progress
+        assert [(e["substep"], e["msg"]) for e in events] == [
+            ("open_cache", "analyzing the system (apt cache opened)"),
+            ("commit", "installing upgrades (commit returned True)"),
+        ]
+        assert all("progress" not in e for e in events)
+
+
+class TestUpgradeHeartbeat:
+    """The upgrade heartbeat: a progress substep when NEITHER tail
+    produced a substep for UPGRADE_HEARTBEAT_SECONDS — the guaranteed
+    liveness floor (apt-term.log may be missing or not written live).
+
+    A fake clock (each time.monotonic() call advances 10 s) makes the
+    30 s interval testable without real waiting."""
+
+    STEP = 10.0  # seconds advanced per time.monotonic() call
+
+    def _quiet_ticks(self, count: int, *, final_rc: str = "uv-rc:0\n"):
+        """``count`` quiet ticks' exec results (rc, empty tail,
+        marker) plus a final tick whose rc read finishes the attempt."""
+        extra = [
+            result
+            for _ in range(count)
+            for result in (
+                fake_lxd.FakeExecResult(0, ""),   # rc absent
+                fake_lxd.FakeExecResult(0, ""),   # tail: nothing new
+                fake_lxd.FakeExecResult(0, ""),   # marker present
+            )
+        ]
+        extra.append(fake_lxd.FakeExecResult(0, final_rc))  # rc present
+        extra.append(fake_lxd.FakeExecResult(0, ""))        # final tail
+        return extra
+
+    def _run_poll(self, tmp_path, monkeypatch, extra, *, started=0.0):
+        monkeypatch.setattr(pipeline, "POLL_INTERVAL", 0.0)
+        step = {"t": 0.0}
+
+        def monotonic():
+            step["t"] += self.STEP
+            return step["t"]
+
+        monkeypatch.setattr(time, "monotonic", monotonic)
+        ctx, store, instance, m = upgrade_env(tmp_path)
+        instance.exec_results.extend(extra)
+        result = pipeline._poll_upgrade_attempt(
+            ctx, instance, deadline=float("inf"), timeout_seconds=3600,
+            started=started)
+        return store, result
+
+    @staticmethod
+    def _heartbeats(store) -> list[str]:
+        return [e["msg"] for e in store.read_events()
+                if e["type"] == "substep" and e.get("progress")]
+
+    def test_heartbeat_fires_on_quiet_stretch_with_elapsed(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """Quiet ticks: heartbeats carry the upgrade phase, the
+        progress flag, the quiet stretch and the elapsed time."""
+        monkeypatch.setattr(pipeline, "UPGRADE_HEARTBEAT_SECONDS", 25.0)
+        store, result = self._run_poll(
+            tmp_path, monkeypatch, self._quiet_ticks(4))
+        assert result.outcome == "finished"
+        beats = self._heartbeats(store)
+        assert beats, "quiet ticks must produce heartbeats"
+        assert all("still working" in msg and "elapsed" in msg
+                   for msg in beats)
+
+    def test_heartbeat_resets_when_a_substep_is_emitted(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """A main.log milestone resets the clock: the heartbeat's
+        quiet stretch counts from the LAST substep, not the run's
+        start — the second heartbeat reports ~30 s again (a missing
+        reset would report ~50 s, measured from the first heartbeat).
+        The timeline is exact under the 10 s-per-call fake clock:
+        ticks are (rc, tail, marker) execs; monotonic calls per tick
+        are the heartbeat's quiet check, [elapsed when it fires] and
+        the deadline check."""
+        monkeypatch.setattr(pipeline, "UPGRADE_HEARTBEAT_SECONDS", 25.0)
+        main = "2026-12-11 09:00:01,101 INFO release-upgrader " \
+               "version '1' started\n"
+
+        def tail_result(text: str = "") -> fake_lxd.FakeExecResult:
+            return fake_lxd.FakeExecResult(
+                0, f"uv-term 0\nuv-main {len(text)}\n---\n{text}")
+
+        def tick(tail_text: str = "") -> list:
+            return [
+                fake_lxd.FakeExecResult(0, ""),  # rc absent
+                tail_result(tail_text),          # combined tail
+                fake_lxd.FakeExecResult(0, ""),  # marker present
+            ]
+
+        extra = [*tick(), *tick(), *tick(main), *tick(), *tick()]
+        extra += [fake_lxd.FakeExecResult(0, "uv-rc:0\n"),   # rc present
+                  fake_lxd.FakeExecResult(0, "")]             # final tail
+        store, result = self._run_poll(tmp_path, monkeypatch, extra)
+        assert result.outcome == "finished"
+        events = [e for e in store.read_events() if e["type"] == "substep"]
+        milestones = [e for e in events if not e.get("progress")]
+        beats = self._heartbeats(store)
+        assert [(e["substep"], e["msg"]) for e in milestones] == [
+            ("started", "release-upgrader started")]
+        # both heartbeats report a quiet stretch measured from the
+        # LAST substep: the first from the run's start, the second
+        # from the t3 milestone — proving the clock resets
+        assert beats == [
+            "still working — no new log output for 30s (elapsed 50.0s)",
+            "still working — no new log output for 30s (elapsed 2m00s)",
+        ]
+
+    def test_heartbeat_fires_when_apt_term_is_missing_or_empty(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """The guaranteed floor: no apt-term data at all (the file
+        missing or empty) still heartbeats — driven by nothing but
+        the absence of substeps."""
+        # tail results that carry a main.log tail but NO term bytes
+        monkeypatch.setattr(pipeline, "UPGRADE_HEARTBEAT_SECONDS", 0.0)
+        ctx, store, instance, m = upgrade_env(tmp_path)
+        extra = [item for _ in range(2)
+                 for item in (
+                     fake_lxd.FakeExecResult(0, ""),      # rc absent
+                     fake_lxd.FakeExecResult(0, "uv-term 0\nuv-main 0\n"
+                                            "---\n"),     # no term bytes
+                     fake_lxd.FakeExecResult(0, ""),      # marker
+                 )]
+        extra += [fake_lxd.FakeExecResult(0, "uv-rc:0\n"),
+                  fake_lxd.FakeExecResult(0, "")]
+        monkeypatch.setattr(pipeline, "POLL_INTERVAL", 0.0)
+        instance.exec_results.extend(extra)
+        result = pipeline._poll_upgrade_attempt(
+            ctx, instance, deadline=float("inf"), timeout_seconds=3600)
+        assert result.outcome == "finished"
+        beats = self._heartbeats(store)
+        assert beats, "the heartbeat is the floor when logs are absent"
+        assert all("still working" in msg for msg in beats)
 
 
 # ---------------------------------------------------------------------------

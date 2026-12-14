@@ -14,7 +14,8 @@ Upgrade sub-steps (increment 6) need no renderer change: events of type
 under that phase. Emitting those events is the whole extension.
 
 Progress sub-steps (the ``progress: True`` events of the provision
-image fetch and the baseline apt streaming) are different in kind:
+image fetch, the baseline apt streaming and the upgrade's install
+progress/heartbeat) are different in kind:
 they repeat and each one supersedes the last. The live checklist
 rewrites a single line in place (TTY only), and the full render keeps
 only the last one — otherwise a long upgrade's every ``Get:``/

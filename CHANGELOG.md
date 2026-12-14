@@ -6,6 +6,18 @@ with [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+- **Added** — the upgrade phase now surfaces the package installation.
+  During the upgrade's poll loop the tool tails
+  `/var/log/dist-upgrade/apt-term.log` alongside `main.log` and
+  emits throttled progress sub-steps for meaningful install lines
+  (`Unpacking`, `Setting up`, `Preparing to unpack`, `Processing
+  triggers`, `Selecting previously …`, `dpkg:`/`dpkg-deb:`) — at most
+  one per ~2 s poll tick, the most recent line, as `progress: true`
+  events under the `upgrade` phase. When neither log produces a
+  sub-step for ~30 s (the pty log may be absent or not written live),
+  a heartbeat sub-step (`still working — no new log output for Ns`)
+  reports liveness and elapsed time. This closes the multi-minute
+  dark window while `cache.commit()` runs.
 - **Changed** — download-progress sub-steps render as one
   self-updating line. The provision image-fetch and baseline apt
   `substep` events now carry an optional `"progress": true` key in

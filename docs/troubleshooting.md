@@ -68,8 +68,9 @@ directory then has no `finished_at`/`result.json`).
 
 ### No download-progress lines (or only a few)
 
-The progress lines during provision and baseline are best-effort
-narration, not a health signal — silence there is almost never a problem:
+The progress lines during provision, baseline and upgrade are
+best-effort narration, not a health signal — silence there is almost
+never a problem:
 
 - **Provision shows no `retrieving image: N%` lines** — the percents
   are best-effort. The tool drains the create operation's percent
@@ -89,6 +90,26 @@ narration, not a health signal — silence there is almost never a problem:
   a single, in-place-updated line (terminal only); `status` shows only
   the latest one under the phase. The complete output of both commands
   is in `logs/baseline.log` regardless.
+- **The upgrade's package installation looks quiet** — the upgrader
+  forks a pty for apt once it reaches the install, and `main.log`
+  goes silent for its whole duration (tens of minutes on a full
+  upgrade). The tool tails `/var/log/dist-upgrade/apt-term.log`
+  alongside `main.log` and surfaces the package installation live:
+  `Unpacking`, `Setting up`, `Preparing to unpack`, `Processing
+  triggers`, `Selecting previously …` and `dpkg:`/`dpkg-deb:` lines
+  appear as progress sub-steps, at most one per ~2 s poll (only the
+  most recent line — the complete record stays the archived
+  `logs/attempt-N/apt-term.log`). Downloads are not covered by that
+  log (`Get:` lines are absent), and it is not guaranteed to be
+  written live — which is why the phase also shows a heartbeat.
+- **The upgrade shows `still working — no new log output for …`** —
+  that is the heartbeat: whenever neither `main.log` nor
+  `apt-term.log` produced a sub-step for ~30 s, one such line is
+  emitted (with the elapsed time). It proves the tool is polling, not
+  that the upgrade is progressing — a dead container is still caught
+  by the container-liveness checks, and the heartbeat never extends
+  an attempt deadline. A missing or empty `apt-term.log` still gets
+  heartbeats, so the checklist always moves during the install.
 - Progress lines never change what a run does: they are `substep`
   events in `events.jsonl`, flagged `"progress": true`, rendered as
   one self-updating line while the run streams and collapsed to the
