@@ -162,6 +162,40 @@ class TestBuildResult:
         assert result["errors"][0]["error"].startswith(
             "do-release-upgrade -c reported")
 
+    def test_phase_boundary_stop_reason_is_not_attributed_to_a_completed_phase(
+        self, run_dir, tmp_path
+    ):
+        """A marker stop observed at the executor's phase-loop head
+        has NO phase at fault: `current_phase` is the last phase that
+        BEGAN — here `provision`, which completed successfully — and
+        naming it would mislead (the reason reads 'ends before phase
+        baseline' yet the error lists 'provision'). The run-level
+        entry carries ``phase: None`` instead."""
+        reason = ("stop requested — the run ends before phase "
+                  "'baseline'")
+        state = complete_state(tmp_path, verdict="stopped")
+        state["current_phase"] = "provision"  # completed, not at fault
+        state["verdict_reason"] = reason
+        state["checks"] = []
+        state["assertions"] = []
+        result = report.build_result(state, run_dir)
+        assert result["errors"] == [{"phase": None, "error": reason}]
+        # the completed provision phase is not named as the culprit
+        assert all(entry["phase"] is None for entry in result["errors"])
+
+    def test_interrupted_reason_is_not_duplicated(self, run_dir, tmp_path):
+        """The Ctrl-C path already fails the in-flight phase WITH the
+        reason — that genuine phase error carries it, and the run-level
+        verdict_reason entry must not repeat it."""
+        reason = "interrupted by the user (Ctrl-C)"
+        state = complete_state(tmp_path, verdict="stopped",
+                               phase_error=reason)
+        state["verdict_reason"] = reason
+        state["checks"] = []
+        state["assertions"] = []
+        result = report.build_result(state, run_dir)
+        assert result["errors"] == [{"phase": "upgrade", "error": reason}]
+
 
 class TestResultFile:
     def test_write_and_read_round_trip(self, run_dir, tmp_path):
@@ -223,3 +257,21 @@ class TestFormatSummary:
         result = report.build_result(complete_state(tmp_path))
         text = report.format_summary(result)
         assert "artifacts:" not in text
+
+    def test_summary_renders_a_run_level_error_without_a_phase(self):
+        """A clean-stop reason (``phase: None``) is not padded with a
+        misleading ``?:`` phase prefix — it is the run's reason."""
+        result = {
+            "run_id": "r",
+            "verdict": "stopped",
+            "errors": [{"phase": None, "error": "stop requested — the "
+                                                "run ends before phase "
+                                                "'baseline'"}],
+            "checks": [],
+            "assertions": [],
+        }
+        text = report.format_summary(result)
+        assert "errors:" in text
+        assert ("  - stop requested — the run ends before phase "
+                "'baseline'") in text
+        assert "?:" not in text
