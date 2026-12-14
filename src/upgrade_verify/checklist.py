@@ -173,6 +173,12 @@ def render(
         add(f"verdict: {verdict}")
     else:
         add(f"verdict: — (run in progress)")
+    reason = state.get("verdict_reason")
+    if reason:
+        # Why the run ended with a carried verdict — a `stopped` run
+        # (the marker/Ctrl-C) or `no_upgrade` explains itself here
+        # instead of showing a bare verdict word.
+        add(f"  reason: {reason}")
     return "\n".join(lines) + "\n"
 
 

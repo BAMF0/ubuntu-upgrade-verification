@@ -48,6 +48,22 @@ class FakeResponse:
         return self._payload
 
 
+class FakeOperation:
+    """A scripted LXD operation (the polled create-instance path).
+
+    ``status`` is the operation's LXD status string ("Running" while
+    the fake download advances, "Success"/"Failure" terminate the
+    poll); ``metadata`` may carry ``download_progress`` ("48%"); a
+    ``Failure`` operation reports its reason through ``err``.
+    """
+
+    def __init__(self, status: str, metadata: dict[str, Any] | None = None,
+                 err: str = ""):
+        self.status = status
+        self.metadata = dict(metadata or {})
+        self.err = err
+
+
 class FakeExecResult:
     def __init__(self, exit_code: int, stdout: str, stderr: str = ""):
         self.exit_code = exit_code
@@ -132,6 +148,7 @@ class FakeInstance:
         exec_results: list[FakeExecResult] | None = None,
         stored_files: dict[str, bytes] | None = None,
         restore_errors: list[str] | None = None,
+        stdout_chunks: list[bytes | str] | None = None,
     ):
         self.name = name
         self.client = client
@@ -144,6 +161,13 @@ class FakeInstance:
         self.exit_code = exit_code
         self.stdout = stdout
         self.stderr = stderr
+        #: Exact websocket-message boundaries for the streamed-execute
+        #: path: when set, ``execute(stdout_handler=…)`` hands these
+        #: chunks over verbatim (as raw bytes, like pylxd's
+        #: ``decode=False``) instead of line-splitting ``stdout`` —
+        #: lets a test split a multi-byte UTF-8 character across two
+        #: messages. Ignored when no handler is installed.
+        self.stdout_chunks = list(stdout_chunks or [])
         #: Scripted exec results, consumed FIFO; once empty, execute()
         #: falls back to the fixed exit_code/stdout/stderr defaults (lets
         #: a test script e.g. two `cat` calls and leave apt calls at 0).
@@ -161,6 +185,10 @@ class FakeInstance:
         #: whole-pipeline run can archive its attempt logs).
         self.files.stored.update(stored_files or {})
         self.execute_calls: list[tuple[tuple[str, ...], dict[str, str]]] = []
+        #: The handler/decode options each execute() call was given
+        #: (``decode``, ``stdout_handler``, …) — lets tests assert e.g.
+        #: that the streamed path asks pylxd for raw bytes.
+        self.execute_options: list[dict[str, Any]] = []
 
     # -- pylxd Instance surface ------------------------------------------
 
@@ -198,9 +226,61 @@ class FakeInstance:
                 **kwargs: Any) -> FakeExecResult:
         environment = dict(environment or {})
         self.execute_calls.append((tuple(commands), environment))
+        self.execute_options.append(dict(kwargs))
         if self.exec_results:
-            return self.exec_results.pop(0)
-        return FakeExecResult(self.exit_code, self.stdout, self.stderr)
+            result = self.exec_results.pop(0)
+        else:
+            result = FakeExecResult(self.exit_code, self.stdout, self.stderr)
+        stdout = result.stdout
+        stderr = result.stderr
+        decode = kwargs.get("decode", True)
+        stdout_handler = kwargs.get("stdout_handler")
+        if stdout_handler is not None:
+            # Mimic real pylxd: the handler receives each websocket
+            # message and the buffered stdout stays EMPTY afterwards —
+            # the caller (lxd.run_command) accumulates and decodes
+            # itself. Chunks are raw bytes whose boundaries are the
+            # message boundaries: line-split of the encoded stdout by
+            # default, or the scripted ``stdout_chunks`` verbatim.
+            data = stdout.encode("utf-8") if isinstance(stdout, str) \
+                else bytes(stdout)
+            if self.stdout_chunks:
+                chunks = [chunk.encode("utf-8")
+                          if isinstance(chunk, str) else bytes(chunk)
+                          for chunk in self.stdout_chunks]
+            else:
+                chunks = data.splitlines(keepends=True)
+            for chunk in chunks:
+                if decode:
+                    # pylxd's wart, faithfully: EVERY message is
+                    # decoded separately and STRICTLY, so a multi-byte
+                    # UTF-8 character split across two messages raises
+                    # UnicodeDecodeError — exactly what the wrapper's
+                    # decode=False is there to avoid.
+                    stdout_handler(chunk.decode("utf-8"))
+                else:
+                    stdout_handler(chunk)
+            stdout = b""
+        stderr_handler = kwargs.get("stderr_handler")
+        if stderr_handler is not None:
+            err_data = stderr.encode("utf-8") if isinstance(stderr, str) \
+                else bytes(stderr)
+            for chunk in err_data.splitlines(keepends=True):
+                if decode:
+                    stderr_handler(chunk.decode("utf-8"))
+                else:
+                    stderr_handler(chunk)
+            stderr = b""
+        if stdout_handler is None and stderr_handler is None:
+            return result
+        # A handler was installed: the streamed buffer(s) are empty and,
+        # as with pylxd's decode=False, whatever was not streamed comes
+        # back as raw bytes.
+        if isinstance(stdout, str):
+            stdout = stdout.encode("utf-8")
+        if isinstance(stderr, str):
+            stderr = stderr.encode("utf-8")
+        return FakeExecResult(result.exit_code, stdout, stderr)
 
 
 class FakeInstanceManager:
@@ -209,16 +289,21 @@ class FakeInstanceManager:
         self.create_calls: list[tuple[dict[str, Any], bool]] = []
         self.created: list[FakeInstance] = []
 
-    def create(self, config: dict[str, Any], wait: bool = False,
-               target: str | None = None) -> FakeInstance:
-        self.create_calls.append((dict(config), wait))
+    def build(self, config: dict[str, Any]) -> FakeInstance:
+        """A new instance for ``config`` with the client's configured
+        exec behaviour (shared by ``create()`` and the raw api post)."""
         # FakeClient.create_instance_kwargs lets tests configure the
         # exec behaviour of instances created through the manager (e.g.
         # the provision phase's /etc/os-release read).
         kwargs = dict(self.client.create_instance_kwargs)
         if config.get("type"):
             kwargs["instance_type"] = config["type"]
-        instance = FakeInstance(config["name"], self.client, **kwargs)
+        return FakeInstance(config["name"], self.client, **kwargs)
+
+    def create(self, config: dict[str, Any], wait: bool = False,
+               target: str | None = None) -> FakeInstance:
+        self.create_calls.append((dict(config), wait))
+        instance = self.build(config)
         self.client.instances_map[config["name"]] = instance
         self.created.append(instance)
         return instance
@@ -331,9 +416,22 @@ class FakeOperations:
     def __init__(self, client: "FakeClient"):
         self.client = client
         self.waited: list[str] = []
+        #: Operations returned by ``get()`` in order — the polled
+        #: create path's tests queue percent steps then a terminal
+        #: Success (or a Failure carrying ``err``). An empty script
+        #: answers Success with no metadata: an already-cached image,
+        #: no download progress, no callbacks.
+        self.script: list[FakeOperation] = []
+        self.got: list[str] = []
 
     def wait_for_operation(self, operation: str) -> None:
         self.waited.append(operation)
+
+    def get(self, operation: str) -> FakeOperation:
+        self.got.append(operation)
+        if self.script:
+            return self.script.pop(0)
+        return FakeOperation("Success")
 
 
 class FakeApiProject:
@@ -356,9 +454,38 @@ class FakeApiProjects:
         return FakeApiProject(self._client, name)
 
 
+class FakeApiInstances:
+    """``client.api.instances``: the raw ``POST /1.0/instances``
+    surface — the progress-reporting create path. Records the posted
+    body, creates and registers the instance exactly like the manager
+    (so ``instances.get(name)`` finds it afterwards) and answers with
+    an async-operation response."""
+
+    def __init__(self, client: "FakeClient"):
+        self._client = client
+
+    def post(self, json: dict[str, Any] | None = None,
+             target: str | None = None) -> FakeResponse:
+        config = dict(json or {})
+        self._client.instance_post_calls.append((config, target))
+        manager = self._client.instances
+        instance = manager.build(config)
+        self._client.instances_map[config["name"]] = instance
+        manager.created.append(instance)
+        number = len(self._client.instance_post_calls)
+        return FakeResponse({
+            "type": "async",
+            "status": "Operation created",
+            "status_code": 202,
+            "operation": f"/1.0/operations/instance-create-{number}",
+            "metadata": None,
+        })
+
+
 class FakeApi:
     def __init__(self, client: "FakeClient"):
         self.projects = FakeApiProjects(client)
+        self.instances = FakeApiInstances(client)
 
 
 class FakeClient:
@@ -394,6 +521,10 @@ class FakeClient:
         self.operations = FakeOperations(self)
         self.api = FakeApi(self)
         self.force_deletes: list[tuple[str, dict[str, Any]]] = []
+        #: Raw ``POST /1.0/instances`` bodies, as (body, target) — the
+        #: progress-reporting create path (see FakeApiInstances).
+        self.instance_post_calls: list[tuple[dict[str, Any],
+                                             str | None]] = []
 
     # -- convenience for tests -------------------------------------------
 

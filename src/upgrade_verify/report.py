@@ -62,8 +62,18 @@ def build_result(state: dict[str, Any], run_dir: str | Path | None = None) -> di
         if entry.get("error")
     ]
     if state.get("verdict_reason"):
-        errors.insert(0, {"phase": state.get("current_phase"),
-                         "error": state["verdict_reason"]})
+        reason = str(state["verdict_reason"])
+        # A clean stop (the marker observed at a phase boundary, the
+        # upgrade phase's no_upgrade/stop RunStops) has NO phase at
+        # fault: `current_phase` names the last phase that BEGAN — a
+        # phase that may have completed successfully — so attributing
+        # the reason to it would mislead (a `stopped` run whose
+        # completed `provision` is listed as the error's phase). The
+        # run-level entry therefore carries ``phase: None``. Only the
+        # Ctrl-C finalization fails a phase with the reason, and that
+        # genuine phase error below already carries it — no duplicate.
+        if not any(entry.get("error") == reason for entry in errors):
+            errors.insert(0, {"phase": None, "error": reason})
     return {
         "schema_version": RESULT_SCHEMA_VERSION,
         "run_id": state.get("run_id"),
@@ -210,7 +220,13 @@ def format_summary(result: dict[str, Any], run_dir: str | Path | None = None) ->
     if errors:
         add("errors:")
         for error in errors:
-            add(f"  - {error.get('phase') or '?'}: {error.get('error')}")
+            phase = error.get("phase")
+            if phase:
+                add(f"  - {phase}: {error.get('error')}")
+            else:
+                # A run-level reason (a clean stop / no_upgrade) — no
+                # phase is at fault, so none is named.
+                add(f"  - {error.get('error')}")
 
     if run_dir is not None:
         add("")

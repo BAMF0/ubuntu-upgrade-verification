@@ -29,8 +29,10 @@ verdict, a JSON result, and pre/post snapshots you can restore and diff.
   rewritten, dpkg clean, reboots, health, upgrade log, assertions, flavour
   seed) plus declarative package/service/command assertions, each reported
   individually ([docs/verification.md](docs/verification.md)).
-- **Live checklist** — `run` streams phases and the upgrader's sub-steps;
-  `status --watch` follows a run from a second terminal.
+- **Live checklist** — `run` streams phases, the upgrader's sub-steps and
+  download progress (the image fetch percent where LXD reports it, the
+  baseline's noteworthy apt lines); `status --watch` follows a run from
+  a second terminal.
 - **Snapshots, restore, compare** — flip the instance between its
   pre/post-upgrade states, or diff the recorded package/sources/os-release
   states without touching LXD at all.

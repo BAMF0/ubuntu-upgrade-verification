@@ -668,6 +668,193 @@ class TestExecAndFiles:
 
 
 # ---------------------------------------------------------------------------
+# Polled instance creation (download progress) and streamed exec
+# ---------------------------------------------------------------------------
+
+
+class TestCreateInstanceProgress:
+    def _script(self, client, *readings, status="Success", err=""):
+        """Queue the polled create operation's results: one Running
+        poll per changed ``download_progress`` reading, then the
+        terminal operation."""
+        client.operations.script = [
+            fake_lxd.FakeOperation("Running", {"download_progress": value})
+            for value in readings
+        ]
+        client.operations.script.append(
+            fake_lxd.FakeOperation(status, err=err))
+
+    def test_on_progress_emits_each_changed_reading_and_returns_the_instance(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(lxd, "CREATE_POLL_INTERVAL", 0.0)
+        client = make_tool_client()
+        self._script(client, "10%", "48%", "48%", "100%")
+        seen: list[str] = []
+        instance = lxd.create_instance(
+            client, "c1", {"type": "image", "alias": "24.04"},
+            on_progress=seen.append)
+        # each CHANGED reading was handed over verbatim (the repeated
+        # "48%" was not), and the created instance came back, stopped
+        assert seen == ["10%", "48%", "100%"]
+        assert instance is client.instances_map["c1"]
+        assert lxd.instance_status(instance) == "Stopped"
+        # the raw POST was used — not the blocking manager create
+        body, target = client.instance_post_calls[0]
+        assert body == {"name": "c1",
+                        "source": {"type": "image", "alias": "24.04"}}
+        assert client.instances.create_calls == []
+
+    def test_cached_image_never_calls_the_callback(self, monkeypatch):
+        """An operation without download_progress (the image is already
+        in LXD's cache) reports nothing — the caller's cue to fall
+        back to a generic message."""
+        monkeypatch.setattr(lxd, "CREATE_POLL_INTERVAL", 0.0)
+        client = make_tool_client()
+        client.operations.script = [
+            fake_lxd.FakeOperation("Running"),
+            fake_lxd.FakeOperation("Success"),
+        ]
+        seen: list[str] = []
+        instance = lxd.create_instance(client, "c1", {"type": "image"},
+                                       on_progress=seen.append)
+        assert seen == []
+        assert instance is client.instances_map["c1"]
+
+    def test_failure_operation_raises_the_ops_err(self, monkeypatch):
+        monkeypatch.setattr(lxd, "CREATE_POLL_INTERVAL", 0.0)
+        client = make_tool_client()
+        self._script(client, status="Failure",
+                     err="Image download failed: 404")
+        with pytest.raises(lxd.LxdError) as excinfo:
+            lxd.create_instance(client, "c1", {"type": "image"},
+                                 on_progress=lambda percent: None)
+        message = str(excinfo.value)
+        assert "cannot create instance 'c1'" in message
+        assert "the create operation failed" in message
+        assert "Image download failed: 404" in message
+
+    def test_post_api_error_is_wrapped_in_lxd_error(self):
+        client = make_tool_client()
+
+        def broken_post(json=None, target=None):
+            raise fake_lxd.api_error("invalid source: nope")
+
+        client.api.instances.post = broken_post
+        with pytest.raises(lxd.LxdError) as excinfo:
+            lxd.create_instance(client, "c1", {"type": "image"},
+                                 on_progress=lambda percent: None)
+        message = str(excinfo.value)
+        assert "cannot create instance 'c1'" in message
+        assert "invalid source: nope" in message
+
+    def test_on_progress_none_still_uses_the_blocking_manager_create(self):
+        """The default path is byte-identical to before: one
+        ``instances.create(body, wait=True)``, no raw POST."""
+        client = make_tool_client()
+        lxd.create_instance(client, "c1", {"type": "image", "alias": "24.04"})
+        assert client.instance_post_calls == []
+        assert client.instances.create_calls == [(
+            {"name": "c1", "source": {"type": "image", "alias": "24.04"}},
+            True,
+        )]
+
+    def test_should_abort_ends_the_poll_loop_promptly(self, monkeypatch):
+        """A cancel condition observed at a tick's head stops the
+        poll PROMPTLY — no further ``operations.get`` call or sleep —
+        so an executor-abandoned worker (a provision timeout, Ctrl-C)
+        does not keep polling LXD until the operation ends on its own."""
+        monkeypatch.setattr(lxd, "CREATE_POLL_INTERVAL", 0.0)
+        client = make_tool_client()
+        self._script(client, "10%")
+        state = {"aborted": False}
+
+        def should_abort() -> bool:
+            return state["aborted"]
+
+        seen: list[str] = []
+
+        def on_progress(percent: str) -> None:
+            state["aborted"] = True  # flip the condition mid-download
+            seen.append(percent)
+
+        with pytest.raises(lxd.LxdError) as excinfo:
+            lxd.create_instance(client, "c1", {"type": "image"},
+                                on_progress=on_progress,
+                                should_abort=should_abort)
+        assert "cannot create instance 'c1'" in str(excinfo.value)
+        assert "provision aborted" in str(excinfo.value)
+        assert seen == ["10%"]  # the first tick ran, reported, and…
+        # …the second tick's head saw the abort and stopped BEFORE any
+        # further operation poll: exactly one operations.get happened.
+        assert len(client.operations.got) == 1
+
+    def test_should_abort_none_keeps_polling_to_the_terminal_status(
+        self, monkeypatch
+    ):
+        """Without a cancel condition the loop is unchanged: it polls
+        until the operation reaches its terminal status."""
+        monkeypatch.setattr(lxd, "CREATE_POLL_INTERVAL", 0.0)
+        client = make_tool_client()
+        self._script(client, "10%", "90%")
+        seen: list[str] = []
+        instance = lxd.create_instance(
+            client, "c1", {"type": "image"}, on_progress=seen.append)
+        assert seen == ["10%", "90%"]
+        assert instance is client.instances_map["c1"]
+        assert len(client.operations.got) == 3  # both polls + Success
+
+    def test_wait_false_with_on_progress_is_rejected(self):
+        """The progress callback implies wait=True (the poll ends only
+        at a terminal operation status) — a silently ignored ``wait``
+        would be a misleading signature, so it is an explicit error."""
+        client = make_tool_client()
+        with pytest.raises(AssertionError, match="wait=True"):
+            lxd.create_instance(client, "c1", {"type": "image"},
+                                on_progress=lambda percent: None,
+                                wait=False)
+        # nothing was created — the guard fired before the raw POST
+        assert client.instance_post_calls == []
+
+
+class TestRunCommandStreaming:
+    def test_on_output_receives_chunks_and_stdout_stays_byte_identical(self):
+        text = ("Reading package lists...\n"
+                "Need to get 45.7 MB of archives.\n"
+                "Fetched 45.7 MB in 4s")
+        streamed_instance = fake_lxd.FakeInstance("c1", stdout=text)
+        chunks: list[str] = []
+        streamed = lxd.run_command(streamed_instance, ["apt-get", "update"],
+                                   on_output=chunks.append)
+        # the chunks were delivered live (the fake streams line-by-line
+        # — the trailing partial line is a chunk of its own) ...
+        assert chunks == ["Reading package lists...\n",
+                          "Need to get 45.7 MB of archives.\n",
+                          "Fetched 45.7 MB in 4s"]
+        # ... and the capture is byte-identical to the buffered run:
+        # pylxd empties its own buffer once a handler is installed, so
+        # the accumulation in run_command is what restores the stdout
+        buffered = lxd.run_command(
+            fake_lxd.FakeInstance("c2", stdout=text), ["apt-get", "update"])
+        assert streamed.exit_code == buffered.exit_code == 0
+        assert streamed.stdout == buffered.stdout == text
+        assert streamed.stderr == buffered.stderr == ""
+
+    def test_without_on_output_nothing_is_streamed(self):
+        instance = fake_lxd.FakeInstance("c1", stdout="out\n")
+        result = lxd.run_command(instance, ["true"])
+        # the buffered result came back whole — no handler was wired
+        assert result.stdout == "out\n"
+
+    def test_stderr_is_never_streamed(self):
+        instance = fake_lxd.FakeInstance("c1", stdout="out\n",
+                                        stderr="E: broken\n")
+        result = lxd.run_command(instance, ["apt-get", "update"],
+                                 on_output=lambda chunk: None)
+        assert result.stderr == "E: broken\n"
+
+
+# ---------------------------------------------------------------------------
 # Project deletion
 # ---------------------------------------------------------------------------
 

@@ -891,8 +891,10 @@ def test_run_upgrade_timeout_retry_and_snapshots(tmp_path, monkeypatch):
         ) < messages.index("attempt 2 logs archived to logs/attempt-2/")
         # sub-step events: the §2.4 markers parsed from attempt 2's
         # incremental main.log tail, nested under the upgrade phase
-        substeps = [e for e in events if e["type"] == "substep"]
-        assert all(e["phase"] == "upgrade" for e in substeps)
+        # (provision/baseline emit their own download-progress substeps
+        # too — filtered out here; they carry no "substep" id)
+        substeps = [e for e in events if e["type"] == "substep"
+                    and e["phase"] == "upgrade"]
         ids = [e["substep"] for e in substeps]
         for expected in ("started", "frontend", "from_to", "open_cache",
                          "rewrite_sources", "calculate", "commit",

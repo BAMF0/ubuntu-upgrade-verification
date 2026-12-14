@@ -51,8 +51,16 @@ live checklist:
 ```
 [▶]  1/14  provision container (image: ubuntu:24.04)  running 2.1s
   · creating container 'uv-…' from 'ubuntu:24.04' on pool 'workshop'
-[✓]  1/14  provision container (image: ubuntu:24.04)  done 9.8s
+        - retrieving image: 40%
+        - retrieving image: 80%
+        - retrieving image: 100%
+[✓]  1/14  provision container (image: ubuntu:24.04)  done 1m08s
 [✓]  2/14  after_provision hooks (1 command)  done 0.4s
+[✓]  4/14  baseline (apt update && apt full-upgrade)  done 2m05s
+        - Need to get 45.7 MB of archives.
+        - Fetched 45.7 MB in 4s (11.4 MB/s)
+        - Unpacking libc6 (2.39-0ubuntu8) ...
+        - Setting up libc6 (2.39-0ubuntu8) ...
 [✓]  8/14  upgrade (attempts: 1)  done 3m12s
         - release-upgrader started
         - upgrading from noble to resolute
@@ -68,6 +76,21 @@ verdict: pass
 When the pipeline finishes, `run` prints the human-readable summary and
 writes `result.json` — uniformly, so an early phase failure or the
 `no_upgrade` clean stop still produce both.
+
+**Progress during the long waits.** The two formerly dark windows report
+movement as nested sub-step lines: the provision phase polls the create
+operation's image download (`retrieving image: N%`, emitted on ≥10%
+steps), and the baseline streams noteworthy apt lines (`Need to get`,
+`Get:`, `Fetched`, `Unpacking`, `Setting up`) as they happen, plus at
+most one other line per ~30 s as a heartbeat. The percent lines are
+best-effort — an already-cached image downloads nothing, and some LXD
+versions publish `download_progress` only on their events stream, never
+on the polled operation (observed on 6.10.3), so provision may stay
+silent while it fetches; see
+[troubleshooting.md](troubleshooting.md). `status`/`status --watch`
+render the same lines nested under their phases from the recorded
+events, and the captured logs (`logs/baseline.log`) always hold the
+full output: the progress lines are narration, not the record.
 
 **Ctrl-C** ends the run cleanly with verdict `stopped` (exit 1) — the
 same outcome as requesting a stop from another terminal with
@@ -137,7 +160,10 @@ upgrade-verify status [--watch] [--json] [RUN]
 ```
 
 `status` renders a run's checklist (phases, timings, errors, verdict) from
-its `state.json`/`events.jsonl`; a finished run with a `result.json` also
+its `state.json`/`events.jsonl` — including the recorded sub-steps nested
+under their phases (the upgrader's progress markers and the
+provision/baseline download-progress lines); a finished run with a
+`result.json` also
 gets the human-readable summary appended (the same block `run` prints at
 the end). Exit 0 whenever the run could be rendered — including a run whose
 verdict was `fail`; exit 2 when the run or its state cannot be read.

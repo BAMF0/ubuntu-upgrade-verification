@@ -36,7 +36,13 @@ with verdict ``aborted`` (upgrade-verify is built incrementally):
   health-probe loop head; the run then ends cleanly with verdict
   ``stopped`` (exit 1), archiving an interrupted attempt's logs
   first. Ctrl-C in ``run`` reaches the same verdict through
-  :meth:`Pipeline.finalize_stopped`.
+  :meth:`Pipeline.finalize_stopped`;
+* increment "progress": the two long dark windows report movement —
+  the provision phase polls the create operation's image
+  ``download_progress`` and the baseline phase streams noteworthy apt
+  lines — as throttled ``substep`` events, reusing the nested-lines
+  rendering the upgrade sub-steps get (no new event type; the log
+  captures stay byte-identical).
 
 On every phase transition the executor appends an ``events.jsonl`` line
 and atomically rewrites ``state.json`` (see :mod:`upgrade_verify.state`),
@@ -208,6 +214,124 @@ class PhaseContext:
 
 
 # ---------------------------------------------------------------------------
+# Download progress (provision image fetch, baseline apt): throttled
+# `substep` events — no new event type, the checklist nests them under
+# their phase exactly like the upgrade sub-steps (inc. 6).
+# ---------------------------------------------------------------------------
+
+#: Provision: minimum percent change between two "retrieving image"
+#: substep events (LXD reports every change; the emitter throttles so
+#: the event volume stays bounded).
+PROVISION_PROGRESS_STEP = 10.0
+
+#: Baseline: apt line prefixes worth one substep event each — the
+#: download/unpack/configure beats of `apt-get update` and the
+#: unattended full-upgrade.
+BASELINE_NOTEWORTHY_PREFIXES = (
+    "Need to get", "Get:", "Fetched", "Unpacking", "Setting up",
+)
+
+#: Baseline: longest stretch (seconds) without a substep event before a
+#: non-noteworthy apt line is surfaced as a one-line heartbeat.
+BASELINE_HEARTBEAT_SECONDS = 30.0
+
+
+def _emit_phase_substep(ctx: PhaseContext, phase: str, msg: str) -> None:
+    """Journal one progress line as a ``substep`` event nested under
+    ``phase`` (renders like the upgrade sub-steps — see
+    :mod:`upgrade_verify.checklist`)."""
+    ctx.notify({
+        "ts": state_module.now_iso(),
+        "type": "substep",
+        "phase": phase,
+        "msg": msg,
+    })
+
+
+def _provision_progress_emitter(
+    ctx: PhaseContext,
+) -> Callable[[str], None]:
+    """A ``create_instance(on_progress=…)`` callback that journals the
+    image download as substep events under the provision phase.
+
+    Emits ``retrieving image: N%`` only when the percent moved by at
+    least :data:`PROVISION_PROGRESS_STEP` (the first reading always
+    emits; lxd.py reports every change, the throttling lives here). An
+    operation without ``download_progress`` — an already-cached image,
+    or an LXD that publishes the field only on the events stream
+    (probe-verified on this host's 6.10.3) — never calls back, so
+    nothing is emitted at all and the normal log lines narrate the
+    phase alone.
+    """
+    last_percent: float | None = None
+
+    def on_progress(percent_text: str) -> None:
+        nonlocal last_percent
+        head, _, _ = percent_text.partition("%")
+        try:
+            percent = float(head.strip())
+        except ValueError:
+            return  # not a plain percent reading — ignore
+        if (last_percent is not None
+                and percent - last_percent < PROVISION_PROGRESS_STEP):
+            return
+        last_percent = percent
+        _emit_phase_substep(
+            ctx, "provision", f"retrieving image: {percent_text}")
+
+    return on_progress
+
+
+class _BaselineProgress:
+    """Line-buffered baseline apt output → throttled substep events.
+
+    ``apt-get update`` and the unattended full-upgrade run with their
+    output captured, so a long download used to be a dark window in
+    the live checklist. The emitter re-buffers the streamed chunks
+    (pylxd hands over arbitrary chunks, not lines) and journals, under
+    the baseline phase, only:
+
+    * lines starting with one of :data:`BASELINE_NOTEWORTHY_PREFIXES`
+      — one event each;
+    * any other non-empty line, but at most one heartbeat event per
+      :data:`BASELINE_HEARTBEAT_SECONDS` of event silence (a
+      noteworthy line also resets the clock).
+
+    The full output is still captured to ``logs/baseline.log``
+    untouched — these events are additive narration, not the record.
+    """
+
+    def __init__(self, ctx: PhaseContext):
+        self._ctx = ctx
+        self._pending = ""
+        self._last_event = time.monotonic()
+
+    def on_output(self, chunk: str) -> None:
+        self._pending += chunk
+        while "\n" in self._pending:
+            line, _, self._pending = self._pending.partition("\n")
+            self._line(line)
+
+    def flush(self) -> None:
+        """Surface a trailing partial line (no newline received)."""
+        if self._pending:
+            line, self._pending = self._pending, ""
+            self._line(line)
+
+    def _line(self, line: str) -> None:
+        text = line.strip()
+        if not text:
+            return
+        noteworthy = text.startswith(BASELINE_NOTEWORTHY_PREFIXES)
+        if not noteworthy and (
+            time.monotonic() - self._last_event < BASELINE_HEARTBEAT_SECONDS
+        ):
+            return
+        self._last_event = time.monotonic()
+        _emit_phase_substep(self._ctx, "baseline", text)
+
+
+# ---------------------------------------------------------------------------
 # Phase behaviour registry (later increments add entries here)
 # ---------------------------------------------------------------------------
 
@@ -229,6 +353,13 @@ def _phase_provision(ctx: PhaseContext) -> None:
     first boot waits for the LXD agent and for cloud-init to finish
     (growpart grows the root partition to the pinned size — an upgrade
     does not fit on the stock ~2.5 GiB VM disk).
+
+    The create polls the operation's ``download_progress``
+    (:func:`_provision_progress_emitter`): a slow image fetch surfaces
+    ``retrieving image: N%`` substep events where LXD exposes the
+    field; an already-cached image — or an LXD that only publishes it
+    on the events stream — emits nothing, and the normal log lines
+    still narrate the phase.
     """
     from . import lxd  # lazy: keep this module importable without pylxd
 
@@ -246,14 +377,25 @@ def _phase_provision(ctx: PhaseContext) -> None:
         instance_type=manifest_module.lxd_instance_type(ctx.manifest))
     ctx.log(f"creating {noun} '{name}' from '{ctx.manifest.image}' "
             f"on pool '{ctx.pool}'")
+    on_progress = _provision_progress_emitter(ctx)
+    # The executor's cancel event (a provision timeout, Ctrl-C) ends
+    # the create's poll loop promptly — an abandoned worker then stops
+    # calling LXD instead of polling until the operation ends on its
+    # own. The stop MARKER is intentionally NOT wired here: a marker
+    # stop lets the in-flight create finish and lands at the
+    # executor's phase-loop head (per the stop increment's spec).
+    should_abort = ctx.cancel_event.is_set
     if ctx.manifest.lxd.type == "vm":
         # The root device must be given explicitly: the VM sizing (root
         # disk size) is pinned on it, overriding the profile's root.
         devices = {"root": {"type": "disk", "path": "/", "pool": ctx.pool}}
         instance = lxd.create_instance(
-            ctx.client, name, source, devices=devices, instance_type="vm")
+            ctx.client, name, source, devices=devices, instance_type="vm",
+            on_progress=on_progress, should_abort=should_abort)
     else:
-        instance = lxd.create_instance(ctx.client, name, source)
+        instance = lxd.create_instance(ctx.client, name, source,
+                                       on_progress=on_progress,
+                                       should_abort=should_abort)
     ctx.log(f"{noun} '{name}' created — starting")
     lxd.start_instance(instance)  # VM-aware: waits for the LXD agent
     if ctx.manifest.lxd.type == "vm":
@@ -328,13 +470,18 @@ def _run_logged(
     env: dict[str, str] | None = None,
     log_name: str,
     fail_message: str,
+    on_output: Callable[[str], None] | None = None,
 ) -> Any:
     """Run ``argv`` in the container, append the capture to the run's
     ``logs/<log_name>`` and fail the phase on a non-zero exit code
-    (pointing the error message at the log file)."""
+    (pointing the error message at the log file). ``on_output`` (the
+    baseline progress emitter) is forwarded to
+    :func:`upgrade_verify.lxd.run_command`; the captured log is
+    byte-identical with or without it."""
     from . import lxd
 
-    result = lxd.run_command(instance, argv, environment=env)
+    result = lxd.run_command(instance, argv, environment=env,
+                             on_output=on_output)
     ctx.store.write_log(log_name, _format_command_log(argv, env, result),
                         append=True)
     if result.exit_code != 0:
@@ -607,17 +754,30 @@ def _phase_baseline(ctx: PhaseContext) -> None:
     bounds the pair. (This clears do-release-upgrade's
     upgradable-packages guard; the reboot emulation after it clears the
     reboot-required one.)
+
+    Both commands stream their output through a
+    :class:`_BaselineProgress` emitter — noteworthy apt lines
+    (``Need to get``, ``Get:``, ``Fetched``, ``Unpacking``,
+    ``Setting up``) and at most one heartbeat line per
+    :data:`BASELINE_HEARTBEAT_SECONDS` surface as baseline-phase
+    substep events, so a long download is not a dark window. The log
+    capture itself is byte-identical with or without the streaming.
     """
     instance = _require_instance(ctx)
     env = {"DEBIAN_FRONTEND": "noninteractive"}
+    progress = _BaselineProgress(ctx)
     ctx.log("baseline: apt-get update")
     _run_logged(ctx, instance, ["apt-get", "update"], env=env,
                 log_name="baseline.log",
-                fail_message="baseline apt-get update failed")
+                fail_message="baseline apt-get update failed",
+                on_output=progress.on_output)
+    progress.flush()
     ctx.log("baseline: apt-get -y full-upgrade (unattended)")
     _run_logged(ctx, instance, ["apt-get", "-y", "full-upgrade"], env=env,
                 log_name="baseline.log",
-                fail_message="baseline apt-get full-upgrade failed")
+                fail_message="baseline apt-get full-upgrade failed",
+                on_output=progress.on_output)
+    progress.flush()
     ctx.log("baseline complete — the system is up to date")
 
 

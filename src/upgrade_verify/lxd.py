@@ -39,7 +39,27 @@ empirically verified) are contained here:
 * profile writes are ASYNC operations: ``profile.save(wait=True)`` is
   mandatory, otherwise failures (e.g. an invalid device) pass silently;
 * a raw ``?force=1`` project deletion returns an operation that must be
-  waited on before the project is actually gone.
+  waited on before the project is actually gone;
+* ``instance.execute(stdout_handler=…)`` streams every websocket
+  message to the handler and leaves pylxd's OWN buffer empty
+  afterwards — and with its default ``decode=True`` it decodes EVERY
+  message separately and strictly, so a multi-byte UTF-8 character
+  split across two messages raises ``UnicodeDecodeError`` inside
+  pylxd's client thread (the buffered path joins the raw bytes and
+  decodes once, so only the streaming path can hit it).
+  :func:`run_command` therefore passes ``decode=False``, accumulates
+  the raw bytes itself — the captured stdout stays byte-identical
+  whether or not output is streamed live — and decodes the live
+  callback with an incremental UTF-8 decoder;
+* creating an instance from a remote image is a task operation whose
+  ``metadata["download_progress"]`` ("48%") advances while LXD fetches
+  the image — :func:`create_instance` polls it when a callback is
+  given. Probe-verified on this host's LXD 6.10.3: the REST-polled
+  operation metadata stays ``entity_url``-only for the whole download
+  (the percent readings travel on the events stream instead), so the
+  callback typically never fires there and the caller falls back to
+  its generic message — the polled path is kept because it is the
+  spec-locked mechanism and works wherever LXD does expose the field.
 
 Every function takes an explicit client object, so unit tests inject a
 fake (``tests/fake_lxd.py``); :func:`connect` is the only place the real
@@ -48,12 +68,13 @@ pylxd ``Client`` is constructed.
 
 from __future__ import annotations
 
+import codecs
 import datetime
 import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from pylxd import exceptions as pylxd_exceptions
 from pylxd.client import Client as _PylxdClient
@@ -78,6 +99,11 @@ AGENT_WAIT_TIMEOUT = 300.0
 #: How long to wait for a first boot's cloud-init to finish (growpart
 #: grows the root partition to the device size — probe-verified ~60 s).
 CLOUD_INIT_WAIT_TIMEOUT = 600.0
+
+#: Poll cadence of the progress-reporting create path (the raw-POST +
+#: operation-poll variant of ``instances.create(wait=True)``; the
+#: per-phase timeout still bounds the whole download).
+CREATE_POLL_INTERVAL = 2.0
 
 #: Scratch resources used by the capability probe (project-scoped and
 #: self-deleting; an empty instance needs no image download).
@@ -485,6 +511,8 @@ def create_instance(
     wait: bool = True,
     instance_type: str = "container",
     config: dict[str, str] | None = None,
+    on_progress: Callable[[str], None] | None = None,
+    should_abort: Callable[[], bool] | None = None,
 ) -> Any:
     """Create — but do not start — an instance; returns it STOPPED.
 
@@ -499,6 +527,36 @@ def create_instance(
     survive a release upgrade). A container body is left byte-identical
     to the pre-VM tool: ``type``/``config`` keys are only added when
     asked for.
+
+    ``on_progress`` (download progress) switches to the raw-POST path:
+    the instance is created via ``POST /1.0/instances`` and the
+    returned operation is polled (:data:`CREATE_POLL_INTERVAL`), with
+    every *changed* ``metadata["download_progress"]`` reading (a
+    percent string like ``"48%"``) handed to the callback — the
+    pipeline surfaces the image download with it. The contract is
+    best-effort: an operation without the field (an already-cached
+    image) calls nothing at all — the caller's cue to fall back to a
+    generic message — and a ``Failure``/``Cancelled`` operation raises
+    :class:`LxdError` carrying the operation's ``err`` (the failure
+    semantics ``wait_for_operation`` gives the default path). The
+    callback implies ``wait=True`` — the poll ends only at a terminal
+    operation status — so ``wait=False`` together with
+    ``on_progress`` is rejected (an assert; there is no non-blocking
+    progress variant to mean).
+
+    ``should_abort`` (also polled-path only) is checked at the top of
+    every poll tick: when it returns True the loop stops PROMPTLY — no
+    further ``operations.get`` call or sleep — with a clear
+    :class:`LxdError`. The pipeline passes the phase's cancel event so
+    an executor-abandoned worker (a phase timeout, Ctrl-C) does not
+    keep polling LXD until the operation ends on its own; the
+    stop-MARKER is deliberately NOT wired here (a marker stop lets
+    the in-flight create finish and lands at the phase-loop head, per
+    the stop increment's spec). ``None`` (the default) keeps the
+    loop's behaviour unchanged.
+
+    Without ``on_progress`` the call stays byte-identical to before:
+    ``client.instances.create(body, wait=wait)``.
     """
     if instance_type not in ("container", "vm"):
         raise ValueError(
@@ -518,7 +576,84 @@ def create_instance(
         body["config"] = dict(config)
     if devices is not None:
         body["devices"] = devices
-    return client.instances.create(body, wait=wait)
+    if on_progress is None:
+        return client.instances.create(body, wait=wait)
+    assert wait, (
+        "on_progress requires wait=True: the polled create returns the "
+        "instance only after its create operation reaches a terminal "
+        "status (there is no non-blocking progress-reporting variant)"
+    )
+    return _create_instance_polled(client, name, body, on_progress,
+                                   should_abort=should_abort)
+
+
+def _create_instance_polled(
+    client: Any,
+    name: str,
+    body: dict[str, Any],
+    on_progress: Callable[[str], None],
+    *,
+    should_abort: Callable[[], bool] | None = None,
+) -> Any:
+    """Create an instance by raw ``POST /1.0/instances`` + poll the
+    operation — :func:`create_instance` with ``on_progress``.
+
+    ``instances.create(wait=True)`` is one blocking call with no
+    progress visibility; the raw request (the same idiom as
+    :func:`_delete_project_force`) returns the create *operation* right
+    away, and the operation's ``metadata["download_progress"]``
+    advances while LXD fetches the image. Every CHANGED reading is
+    handed to ``on_progress`` verbatim; the caller throttles. The
+    field is optional: LXD versions that publish it only on the events
+    stream (probe-verified on this host's 6.10.3) leave the polled
+    metadata ``entity_url``-only — the callback then never fires,
+    which is the caller's graceful fallback, not an error. Like
+    ``wait=True`` the poll is bounded only by the phase timeout (the
+    executor abandons an overrunning worker) — except that
+    ``should_abort``, checked at the top of each tick, lets an
+    abandoned worker stop polling promptly instead of lingering until
+    the operation ends on its own.
+    """
+    try:
+        response = client.api.instances.post(json=body)
+        payload = response.json()
+    except pylxd_exceptions.LXDAPIException as exc:
+        raise LxdError(f"cannot create instance '{name}': {exc}") from exc
+    operation_url = payload.get("operation")
+    if payload.get("type") != "async" or not operation_url:
+        # Defensive: instance creation is an async operation on every
+        # LXD this tool targets; anything else means the POST answered
+        # with the instance already in place.
+        return get_instance(client, name)
+    last_progress: str | None = None
+    while True:
+        if should_abort is not None and should_abort():
+            raise LxdError(
+                f"cannot create instance '{name}': provision aborted "
+                "(the caller cancelled the wait)"
+            )
+        try:
+            operation = client.operations.get(operation_url)
+        except pylxd_exceptions.LXDAPIException as exc:
+            raise LxdError(
+                f"cannot create instance '{name}': reading its create "
+                f"operation failed: {exc}"
+            ) from exc
+        status = str(getattr(operation, "status", "") or "")
+        if status == "Success":
+            return get_instance(client, name)
+        if status in ("Failure", "Cancelled"):
+            err = str(getattr(operation, "err", "") or "unknown error")
+            raise LxdError(
+                f"cannot create instance '{name}': the create operation "
+                f"failed: {err}"
+            )
+        metadata = getattr(operation, "metadata", None) or {}
+        progress = metadata.get("download_progress")
+        if progress and progress != last_progress:
+            last_progress = str(progress)
+            on_progress(last_progress)
+        time.sleep(CREATE_POLL_INTERVAL)
 
 
 def wait_agent_ready(instance: Any, timeout: float, poll: float = 2.0) -> None:
@@ -750,12 +885,51 @@ def run_command(
     argv: Sequence[str],
     *,
     environment: dict[str, str] | None = None,
+    on_output: Callable[[str], None] | None = None,
 ) -> CommandResult:
-    """Run ``argv`` inside the instance as root; capture exit code/output."""
-    result = instance.execute(list(argv), environment=dict(environment or {}))
+    """Run ``argv`` inside the instance as root; capture exit code/output.
+
+    ``on_output``, when given, receives each stdout chunk live as TEXT
+    (pylxd's ``stdout_handler`` — chunks, not lines: the caller
+    buffers/re-throttles). The raw bytes are ALSO accumulated here:
+    once a handler is installed, pylxd's own buffer stays empty (see
+    the module warts list), so this accumulation is what keeps
+    :attr:`CommandResult.stdout` — and every phase's log capture —
+    byte-identical to a plain buffered run, which decodes the joined
+    output exactly once. The handler is installed with
+    ``decode=False``: pylxd's default decodes EVERY websocket message
+    separately and strictly, which would raise ``UnicodeDecodeError``
+    inside its client thread whenever a multi-byte UTF-8 character
+    straddles two messages (e.g. localized apt output) — the live
+    callback instead decodes through an INCREMENTAL UTF-8 decoder
+    (``errors="replace"``), which holds a partial character until its
+    continuation bytes arrive instead of raising. The final stdout is
+    decoded once from the accumulated raw bytes, exactly like the
+    buffered path. stderr is never streamed; it stays buffered either
+    way.
+    """
+    if on_output is None:
+        result = instance.execute(list(argv),
+                                 environment=dict(environment or {}))
+        return CommandResult(
+            exit_code=int(result.exit_code),
+            stdout=_as_text(result.stdout),
+            stderr=_as_text(result.stderr),
+        )
+    raw_chunks: list[bytes] = []
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def stdout_handler(chunk: Any) -> None:
+        data = chunk.encode("utf-8") if isinstance(chunk, str) \
+            else bytes(chunk)
+        raw_chunks.append(data)
+        on_output(decoder.decode(data))
+
+    result = instance.execute(list(argv), environment=dict(environment or {}),
+                             decode=False, stdout_handler=stdout_handler)
     return CommandResult(
         exit_code=int(result.exit_code),
-        stdout=_as_text(result.stdout),
+        stdout=b"".join(raw_chunks).decode("utf-8"),
         stderr=_as_text(result.stderr),
     )
 

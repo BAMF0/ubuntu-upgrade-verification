@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from upgrade_verify import checklist
+from upgrade_verify import lxd
 from upgrade_verify import manifest as manifest_module
 from upgrade_verify import pipeline, sources as sources_module
 from upgrade_verify import state as state_module
@@ -566,9 +568,11 @@ class TestProvisionPhase:
         ctx.image = manifest_module.parse_image_ref(m.image)
         pipeline._BEHAVIOURS["provision"](ctx)
 
-        # instance created from the image ref's simplestreams source
-        body, wait = client.instances.create_calls[0]
-        assert wait is True
+        # instance created from the image ref's simplestreams source —
+        # via the raw POST + polled create operation (the progress
+        # path), not the blocking manager create
+        body, target = client.instance_post_calls[0]
+        assert client.instances.create_calls == []
         assert body["name"].startswith("uv-")
         assert body["source"] == {
             "type": "image",
@@ -683,8 +687,8 @@ class TestProvisionPhaseVm:
                 fake_lxd.FakeExecResult(0, "noble\n"),
                 fake_lxd.FakeExecResult(0, "amd64\n"),
             ]})
-        body, wait = client.instances.create_calls[0]
-        assert wait is True
+        body, target = client.instance_post_calls[0]
+        assert client.instances.create_calls == []
         assert body["type"] == "virtual-machine"
         assert body["config"] == {"limits.memory": "4GiB"}
         assert body["devices"]["root"] == {
@@ -725,12 +729,113 @@ class TestProvisionPhaseVm:
         ctx = make_context(store, client=client, manifest=m)
         ctx.image = manifest_module.parse_image_ref(m.image)
         pipeline._BEHAVIOURS["provision"](ctx)
-        body, _ = client.instances.create_calls[0]
+        body, _ = client.instance_post_calls[0]
         assert "type" not in body and "config" not in body
         executed = [call[0] for call in client.instances.created[0]
                     .execute_calls]
         assert ("cloud-init", "status") not in executed
         assert ctx.state["instance_type"] == "container"
+
+
+# ---------------------------------------------------------------------------
+# Provision download progress (inc. "progress"): throttled substeps
+# ---------------------------------------------------------------------------
+
+
+def provision_progress_env(
+    tmp_path: Path, operations: list[fake_lxd.FakeOperation], **client_kwargs
+):
+    """A provision context whose fake LXD answers the polled create
+    operation with the scripted sequence; the created instance answers
+    the os-release/architecture reads."""
+    client = fake_lxd.FakeClient(project="uv-unit", **client_kwargs)
+    client.operations.script = list(operations)
+    store = make_store(tmp_path)
+    m = load_manifest(tmp_path)
+    ctx = make_context(store, client=client, manifest=m)
+    ctx.image = manifest_module.parse_image_ref(m.image)
+    return ctx, store, client
+
+
+#: The os-release/architecture reads a successful provision needs.
+_PROVISION_EXEC_RESULTS = {
+    "create_instance_kwargs": {"exec_results": [
+        fake_lxd.FakeExecResult(0, "noble\n"),   # os-release
+        fake_lxd.FakeExecResult(0, "amd64\n"),   # architecture
+    ]},
+}
+
+
+class TestProvisionProgress:
+    def test_image_download_emits_throttled_substeps(self, tmp_path,
+                                                     monkeypatch):
+        monkeypatch.setattr(lxd, "CREATE_POLL_INTERVAL", 0.0)
+        ctx, store, client = provision_progress_env(
+            tmp_path,
+            [
+                fake_lxd.FakeOperation(
+                    "Running", {"download_progress": "10%"}),
+                fake_lxd.FakeOperation(
+                    "Running", {"download_progress": "14%"}),
+                fake_lxd.FakeOperation(
+                    "Running", {"download_progress": "27%"}),
+                fake_lxd.FakeOperation(
+                    "Running", {"download_progress": "100%"}),
+                fake_lxd.FakeOperation("Success"),
+            ],
+            **_PROVISION_EXEC_RESULTS,
+        )
+        pipeline._BEHAVIOURS["provision"](ctx)
+
+        # only the ≥10% steps were journalled — 4 readings, 3 events,
+        # each nested under the provision phase (bounded volume)
+        substeps = [(e["phase"], e["msg"])
+                    for e in store.read_events() if e["type"] == "substep"]
+        assert substeps == [
+            ("provision", "retrieving image: 10%"),
+            ("provision", "retrieving image: 27%"),
+            ("provision", "retrieving image: 100%"),
+        ]
+        # the phase itself completed as before
+        assert ctx.state["base_codename"] == "noble"
+        assert ctx.state["instance"] == \
+            client.instance_post_calls[0][0]["name"]
+
+    def test_cached_image_emits_no_substeps_at_all(self, tmp_path,
+                                                   monkeypatch):
+        """An operation without download_progress (the image is
+        already in LXD's cache) never calls back: no substeps, the
+        normal log lines narrate the phase."""
+        monkeypatch.setattr(lxd, "CREATE_POLL_INTERVAL", 0.0)
+        ctx, store, client = provision_progress_env(
+            tmp_path,
+            [fake_lxd.FakeOperation("Running"),
+             fake_lxd.FakeOperation("Success")],
+            **_PROVISION_EXEC_RESULTS,
+        )
+        pipeline._BEHAVIOURS["provision"](ctx)
+        assert [e for e in store.read_events()
+                if e["type"] == "substep"] == []
+        assert ctx.state["base_codename"] == "noble"
+
+    def test_failed_create_operation_fails_the_phase(self, tmp_path,
+                                                     monkeypatch):
+        """The polled create replicates wait_for_operation's failure
+        semantics: a Failure operation surfaces as LxdError carrying
+        the operation's err."""
+        monkeypatch.setattr(lxd, "CREATE_POLL_INTERVAL", 0.0)
+        ctx, store, client = provision_progress_env(
+            tmp_path,
+            [fake_lxd.FakeOperation(
+                "Running", {"download_progress": "40%"}),
+             fake_lxd.FakeOperation(
+                 "Failure", err="Image download failed: 404")],
+        )
+        with pytest.raises(lxd.LxdError) as excinfo:
+            pipeline._BEHAVIOURS["provision"](ctx)
+        message = str(excinfo.value)
+        assert "cannot create instance" in message
+        assert "Image download failed: 404" in message
 
 
 # ---------------------------------------------------------------------------
@@ -1306,6 +1411,151 @@ class TestBaselinePhase:
             pipeline._BEHAVIOURS["baseline"](ctx)
         assert "baseline apt-get full-upgrade failed with exit code 100" \
             in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# Baseline download progress (inc. "progress"): streamed apt lines
+# ---------------------------------------------------------------------------
+
+
+class TestBaselineProgress:
+    #: apt-get update transcript: noteworthy download beats around one
+    #: quiet progress line (which must NOT narrate).
+    UPDATE_OUTPUT = (
+        "Reading package lists...\n"
+        "Need to get 45.7 MB of archives.\n"
+        "Get:1 http://archive.ubuntu.com/ubuntu noble InRelease [256 kB]\n"
+        "Fetched 45.7 MB in 4s (11.4 MB/s)\n"
+        "Progress: [ 12%]\n"
+    )
+    #: full-upgrade transcript: quiet progress stretch, then the
+    #: unpack/configure beats.
+    UPGRADE_OUTPUT = (
+        "Progress: [  8%]\n"
+        "Unpacking libc6 (2.39-0ubuntu8) ...\n"
+        "Setting up libc6 (2.39-0ubuntu8) ...\n"
+    )
+
+    def _baseline_env(self, tmp_path: Path, stdout: str):
+        m = load_manifest(tmp_path)
+        client = fake_lxd.FakeClient(project="uv-unit")
+        instance = client.add_instance(
+            "uv-base", exec_results=[
+                fake_lxd.FakeExecResult(0, stdout),   # apt-get update
+                fake_lxd.FakeExecResult(0, stdout),   # full-upgrade
+            ])
+        store = make_store(tmp_path)
+        ctx = make_context(store, client=client, manifest=m)
+        ctx.state["instance"] = "uv-base"
+        return ctx, store, instance
+
+    def test_noteworthy_lines_become_substeps_and_the_log_stays_whole(
+        self, tmp_path: Path
+    ):
+        m = load_manifest(tmp_path)
+        client = fake_lxd.FakeClient(project="uv-unit")
+        instance = client.add_instance(
+            "uv-base", exec_results=[
+                fake_lxd.FakeExecResult(0, self.UPDATE_OUTPUT),
+                fake_lxd.FakeExecResult(0, self.UPGRADE_OUTPUT),
+            ])
+        store = make_store(tmp_path)
+        ctx = make_context(store, client=client, manifest=m)
+        ctx.state["instance"] = "uv-base"
+        pipeline._BEHAVIOURS["baseline"](ctx)
+        # only the noteworthy apt lines were journalled (bounded: 8
+        # output lines → 5 events), each under the baseline phase
+        substeps = [(e["phase"], e["msg"])
+                    for e in store.read_events() if e["type"] == "substep"]
+        assert substeps == [
+            ("baseline", "Need to get 45.7 MB of archives."),
+            ("baseline",
+             "Get:1 http://archive.ubuntu.com/ubuntu noble InRelease "
+             "[256 kB]"),
+            ("baseline", "Fetched 45.7 MB in 4s (11.4 MB/s)"),
+            ("baseline", "Unpacking libc6 (2.39-0ubuntu8) ..."),
+            ("baseline", "Setting up libc6 (2.39-0ubuntu8) ..."),
+        ]
+        # the streaming did not touch the capture: both command logs
+        # carry the FULL output — the quiet lines included
+        log = (store.logs_path / "baseline.log").read_text(encoding="utf-8")
+        assert "Progress: [ 12%]" in log
+        assert "Progress: [  8%]" in log
+        assert log.count("exit code: 0") == 2
+
+    def test_quiet_lines_heartbeat_at_most_once_per_interval(
+        self, tmp_path: Path, monkeypatch
+    ):
+        quiet = "Progress: [ 12%]\nProgress: [ 48%]\n"
+        # default interval: a fast run emits nothing for quiet lines
+        ctx, store, instance = self._baseline_env(tmp_path, quiet)
+        pipeline._BEHAVIOURS["baseline"](ctx)
+        assert [e for e in store.read_events()
+                if e["type"] == "substep"] == []
+
+        # interval elapsed (simulated): every quiet line heartbeats,
+        # still one event per line — not per chunk
+        monkeypatch.setattr(pipeline, "BASELINE_HEARTBEAT_SECONDS", 0.0)
+        ctx, store, instance = self._baseline_env(tmp_path, quiet)
+        pipeline._BEHAVIOURS["baseline"](ctx)
+        msgs = [e["msg"] for e in store.read_events()
+                if e["type"] == "substep"]
+        assert msgs == ["Progress: [ 12%]", "Progress: [ 48%]",
+                        "Progress: [ 12%]", "Progress: [ 48%]"]
+
+    def test_status_render_nests_the_progress_lines(self, tmp_path,
+                                                    monkeypatch):
+        """A full checklist render — what ``status``/``status --watch``
+        rebuild from state + events — nests the download-progress
+        substeps under their own phases."""
+        monkeypatch.setattr(lxd, "CREATE_POLL_INTERVAL", 0.0)
+        m = load_manifest(tmp_path)
+        client = fake_lxd.FakeClient(
+            project="uv-unit",
+            create_instance_kwargs={"exec_results": [
+                fake_lxd.FakeExecResult(0, "noble\n"),   # os-release
+                fake_lxd.FakeExecResult(0, "amd64\n"),   # arch
+                fake_lxd.FakeExecResult(                    # apt update
+                    0, "Need to get 45.7 MB of archives.\n"),
+                fake_lxd.FakeExecResult(                    # full-upgrade
+                    0, "Unpacking libc6 (2.39-0ubuntu8) ...\n"),
+            ]},
+        )
+        client.operations.script = [
+            fake_lxd.FakeOperation(
+                "Running", {"download_progress": "40%"}),
+            fake_lxd.FakeOperation("Success"),
+        ]
+        store = make_store(tmp_path)
+        ctx = make_context(store, client=client, manifest=m)
+        ctx.image = manifest_module.parse_image_ref(m.image)
+        specs = pipeline.phase_specs(m)
+        executor = pipeline.Pipeline(ctx, specs)
+        executor._begin(0, specs[0])  # 1/14 provision
+        pipeline._BEHAVIOURS["provision"](ctx)
+        executor._complete(0, specs[0], pipeline.PHASE_DONE, duration=12.0)
+        executor._begin(3, specs[3])  # 4/14 baseline
+        pipeline._BEHAVIOURS["baseline"](ctx)
+        executor._complete(3, specs[3], pipeline.PHASE_DONE, duration=31.0)
+
+        text = checklist.render(store.read_state(), store.read_events())
+        lines = text.splitlines()
+        image_line = lines.index("        - retrieving image: 40%")
+        apt_line = lines.index(
+            "        - Need to get 45.7 MB of archives.")
+        unpack_line = lines.index(
+            "        - Unpacking libc6 (2.39-0ubuntu8) ...")
+        provision_line = next(i for i, ln in enumerate(lines)
+                              if "provision container" in ln)
+        baseline_line = next(i for i, ln in enumerate(lines)
+                             if "baseline (apt update" in ln)
+        upgrade_line = next(i for i, ln in enumerate(lines)
+                            if "upgrade (attempts" in ln)
+        # each progress line nests under ITS phase: the image percent
+        # under provision, the apt lines under baseline — before the
+        # upgrade phase, whose substeps they must not leak into
+        assert provision_line < image_line < baseline_line
+        assert baseline_line < apt_line < unpack_line < upgrade_line
 
 
 # ---------------------------------------------------------------------------
