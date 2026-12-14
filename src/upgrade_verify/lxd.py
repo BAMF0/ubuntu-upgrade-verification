@@ -52,14 +52,23 @@ empirically verified) are contained here:
   whether or not output is streamed live — and decodes the live
   callback with an incremental UTF-8 decoder;
 * creating an instance from a remote image is a task operation whose
-  ``metadata["download_progress"]`` ("48%") advances while LXD fetches
-  the image — :func:`create_instance` polls it when a callback is
-  given. Probe-verified on this host's LXD 6.10.3: the REST-polled
-  operation metadata stays ``entity_url``-only for the whole download
-  (the percent readings travel on the events stream instead), so the
-  callback typically never fires there and the caller falls back to
-  its generic message — the polled path is kept because it is the
-  spec-locked mechanism and works wherever LXD does expose the field.
+  image-download percent travels on the LXD EVENTS WEBSOCKET:
+  probe-verified on this host's LXD 6.10.3, the REST-polled operation
+  metadata stays ``entity_url``-only for the whole download (119
+  polls, zero readings) while ``/1.0/events`` streams
+  ``metadata["metadata"]["download_progress"]`` readings shaped
+  ``"rootfs: 48% (53.4MB/s)"`` — :func:`create_instance` drains that
+  stream synchronously on its existing poll thread
+  (:func:`_open_create_events` / :func:`_drain_events`; no extra
+  thread) and still polls the operation over REST as the fallback
+  for LXDs that do expose the field there, both feeding ONE
+  normalize-and-dedup. The stream's first reading is the
+  metadata-file stage (``"metadata: 100% (…)"``), which
+  :func:`_percent_from_progress` drops — feeding its instant ``100%``
+  would pin the pipeline's ≥10-percent-step throttle at 100 and
+  swallow every rootfs percent after it. Every events failure — no
+  events support, a refused connect, a stream dying mid-download —
+  degrades to the pre-events behaviour: no percent lines, no error.
 
 Every function takes an explicit client object, so unit tests inject a
 fake (``tests/fake_lxd.py``); :func:`connect` is the only place the real
@@ -71,13 +80,16 @@ from __future__ import annotations
 import codecs
 import datetime
 import re
+import select
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from pylxd import EventType as _PylxdEventType
 from pylxd import exceptions as pylxd_exceptions
 from pylxd.client import Client as _PylxdClient
+from pylxd.models.operation import Operation as _PylxdOperation
 
 from . import config
 
@@ -101,8 +113,9 @@ AGENT_WAIT_TIMEOUT = 300.0
 CLOUD_INIT_WAIT_TIMEOUT = 600.0
 
 #: Poll cadence of the progress-reporting create path (the raw-POST +
-#: operation-poll variant of ``instances.create(wait=True)``; the
-#: per-phase timeout still bounds the whole download).
+#: events-drain + operation-poll variant of
+#: ``instances.create(wait=True)``; the per-phase timeout still bounds
+#: the whole download).
 CREATE_POLL_INTERVAL = 2.0
 
 #: Scratch resources used by the capability probe (project-scoped and
@@ -530,13 +543,19 @@ def create_instance(
 
     ``on_progress`` (download progress) switches to the raw-POST path:
     the instance is created via ``POST /1.0/instances`` and the
-    returned operation is polled (:data:`CREATE_POLL_INTERVAL`), with
-    every *changed* ``metadata["download_progress"]`` reading (a
-    percent string like ``"48%"``) handed to the callback — the
-    pipeline surfaces the image download with it. The contract is
-    best-effort: an operation without the field (an already-cached
-    image) calls nothing at all — the caller's cue to fall back to a
-    generic message — and a ``Failure``/``Cancelled`` operation raises
+    returned operation is then watched TWO ways, both feeding one
+    normalize-and-dedup: the LXD events websocket is drained
+    synchronously every tick (:func:`_open_create_events` /
+    :func:`_drain_events` — probe-verified on this host's LXD 6.10.3,
+    the percent travels ONLY there) and the operation is still
+    REST-polled every :data:`CREATE_POLL_INTERVAL` (the retained
+    fallback for LXDs that expose the field on the operation object).
+    Every *changed* normalized percent (``"48%"``) is handed to the
+    callback — the pipeline surfaces the image download with it. The
+    contract is best-effort: a create with no percent readings
+    anywhere (an already-cached image, an LXD that publishes none)
+    calls nothing at all — the caller's cue to fall back to a generic
+    message — and a ``Failure``/``Cancelled`` operation raises
     :class:`LxdError` carrying the operation's ``err`` (the failure
     semantics ``wait_for_operation`` gives the default path). The
     callback implies ``wait=True`` — the poll ends only at a terminal
@@ -546,8 +565,8 @@ def create_instance(
 
     ``should_abort`` (also polled-path only) is checked at the top of
     every poll tick: when it returns True the loop stops PROMPTLY — no
-    further ``operations.get`` call or sleep — with a clear
-    :class:`LxdError`. The pipeline passes the phase's cancel event so
+    further events drain, ``operations.get`` call or sleep — with a
+    clear :class:`LxdError`. The pipeline passes the phase's cancel event so
     an executor-abandoned worker (a phase timeout, Ctrl-C) does not
     keep polling LXD until the operation ends on its own; the
     stop-MARKER is deliberately NOT wired here (a marker stop lets
@@ -587,6 +606,97 @@ def create_instance(
                                    should_abort=should_abort)
 
 
+def _percent_from_progress(raw: Any) -> str | None:
+    """Normalize one ``download_progress`` reading to ``"N%"`` — or None.
+
+    The events-stream readings look like ``"rootfs: 48% (53.4MB/s)"``
+    (probe-verified on this host's LXD 6.10.3); an LXD that exposes
+    the field on the polled operation hands over the same percent
+    (``"48%"``). The FIRST percent figure is the normalized value in
+    either shape. Readings without one — notably the byte-count form
+    (``"45.7MB/45.7MB"``) — yield ``None``: no callback, exactly the
+    pre-events behaviour. The metadata-file stage reading
+    (``"metadata: 100% (…)"`` — LXD fetches the image's metadata
+    before the rootfs) is dropped as well: its instant ``100%`` is not
+    the image fetch, and feeding it first would pin the pipeline's
+    ≥10-percent-step throttle at 100 and swallow every rootfs percent
+    after it.
+    """
+    text = str(raw)
+    if text.startswith("metadata:"):
+        return None
+    match = re.search(r"(\d+(?:\.\d+)?)\s*%", text)
+    return f"{match.group(1)}%" if match else None
+
+
+def _open_create_events(client: Any) -> Any:
+    """Open the create's Operation-events websocket — or ``None``.
+
+    ``client.events(event_types={EventType.Operation})`` is pylxd's
+    synchronous ws4py client (pylxd appends ``?type=operation`` and,
+    on a project-scoped client, ``?project=…`` — probe-verified on
+    6.10.3 that the project filter does NOT drop the create
+    operation's events); ``connect()`` performs the handshake on the
+    CALLER's thread — the polled create's own poll thread, so no new
+    thread is spawned. Any failure — a client without events support,
+    a refused connection, a broken handshake — returns ``None`` and
+    the create degrades to the REST-only poll: best-effort, never an
+    error.
+    """
+    try:
+        ws = client.events(event_types={_PylxdEventType.Operation})
+        ws.connect()
+        return ws
+    except Exception:
+        return None
+
+
+def _drain_events(ws: Any, operation_id: str) -> list[str]:
+    """Pop the pending Operation events off ``ws`` for the create
+    ``operation_id`` — their normalized percents, in arrival order.
+
+    Called once per poll tick, BEFORE the REST poll. Every ``once()``
+    is guarded by a zero-timeout ``select`` on ``ws.sock`` (the
+    websocket's socket is BLOCKING; an unguarded read would hang the
+    tick) and surfaces pylxd's queued ``.messages``; the drain keeps
+    going while bytes are readable and stops when none are. A
+    ``False`` from ``once()`` — the stream died, or the socket was
+    terminated — ends the drain quietly: the percents collected so far
+    stay reported and later ticks simply see an empty stream, i.e.
+    exactly the pre-events behaviour from there on. Events for OTHER
+    operations (a concurrent LXD task) and non-dict messages are
+    ignored; a ``download_progress`` reading is normalized by
+    :func:`_percent_from_progress` (``None`` → no callback).
+    """
+    percents: list[str] = []
+    while True:
+        try:
+            readable, _, _ = select.select([ws.sock], [], [], 0)
+            if not readable:
+                return percents
+            if not ws.once():
+                return percents
+        except Exception:
+            return percents
+        messages = getattr(ws, "messages", None)
+        while messages:
+            message = messages.pop(0)
+            if not isinstance(message, dict):
+                continue
+            meta = message.get("metadata")
+            if not isinstance(meta, dict) or meta.get("id") != operation_id:
+                continue
+            inner = meta.get("metadata")
+            if not isinstance(inner, dict):
+                continue
+            progress = inner.get("download_progress")
+            if not progress:
+                continue
+            percent = _percent_from_progress(progress)
+            if percent is not None:
+                percents.append(percent)
+
+
 def _create_instance_polled(
     client: Any,
     name: str,
@@ -600,19 +710,28 @@ def _create_instance_polled(
 
     ``instances.create(wait=True)`` is one blocking call with no
     progress visibility; the raw request (the same idiom as
-    :func:`_delete_project_force`) returns the create *operation* right
-    away, and the operation's ``metadata["download_progress"]``
-    advances while LXD fetches the image. Every CHANGED reading is
-    handed to ``on_progress`` verbatim; the caller throttles. The
-    field is optional: LXD versions that publish it only on the events
-    stream (probe-verified on this host's 6.10.3) leave the polled
-    metadata ``entity_url``-only — the callback then never fires,
+    :func:`_delete_project_force`) returns the create *operation*
+    right away. Its image-download percent is then read from TWO
+    feeds, both feeding one shared normalize-and-dedup: (1) the LXD
+    events websocket opened by :func:`_open_create_events` and drained
+    at every tick's head (:func:`_drain_events`; probe-verified on
+    this host's LXD 6.10.3 — the readings like ``"rootfs: 48%
+    (53.4MB/s)"`` travel ONLY there, the polled metadata stays
+    ``entity_url``-only) and (2) the retained ``operations.get`` REST
+    poll of the operation's ``metadata["download_progress"]``, which
+    works wherever LXD does expose that field. Every CHANGED
+    normalized reading (``"48%"``) is handed to ``on_progress``; the
+    caller throttles. Both feeds are optional: a create with no
+    readings anywhere (an already-cached image) never calls back,
     which is the caller's graceful fallback, not an error. Like
     ``wait=True`` the poll is bounded only by the phase timeout (the
     executor abandons an overrunning worker) — except that
-    ``should_abort``, checked at the top of each tick, lets an
-    abandoned worker stop polling promptly instead of lingering until
-    the operation ends on its own.
+    ``should_abort``, checked at the top of each tick BEFORE anything
+    else (the events drain included), lets an abandoned worker stop
+    polling promptly instead of lingering until the operation ends on
+    its own. The websocket is closed in a ``finally`` best-effort
+    (``terminate()`` raises on a second call in ws4py, hence the
+    guard).
     """
     try:
         response = client.api.instances.post(json=body)
@@ -625,35 +744,51 @@ def _create_instance_polled(
         # LXD this tool targets; anything else means the POST answered
         # with the instance already in place.
         return get_instance(client, name)
+    operation_id = _PylxdOperation.extract_operation_id(operation_url)
+    ws = _open_create_events(client)
     last_progress: str | None = None
-    while True:
-        if should_abort is not None and should_abort():
-            raise LxdError(
-                f"cannot create instance '{name}': provision aborted "
-                "(the caller cancelled the wait)"
-            )
-        try:
-            operation = client.operations.get(operation_url)
-        except pylxd_exceptions.LXDAPIException as exc:
-            raise LxdError(
-                f"cannot create instance '{name}': reading its create "
-                f"operation failed: {exc}"
-            ) from exc
-        status = str(getattr(operation, "status", "") or "")
-        if status == "Success":
-            return get_instance(client, name)
-        if status in ("Failure", "Cancelled"):
-            err = str(getattr(operation, "err", "") or "unknown error")
-            raise LxdError(
-                f"cannot create instance '{name}': the create operation "
-                f"failed: {err}"
-            )
-        metadata = getattr(operation, "metadata", None) or {}
-        progress = metadata.get("download_progress")
-        if progress and progress != last_progress:
-            last_progress = str(progress)
-            on_progress(last_progress)
-        time.sleep(CREATE_POLL_INTERVAL)
+    try:
+        while True:
+            if should_abort is not None and should_abort():
+                raise LxdError(
+                    f"cannot create instance '{name}': provision aborted "
+                    "(the caller cancelled the wait)"
+                )
+            if ws is not None:
+                for percent in _drain_events(ws, operation_id):
+                    if percent != last_progress:
+                        last_progress = percent
+                        on_progress(percent)
+            try:
+                operation = client.operations.get(operation_url)
+            except pylxd_exceptions.LXDAPIException as exc:
+                raise LxdError(
+                    f"cannot create instance '{name}': reading its create "
+                    f"operation failed: {exc}"
+                ) from exc
+            status = str(getattr(operation, "status", "") or "")
+            if status == "Success":
+                return get_instance(client, name)
+            if status in ("Failure", "Cancelled"):
+                err = str(getattr(operation, "err", "") or "unknown error")
+                raise LxdError(
+                    f"cannot create instance '{name}': the create operation "
+                    f"failed: {err}"
+                )
+            metadata = getattr(operation, "metadata", None) or {}
+            progress = metadata.get("download_progress")
+            if progress:
+                percent = _percent_from_progress(progress)
+                if percent is not None and percent != last_progress:
+                    last_progress = percent
+                    on_progress(percent)
+            time.sleep(CREATE_POLL_INTERVAL)
+    finally:
+        if ws is not None:
+            try:
+                ws.terminate()  # a second terminate() raises in ws4py
+            except Exception:
+                pass  # best-effort close of a best-effort stream
 
 
 def wait_agent_ready(instance: Any, timeout: float, poll: float = 2.0) -> None:

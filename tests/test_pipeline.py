@@ -2,7 +2,8 @@
 
 Hermetic: phases run against trivial callables, and the provision,
 hooks, preconditions, baseline and reboot phases run against the fake
-pylxd client — no LXD, no sockets.
+pylxd client — no LXD, no network (the only socket is the fake
+events stream's in-process socketpair).
 """
 
 from __future__ import annotations
@@ -816,6 +817,48 @@ class TestProvisionProgress:
         pipeline._BEHAVIOURS["provision"](ctx)
         assert [e for e in store.read_events()
                 if e["type"] == "substep"] == []
+        assert ctx.state["base_codename"] == "noble"
+
+    def test_events_stream_percents_reach_the_provision_substeps(
+        self, tmp_path, monkeypatch
+    ):
+        """On this host's LXD 6.10.3 the percents travel ONLY on the
+        events websocket (the polled metadata stays empty —
+        probe-verified), so the provision substeps must surface from
+        the events feed alone: a REST script with NO download_progress
+        still yields the throttled ``retrieving image: N%`` lines, and
+        the stream's leading "metadata: 100%" stage reading (the
+        image's metadata-file fetch) does not hijack the throttle."""
+        monkeypatch.setattr(lxd, "CREATE_POLL_INTERVAL", 0.0)
+        ctx, store, client = provision_progress_env(
+            tmp_path,
+            [fake_lxd.FakeOperation("Running"),
+             fake_lxd.FakeOperation("Success")],
+            **_PROVISION_EXEC_RESULTS,
+        )
+
+        def op_event(progress: str) -> dict:
+            return {"type": "operation", "metadata": {
+                "id": "instance-create-1", "status": "Running",
+                "metadata": {"download_progress": progress,
+                             "entity_url": "/1.0/instances/uv-x"},
+            }}
+
+        client.events_stream.feed(
+            op_event("metadata: 100% (626.73MB/s)"),
+            op_event("rootfs: 10% (5.5MB/s)"),
+            op_event("rootfs: 15% (30.3MB/s)"),
+            op_event("rootfs: 25% (53.4MB/s)"),
+            op_event("rootfs: 25% (55.9MB/s)"),
+        )
+        pipeline._BEHAVIOURS["provision"](ctx)
+
+        substeps = [(e["phase"], e["msg"])
+                    for e in store.read_events() if e["type"] == "substep"]
+        assert substeps == [
+            ("provision", "retrieving image: 10%"),
+            ("provision", "retrieving image: 25%"),
+        ]
         assert ctx.state["base_codename"] == "noble"
 
     def test_failed_create_operation_fails_the_phase(self, tmp_path,

@@ -78,15 +78,15 @@ writes `result.json` — uniformly, so an early phase failure or the
 `no_upgrade` clean stop still produce both.
 
 **Progress during the long waits.** The two formerly dark windows report
-movement as nested sub-step lines: the provision phase polls the create
-operation's image download (`retrieving image: N%`, emitted on ≥10%
-steps), and the baseline streams noteworthy apt lines (`Need to get`,
+movement as nested sub-step lines: the provision phase follows the
+create's image download (`retrieving image: N%`, emitted on ≥10%
+steps — the percents are drained from LXD's events stream, with the
+operation poll as a fallback), and the baseline streams noteworthy apt
+lines (`Need to get`,
 `Get:`, `Fetched`, `Unpacking`, `Setting up`) as they happen, plus at
 most one other line per ~30 s as a heartbeat. The percent lines are
-best-effort — an already-cached image downloads nothing, and some LXD
-versions publish `download_progress` only on their events stream, never
-on the polled operation (observed on 6.10.3), so provision may stay
-silent while it fetches; see
+best-effort — an already-cached image downloads nothing, so provision
+may still stay silent while it fetches; see
 [troubleshooting.md](troubleshooting.md). `status`/`status --watch`
 render the same lines nested under their phases from the recorded
 events, and the captured logs (`logs/baseline.log`) always hold the

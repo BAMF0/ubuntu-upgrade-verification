@@ -1,13 +1,18 @@
 """Unit tests for the pylxd wrapper (:mod:`upgrade_verify.lxd`).
 
 Hermetic: every test runs against the fake pylxd client in
-``tests/fake_lxd.py`` — no LXD, no sockets, no network. The real-LXD
-behaviour is covered by the ``smoke`` marker (tests/test_smoke.py).
+``tests/fake_lxd.py`` — no LXD, no network; the only socket is the
+in-process ``FakeEvents`` socketpair (so the events drain's real
+``select`` guard runs). The real-LXD behaviour is covered by the
+``smoke`` marker (tests/test_smoke.py).
 """
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
+from pylxd import EventType
 
 from upgrade_verify import config, lxd
 from tests import fake_lxd
@@ -758,6 +763,8 @@ class TestCreateInstanceProgress:
             {"name": "c1", "source": {"type": "image", "alias": "24.04"}},
             True,
         )]
+        # no events subscription either — nothing beyond the plain create
+        assert client.events_calls == []
 
     def test_should_abort_ends_the_poll_loop_promptly(self, monkeypatch):
         """A cancel condition observed at a tick's head stops the
@@ -788,6 +795,11 @@ class TestCreateInstanceProgress:
         # …the second tick's head saw the abort and stopped BEFORE any
         # further operation poll: exactly one operations.get happened.
         assert len(client.operations.got) == 1
+        # the events stream of the aborted create was closed exactly
+        # once — the abort path still reaches the finally's guarded
+        # terminate, and the guard keeps it from firing twice
+        assert client.events_stream.terminated is True
+        assert client.events_stream.terminate_calls == 1
 
     def test_should_abort_none_keeps_polling_to_the_terminal_status(
         self, monkeypatch
@@ -815,6 +827,200 @@ class TestCreateInstanceProgress:
                                 wait=False)
         # nothing was created — the guard fired before the raw POST
         assert client.instance_post_calls == []
+
+
+def op_event(operation_id: str,
+             download_progress: str | None = None) -> dict[str, Any]:
+    """One LXD operation event, as pylxd's events websocket client
+    delivers it — the probe-verified envelope:
+    ``{"type": "operation", "metadata": {"id": <op id>,
+    "metadata": {"download_progress": <reading>}}}``."""
+    inner: dict[str, Any] = {
+        "entity_url": "/1.0/instances/c1?project=uv-unit"
+    }
+    if download_progress is not None:
+        inner["download_progress"] = download_progress
+    return {
+        "type": "operation",
+        "metadata": {
+            "id": operation_id,
+            "class": "task",
+            "status": "Running",
+            "metadata": inner,
+        },
+    }
+
+
+class TestCreateInstanceProgressEvents:
+    """The EVENTS-stream feed of the polled create.
+
+    Probe-verified on this host's LXD 6.10.3: the image-download
+    percents travel ONLY over ``/1.0/events`` (the REST-polled
+    operation metadata stays ``entity_url``-only), so the polled
+    create drains pylxd's synchronous Operation-events websocket on
+    its own poll thread. Exercised hermetically against
+    :class:`tests.fake_lxd.FakeEvents` — a ``socketpair``, so the
+    wrapper's real ``select`` guard runs; it is the only socket these
+    tests ever touch. The create's operation id in the fake is
+    ``instance-create-1`` (first raw POST).
+    """
+
+    def _script(self, client, running: int, status: str = "Success",
+                err: str = "") -> None:
+        """Queue the REST poll's answers: ``running`` ticks of an
+        operation without ``download_progress`` (the 6.10.3 shape —
+        the percents arrive via events, not REST), then the terminal
+        one."""
+        client.operations.script = [
+            fake_lxd.FakeOperation("Running") for _ in range(running)
+        ]
+        client.operations.script.append(
+            fake_lxd.FakeOperation(status, err=err))
+
+    def test_events_percents_fire_the_callback(self, monkeypatch):
+        monkeypatch.setattr(lxd, "CREATE_POLL_INTERVAL", 0.0)
+        client = make_tool_client()
+        client.events_stream.feed(
+            op_event("instance-create-1", "rootfs: 10% (5.5MB/s)"),
+            op_event("instance-create-1", "rootfs: 48% (53.4MB/s)"),
+        )
+        self._script(client, running=2)
+        seen: list[str] = []
+        instance = lxd.create_instance(client, "c1", {"type": "image"},
+                                       on_progress=seen.append)
+        # the events readings surfaced as normalized "N%" percents
+        assert seen == ["10%", "48%"]
+        assert instance is client.instances_map["c1"]
+        # subscribed to Operation events only, once, and the stream was
+        # closed exactly once on the way out
+        assert client.events_calls[0] == {EventType.Operation}
+        assert client.events_stream.terminated is True
+        assert client.events_stream.terminate_calls == 1
+
+    def test_events_for_other_operations_are_ignored(self, monkeypatch):
+        """A concurrent LXD task streams its own operation events on
+        the same socket — only the CREATE operation's readings count."""
+        monkeypatch.setattr(lxd, "CREATE_POLL_INTERVAL", 0.0)
+        client = make_tool_client()
+        client.events_stream.feed(
+            op_event("some-other-operation", "rootfs: 77% (9MB/s)"),
+            op_event("instance-create-1", "rootfs: 21% (2MB/s)"),
+        )
+        self._script(client, running=2)
+        seen: list[str] = []
+        lxd.create_instance(client, "c1", {"type": "image"},
+                            on_progress=seen.append)
+        assert seen == ["21%"]
+
+    def test_events_same_percent_at_different_speed_fires_once(
+        self, monkeypatch
+    ):
+        """The stream repeats a percent whenever the transfer speed
+        changes ("rootfs: 48% (5.0MB/s)", "rootfs: 48% (53.4MB/s)"):
+        normalized, they are ONE reading — the dedup collapses them."""
+        monkeypatch.setattr(lxd, "CREATE_POLL_INTERVAL", 0.0)
+        client = make_tool_client()
+        client.events_stream.feed(
+            op_event("instance-create-1", "rootfs: 48% (5.0MB/s)"),
+            op_event("instance-create-1", "rootfs: 48% (53.4MB/s)"),
+            op_event("instance-create-1", "rootfs: 60% (53.5MB/s)"),
+        )
+        self._script(client, running=2)
+        seen: list[str] = []
+        lxd.create_instance(client, "c1", {"type": "image"},
+                            on_progress=seen.append)
+        assert seen == ["48%", "60%"]
+
+    def test_events_non_percent_readings_fire_nothing_and_do_not_crash(
+        self, monkeypatch
+    ):
+        """Readings without a percent figure (the byte-count form) and
+        non-dict messages surface nothing — and never break the
+        create, which finishes as usual."""
+        monkeypatch.setattr(lxd, "CREATE_POLL_INTERVAL", 0.0)
+        client = make_tool_client()
+        client.events_stream.feed(
+            op_event("instance-create-1", "rootfs: 45.7MB/45.7MB"),
+            "not-a-dict-message",
+            op_event("instance-create-1", "rootfs: 61% (5MB/s)"),
+        )
+        self._script(client, running=2)
+        seen: list[str] = []
+        instance = lxd.create_instance(client, "c1", {"type": "image"},
+                                       on_progress=seen.append)
+        assert seen == ["61%"]
+        assert instance is client.instances_map["c1"]
+
+    def test_events_metadata_stage_reading_is_dropped(self, monkeypatch):
+        """Probe-verified on 6.10.3: LXD first fetches the image's
+        metadata file ("metadata: 100% (626.73MB/s)") and only then
+        the rootfs ("rootfs: N% (…)"). The metadata-stage reading must
+        NOT reach the callback — its instant "100%" would pin the
+        pipeline's ≥10-percent-step throttle at 100 and swallow every
+        real rootfs percent after it."""
+        monkeypatch.setattr(lxd, "CREATE_POLL_INTERVAL", 0.0)
+        client = make_tool_client()
+        client.events_stream.feed(
+            op_event("instance-create-1", "metadata: 100% (626.73MB/s)"),
+            op_event("instance-create-1", "rootfs: 5% (30.32MB/s)"),
+            op_event("instance-create-1", "rootfs: 15% (40.1MB/s)"),
+        )
+        self._script(client, running=2)
+        seen: list[str] = []
+        lxd.create_instance(client, "c1", {"type": "image"},
+                            on_progress=seen.append)
+        assert seen == ["5%", "15%"]
+
+    def test_events_connect_failure_degrades_to_the_rest_poll(
+        self, monkeypatch
+    ):
+        """A refused websocket handshake costs nothing: the create
+        proceeds with the retained REST poll alone — exactly the
+        pre-events behaviour — and no stream is left to terminate."""
+        monkeypatch.setattr(lxd, "CREATE_POLL_INTERVAL", 0.0)
+        client = make_tool_client()
+        client.events_stream.fail_connect = True
+        client.operations.script = [
+            fake_lxd.FakeOperation("Running", {"download_progress": "10%"}),
+            fake_lxd.FakeOperation("Running", {"download_progress": "90%"}),
+            fake_lxd.FakeOperation("Success"),
+        ]
+        seen: list[str] = []
+        instance = lxd.create_instance(client, "c1", {"type": "image"},
+                                       on_progress=seen.append)
+        assert seen == ["10%", "90%"]
+        assert instance is client.instances_map["c1"]
+        assert client.events_stream.connect_calls == 1
+        assert client.events_stream.terminated is False  # never opened
+
+    def test_events_stream_dying_mid_download_keeps_earlier_readings(
+        self, monkeypatch
+    ):
+        """A stream that dies mid-download goes silent — no crash, the
+        readings already reported stay reported, the reading that was
+        queued LXD-side but never surfaced is lost, and the create
+        still finishes through the retained REST poll."""
+        monkeypatch.setattr(lxd, "CREATE_POLL_INTERVAL", 0.0)
+        client = make_tool_client()
+        client.events_stream.feed(
+            op_event("instance-create-1", "rootfs: 30% (5MB/s)"))
+        self._script(client, running=3)
+        seen: list[str] = []
+
+        def on_progress(percent: str) -> None:
+            seen.append(percent)
+            if len(seen) == 1:  # the stream dies with a reading pending
+                client.events_stream.feed(
+                    op_event("instance-create-1", "rootfs: 60% (5MB/s)"))
+                client.events_stream.dead = True
+
+        instance = lxd.create_instance(client, "c1", {"type": "image"},
+                                       on_progress=on_progress)
+        assert seen == ["30%"]  # the queued 60% never surfaced
+        assert instance is client.instances_map["c1"]
+        # the dead stream is still closed once, best-effort
+        assert client.events_stream.terminated is True
+        assert client.events_stream.terminate_calls == 1
 
 
 class TestRunCommandStreaming:

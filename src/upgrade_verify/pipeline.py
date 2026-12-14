@@ -256,12 +256,14 @@ def _provision_progress_emitter(
 
     Emits ``retrieving image: N%`` only when the percent moved by at
     least :data:`PROVISION_PROGRESS_STEP` (the first reading always
-    emits; lxd.py reports every change, the throttling lives here). An
-    operation without ``download_progress`` — an already-cached image,
-    or an LXD that publishes the field only on the events stream
-    (probe-verified on this host's 6.10.3) — never calls back, so
-    nothing is emitted at all and the normal log lines narrate the
-    phase alone.
+    emits; lxd.py reports every change, the throttling lives here).
+    The callback receives normalized percents fed by the create
+    operation's events-stream drain plus its retained REST poll (see
+    :mod:`upgrade_verify.lxd` — on this host's LXD 6.10.3 only the
+    events stream carries them). A create with no percent readings
+    anywhere — an already-cached image — never calls back, so nothing
+    is emitted at all and the normal log lines narrate the phase
+    alone.
     """
     last_percent: float | None = None
 
@@ -354,12 +356,13 @@ def _phase_provision(ctx: PhaseContext) -> None:
     (growpart grows the root partition to the pinned size — an upgrade
     does not fit on the stock ~2.5 GiB VM disk).
 
-    The create polls the operation's ``download_progress``
-    (:func:`_provision_progress_emitter`): a slow image fetch surfaces
-    ``retrieving image: N%`` substep events where LXD exposes the
-    field; an already-cached image — or an LXD that only publishes it
-    on the events stream — emits nothing, and the normal log lines
-    still narrate the phase.
+    The create reports its image download through
+    :func:`_provision_progress_emitter`: a slow image fetch surfaces
+    ``retrieving image: N%`` substep events from the percents LXD
+    publishes (drained from the events stream plus the retained
+    operation poll — see :mod:`upgrade_verify.lxd`); an
+    already-cached image downloads nothing and emits nothing, and the
+    normal log lines still narrate the phase.
     """
     from . import lxd  # lazy: keep this module importable without pylxd
 

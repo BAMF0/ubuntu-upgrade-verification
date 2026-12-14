@@ -70,16 +70,16 @@ directory then has no `finished_at`/`result.json`).
 The progress lines during provision and baseline are best-effort
 narration, not a health signal — silence there is almost never a problem:
 
-- **Provision shows no `retrieving image: N%` lines** — the tool polls
-  the create operation's `download_progress` metadata, and the field
-  is often simply not there. An already-cached image (a previous run,
+- **Provision shows no `retrieving image: N%` lines** — the percents
+  are best-effort. The tool drains the create operation's percent
+  readings from LXD's events stream (and still polls the operation
+  itself as a fallback), and an already-cached image (a previous run,
   or `features.images=false` sharing the host's image cache) creates
-  the instance with nothing to report, and — probe-verified on LXD
-  6.10.3 — the polled operation metadata can stay silent for the whole
-  download, because that LXD publishes the percent readings only on
-  its events stream, not on the operation object. Either way the run
-  is not stuck: the next line is the normal "… created — starting"
-  one. A very fast fetch can also slip between the ~2 s polls.
+  the instance with nothing to report. An LXD that publishes no
+  readings at all, or an events stream that dies mid-download,
+  degrades to the same silence. Either way the run is not stuck: the
+  next line is the normal "… created — starting" one. A very fast
+  fetch can also slip between the ~2 s polls.
 - **Baseline looks quiet for a while** — only the noteworthy apt lines
   (`Need to get`, `Get:`, `Fetched`, `Unpacking`, `Setting up`) are
   streamed, plus at most one heartbeat line per ~30 s; long

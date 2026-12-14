@@ -9,6 +9,7 @@ is exercised for real.
 
 from __future__ import annotations
 
+import socket
 from types import SimpleNamespace
 from typing import Any
 
@@ -62,6 +63,87 @@ class FakeOperation:
         self.status = status
         self.metadata = dict(metadata or {})
         self.err = err
+
+
+class FakeEvents:
+    """The events websocket of the create-progress drain: pylxd's
+    synchronous ws4py client surface (``connect()``, ``terminate()``,
+    ``once()``, ``.messages``, ``.sock``).
+
+    ``.sock`` is one end of a ``socket.socketpair()`` so the wrapper's
+    REAL zero-timeout ``select`` guard runs hermetically (this
+    socketpair is the only socket in the suite): ``feed(*events)``
+    queues event dicts LXD-side and writes ONE sentinel byte per
+    event, making the socket readable exactly like the real stream;
+    ``once()`` consumes one byte and surfaces the matching event in
+    ``.messages``. ``fail_connect`` makes ``connect()`` raise (a
+    refused handshake); ``dead`` makes ``once()`` return False (the
+    stream died) while earlier readings stay reported. ``terminate()``
+    closes the pair and — like ws4py, whose stream is gone after the
+    first call — RAISES on a second call, so tests can prove the
+    wrapper guards against double-termination. Silent (nothing fed)
+    by default, so progress tests that only script the REST poll are
+    unchanged.
+    """
+
+    def __init__(self):
+        self.sock, self._peer = socket.socketpair()
+        self.messages: list[Any] = []
+        self._pending: list[Any] = []
+        self.connected = False
+        self.terminated = False
+        self.fail_connect = False
+        self.dead = False
+        self.connect_calls = 0
+        self.terminate_calls = 0
+        self.once_calls = 0
+
+    # -- ws4py WebSocketBaseClient surface --------------------------------
+
+    def connect(self) -> None:
+        self.connect_calls += 1
+        if self.fail_connect:
+            raise OSError("simulated events handshake failure")
+        self.connected = True
+
+    def once(self) -> bool:
+        """One ws4py ``once()``: consume one sentinel byte and surface
+        the matching event in ``.messages``. False when the stream is
+        dead — the ``dead`` flag, a terminated socket, or the peer
+        closed (EOF)."""
+        self.once_calls += 1
+        if self.terminated or self.dead:
+            return False
+        try:
+            marker = self.sock.recv(1)
+        except OSError:
+            return False
+        if not marker:
+            return False  # EOF: the peer closed the stream
+        if self._pending:
+            self.messages.append(self._pending.pop(0))
+        return True
+
+    def terminate(self) -> None:
+        self.terminate_calls += 1
+        if self.terminated:
+            # ws4py's second terminate() raises (its stream is gone).
+            raise AttributeError("terminate() called on a dead websocket")
+        self.terminated = True
+        for sock in (self.sock, self._peer):
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    # -- the LXD side of the pair -----------------------------------------
+
+    def feed(self, *events: Any) -> None:
+        """Queue events (LXD-side messages) and make each readable:
+        one sentinel byte per event, like the real stream."""
+        for event in events:
+            self._pending.append(event)
+            self._peer.send(b"\x01")
 
 
 class FakeExecResult:
@@ -520,6 +602,13 @@ class FakeClient:
         )
         self.operations = FakeOperations(self)
         self.api = FakeApi(self)
+        #: The project-scoped events websocket (pylxd's ``Client.events``
+        #: surface) — silent by default so existing progress tests see
+        #: no events; a test feeds/configures ``client.events_stream``
+        #: (``feed()``, ``fail_connect``, ``dead``) before creating.
+        self.events_stream = FakeEvents()
+        #: The ``event_types`` each ``events()`` call subscribed to.
+        self.events_calls: list[set | None] = []
         self.force_deletes: list[tuple[str, dict[str, Any]]] = []
         #: Raw ``POST /1.0/instances`` bodies, as (body, target) — the
         #: progress-reporting create path (see FakeApiInstances).
@@ -527,6 +616,15 @@ class FakeClient:
                                              str | None]] = []
 
     # -- convenience for tests -------------------------------------------
+
+    def events(self, websocket_client: Any = None,
+               event_types: Any = None) -> FakeEvents:
+        """``client.events()``: the (silent by default) events stream.
+        The wrapper subscribes with
+        ``event_types={pylxd.EventType.Operation}``; the fake records
+        that and hands back the configured ``events_stream``."""
+        self.events_calls.append(event_types)
+        return self.events_stream
 
     def add_project(self, name: str) -> FakeProject:
         return self.projects.create(name)
