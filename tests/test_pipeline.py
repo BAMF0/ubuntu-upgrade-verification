@@ -838,6 +838,64 @@ class TestProvisionProgress:
         assert "Image download failed: 404" in message
 
 
+class TestProvisionAbort:
+    """The create's poll loop observes the executor's cancel event
+    (a provision timeout / Ctrl-C): BOTH the container and the VM
+    create are handed the phase's cancel condition, so an abandoned
+    worker stops polling LXD promptly. The stop MARKER is not wired
+    here by design — a marker stop lets the in-flight create finish."""
+
+    def _capture_create(self, monkeypatch):
+        recorded: list[dict] = []
+        original = lxd.create_instance
+
+        def recording_create(client, name, source, **kwargs):
+            recorded.append(dict(kwargs))
+            return original(client, name, source, **kwargs)
+
+        monkeypatch.setattr(lxd, "create_instance", recording_create)
+        return recorded
+
+    def test_container_create_receives_the_cancel_condition(
+        self, tmp_path: Path, monkeypatch
+    ):
+        recorded = self._capture_create(monkeypatch)
+        ctx, store, client = provision_progress_env(
+            tmp_path, [], **_PROVISION_EXEC_RESULTS)
+        pipeline._BEHAVIOURS["provision"](ctx)
+
+        (kwargs,) = recorded
+        should_abort = kwargs["should_abort"]
+        assert callable(should_abort)
+        assert should_abort() is False      # the event is unset ...
+        ctx.cancel_event.set()
+        assert should_abort() is True       # ... and tracks the event
+
+    def test_vm_create_receives_the_cancel_condition(
+        self, tmp_path: Path, monkeypatch
+    ):
+        recorded = self._capture_create(monkeypatch)
+        client = fake_lxd.FakeClient(
+            project="uv-unit",
+            create_instance_kwargs={"exec_results": [
+                fake_lxd.FakeExecResult(0, "ok"),          # agent probe
+                fake_lxd.FakeExecResult(0, "status: done\n"),  # cloud-init
+                fake_lxd.FakeExecResult(0, "noble\n"),     # os-release
+                fake_lxd.FakeExecResult(0, "amd64\n"),     # architecture
+            ]},
+        )
+        store = make_store(tmp_path)
+        m = load_manifest(tmp_path, VM_MANIFEST_YAML)
+        ctx = make_context(store, client=client, manifest=m)
+        ctx.image = manifest_module.parse_image_ref(m.image)
+        pipeline._BEHAVIOURS["provision"](ctx)
+
+        (kwargs,) = recorded
+        assert kwargs["should_abort"]() is False
+        ctx.cancel_event.set()
+        assert kwargs["should_abort"]() is True
+
+
 # ---------------------------------------------------------------------------
 # Per-attempt log archive on a dead VM (bounded restart or clear warning)
 # ---------------------------------------------------------------------------

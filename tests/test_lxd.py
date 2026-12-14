@@ -840,6 +840,44 @@ class TestRunCommandStreaming:
         assert streamed.stdout == buffered.stdout == text
         assert streamed.stderr == buffered.stderr == ""
 
+    def test_streaming_exec_asks_pylxd_for_raw_bytes(self):
+        """The streamed path passes decode=False: pylxd's default
+        decodes EVERY websocket message separately and strictly, which
+        is exactly what must not happen (see the split-character
+        test below)."""
+        instance = fake_lxd.FakeInstance("c1", stdout="out\n")
+        lxd.run_command(instance, ["true"], on_output=lambda chunk: None)
+        assert instance.execute_options[0]["decode"] is False
+        assert callable(instance.execute_options[0]["stdout_handler"])
+
+    def test_a_multibyte_character_split_across_chunks_does_not_raise(self):
+        """pylxd decodes every websocket message separately with a
+        STRICT decoder; a multi-byte UTF-8 character split across two
+        messages (e.g. localized apt output) would raise
+        UnicodeDecodeError inside its client thread. The incremental
+        decoder in run_command must reassemble it instead: no raise,
+        the callback receives the correct text (no U+FFFD), and the
+        accumulated stdout stays byte-identical to the buffered run."""
+        text = "Grüße aus München — Package: naïve\n"
+        raw = text.encode("utf-8")
+        instance = fake_lxd.FakeInstance(
+            "c1", stdout=text,
+            # boundaries chosen to split multi-byte characters (the
+            # fake hands these over verbatim, like pylxd's messages)
+            stdout_chunks=[raw[:3], raw[3:9], raw[9:14], raw[14:]])
+        received: list[str] = []
+        result = lxd.run_command(instance, ["apt-get", "update"],
+                                 on_output=received.append)
+        assert "".join(received) == text
+        assert "\ufffd" not in "".join(received)
+        assert result.exit_code == 0
+        assert result.stdout == text
+        # byte-identical to the buffered path (which decodes the
+        # joined output once)
+        buffered = lxd.run_command(
+            fake_lxd.FakeInstance("c2", stdout=text), ["apt-get", "update"])
+        assert result.stdout == buffered.stdout == text
+
     def test_without_on_output_nothing_is_streamed(self):
         instance = fake_lxd.FakeInstance("c1", stdout="out\n")
         result = lxd.run_command(instance, ["true"])
