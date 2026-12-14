@@ -878,6 +878,33 @@ class TestRunCommandStreaming:
             fake_lxd.FakeInstance("c2", stdout=text), ["apt-get", "update"])
         assert result.stdout == buffered.stdout == text
 
+    def test_a_last_chunk_ending_mid_character_is_flushed_to_the_callback(self):
+        """The incremental decoder only ever sees the websocket
+        messages; when the LAST one ends inside a multi-byte
+        character, the continuation bytes never arrive. run_command
+        must flush the decoder once execute() returns, so the live
+        callback still receives the trailing replacement text — and
+        the captured stdout must decode tolerantly (U+FFFD, no
+        UnicodeDecodeError), byte-identical to the buffered path."""
+        # "Grüße" truncated inside the "ß": b"Gr" + "ü" + a lone 0xC3
+        raw = b"Gr\xc3\xbc\xc3"
+        streamed_instance = fake_lxd.FakeInstance(
+            "c1", stdout=raw, stdout_chunks=[raw[:2], raw[2:]])
+        received: list[str] = []
+        result = lxd.run_command(streamed_instance, ["apt-get", "update"],
+                                 on_output=received.append)
+        # no raise, and the callback saw the whole text INCLUDING the
+        # flushed replacement for the incomplete character
+        assert received == ["Gr", "ü", "\ufffd"]
+        assert "".join(received) == result.stdout == "Grü\ufffd"
+        assert result.exit_code == 0
+        # ... and the capture matches the buffered path, which decodes
+        # the same malformed bytes once with errors="replace"
+        buffered = lxd.run_command(
+            fake_lxd.FakeInstance("c2", stdout=raw), ["apt-get", "update"])
+        assert result.exit_code == buffered.exit_code
+        assert result.stdout == buffered.stdout == "Grü\ufffd"
+
     def test_without_on_output_nothing_is_streamed(self):
         instance = fake_lxd.FakeInstance("c1", stdout="out\n")
         result = lxd.run_command(instance, ["true"])

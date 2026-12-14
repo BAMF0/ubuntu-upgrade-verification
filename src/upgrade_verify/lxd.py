@@ -903,10 +903,12 @@ def run_command(
     straddles two messages (e.g. localized apt output) — the live
     callback instead decodes through an INCREMENTAL UTF-8 decoder
     (``errors="replace"``), which holds a partial character until its
-    continuation bytes arrive instead of raising. The final stdout is
-    decoded once from the accumulated raw bytes, exactly like the
-    buffered path. stderr is never streamed; it stays buffered either
-    way.
+    continuation bytes arrive instead of raising; once the command
+    ends the decoder is FLUSHED, so a stream stopping mid multi-byte
+    character still reaches the callback (as a replacement
+    character). The final stdout is decoded once from the accumulated
+    raw bytes, exactly like the buffered path. stderr is never
+    streamed; it stays buffered either way.
     """
     if on_output is None:
         result = instance.execute(list(argv),
@@ -927,9 +929,15 @@ def run_command(
 
     result = instance.execute(list(argv), environment=dict(environment or {}),
                              decode=False, stdout_handler=stdout_handler)
+    # The last websocket message may end inside a multi-byte
+    # character: flush the incremental decoder so the live callback
+    # also receives the trailing (replacement) text.
+    tail = decoder.decode(b"", final=True)
+    if tail:
+        on_output(tail)
     return CommandResult(
         exit_code=int(result.exit_code),
-        stdout=b"".join(raw_chunks).decode("utf-8"),
+        stdout=b"".join(raw_chunks).decode("utf-8", errors="replace"),
         stderr=_as_text(result.stderr),
     )
 
