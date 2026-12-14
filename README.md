@@ -217,7 +217,7 @@ they found it.
 Bug reports and patches are welcome. Changes should pass the existing test
 suite (`uv run pytest -q`), and every manifest example in the documentation
 is validated by `tests/test_docs.py`, so a documentation edit that breaks
-the schema fails the suite.
+the schema fails the suite. Releases follow [RELEASING.md](RELEASING.md).
 
 ## License
 

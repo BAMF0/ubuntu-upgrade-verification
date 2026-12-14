@@ -16,6 +16,7 @@ import copy
 import re
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -315,4 +316,35 @@ def test_uv_lock_exists_and_is_current():
     assert completed.returncode == 0, (
         "uv.lock is out of date with pyproject.toml "
         f"(run 'uv lock'):\n{completed.stdout}{completed.stderr}"
+    )
+
+
+# -- the version must stay single-sourced ---------------------------------
+
+
+def test_pyproject_singlesources_the_version():
+    """``pyproject.toml`` must not declare its own copy of the version.
+
+    The single source is ``upgrade_verify.__version__``; the build reads
+    it through ``tool.setuptools.dynamic``. A static ``[project].version``
+    here would be a second copy that can silently drift.
+    """
+    from upgrade_verify import __version__
+
+    assert isinstance(__version__, str) and __version__, (
+        "src/upgrade_verify/__init__.py must define a non-empty __version__"
+    )
+    with (REPO / "pyproject.toml").open("rb") as f:
+        pyproject = tomllib.load(f)
+    project = pyproject["project"]
+    assert "version" not in project, (
+        "pyproject.toml must not carry a static [project].version; "
+        "the version lives in src/upgrade_verify/__init__.py"
+    )
+    assert "version" in project.get("dynamic", []), (
+        "[project] must declare 'version' as dynamic"
+    )
+    dynamic = pyproject["tool"]["setuptools"]["dynamic"]["version"]
+    assert dynamic == {"attr": "upgrade_verify.__version__"}, (
+        "tool.setuptools.dynamic.version must point at upgrade_verify.__version__"
     )

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "upgrade-verify"
-version = "1.0.0"
+dynamic = ["version"]
 description = "YAML-manifest-driven CLI that verifies an Ubuntu release upgrade end-to-end inside a disposable LXD container or virtual machine"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -46,6 +46,9 @@ upgrade-verify = "upgrade_verify.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.dynamic]
+version = {attr = "upgrade_verify.__version__"}
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -551,7 +551,6 @@ wheels = [
 
 [[package]]
 name = "upgrade-verify"
-version = "1.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "pylxd" },
