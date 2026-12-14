@@ -16,7 +16,8 @@ codename), the ``upgrader`` command record, the ``upgrades`` attempt
 count, the individually reported ``checks`` and ``assertions``, the
 ``verdict``, ``errors``, the ``snapshots`` and the ``artifacts`` paths.
 (2 = the "stop" increment: a stopped run's ``verdict_reason`` explains
-the stop under ``errors``; readers never gate on the version.)
+the stop under ``errors`` as a run-level entry — ``phase: null``, since
+a clean stop has no phase at fault; readers never gate on the version.)
 """
 
 from __future__ import annotations

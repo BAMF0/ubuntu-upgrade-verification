@@ -165,8 +165,11 @@ under their phases (the upgrader's progress markers and the
 provision/baseline download-progress lines); a finished run with a
 `result.json` also
 gets the human-readable summary appended (the same block `run` prints at
-the end). Exit 0 whenever the run could be rendered — including a run whose
-verdict was `fail`; exit 2 when the run or its state cannot be read.
+the end). A run that ended with a carried verdict — `stopped` (the
+`stop` verb, Ctrl-C) or `no_upgrade` — shows why under the verdict as a
+`reason:` line. Exit 0 whenever the run could be rendered — including a
+run whose verdict was `fail`; exit 2 when the run or its state cannot be
+read.
 
 `--watch` re-renders the checklist every second until the run finishes
 (clearing the screen on a TTY; Ctrl-C exits cleanly) — usable from a second
@@ -338,7 +341,11 @@ containing:
   string/server/alias), `base`/`target` (release + codename), the
   `upgrader` command record, `upgrades` (attempts, retried), the
   individually reported `checks` and `assertions`, `verdict`, `errors`,
-  `snapshots` and `artifacts` paths.
+  `snapshots` and `artifacts` paths. Each `errors` entry names the
+  phase it belongs to, except a clean-stop reason (`stopped`,
+  `no_upgrade`), which is run-level and carries `"phase": null` — no
+  phase is at fault there (only a Ctrl-C additionally fails the
+  in-flight phase with the interrupt error).
 - **`stop-requested`** — the `stop` verb's marker (inc. "stop"):
   existence-only, recording the first request's timestamp. The pipeline
   observes it at its checkpoints and ends the run with verdict

@@ -288,8 +288,8 @@ class _BaselineProgress:
     ``apt-get update`` and the unattended full-upgrade run with their
     output captured, so a long download used to be a dark window in
     the live checklist. The emitter re-buffers the streamed chunks
-    (pylxd hands over arbitrary chunks, not lines) and journals, under
-    the baseline phase, only:
+    (the wrapper hands over arbitrary decoded chunks, not lines) and
+    journals, under the baseline phase, only:
 
     * lines starting with one of :data:`BASELINE_NOTEWORTHY_PREFIXES`
       — one event each;

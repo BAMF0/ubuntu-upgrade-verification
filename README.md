@@ -159,7 +159,8 @@ defensive `aborted`); `2` tool or usage error.
   environmental, not a failure; exit 0.
 - **`stopped`** — a stop was requested out of band (`stop` from another
   terminal, or Ctrl-C): a normal finished run keeping the container,
-  snapshots and artifacts, but never a pass; exit 1.
+  snapshots and artifacts, but never a pass; the checklist and
+  `result.json` say why it stopped; exit 1.
 - **`aborted`** — a defensive verdict for a run stopped at a phase with no
   behaviour registered; should not occur with the pipeline complete.
 
