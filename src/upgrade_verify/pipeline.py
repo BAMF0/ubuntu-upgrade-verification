@@ -40,9 +40,10 @@ with verdict ``aborted`` (upgrade-verify is built incrementally):
 * increment "progress": the two long dark windows report movement —
   the provision phase polls the create operation's image
   ``download_progress`` and the baseline phase streams noteworthy apt
-  lines — as throttled ``substep`` events, reusing the nested-lines
-  rendering the upgrade sub-steps get (no new event type; the log
-  captures stay byte-identical).
+  lines — as throttled ``substep`` events flagged ``progress: True``
+  (no new event type; the log captures stay byte-identical); the
+  checklist renders such progress sub-steps as one self-updating
+  line, unlike the upgrade sub-steps' bounded milestone list.
 
 On every phase transition the executor appends an ``events.jsonl`` line
 and atomically rewrites ``state.json`` (see :mod:`upgrade_verify.state`),
@@ -215,8 +216,11 @@ class PhaseContext:
 
 # ---------------------------------------------------------------------------
 # Download progress (provision image fetch, baseline apt): throttled
-# `substep` events — no new event type, the checklist nests them under
-# their phase exactly like the upgrade sub-steps (inc. 6).
+# `substep` events — no new event type. The ``progress: True`` flag
+# marks them as repeated, self-updating lines: the live checklist
+# rewrites one line in place and the full render keeps only the last
+# (the upgrade sub-steps, inc. 6, are discrete milestones — they keep
+# the plain nested-lines list).
 # ---------------------------------------------------------------------------
 
 #: Provision: minimum percent change between two "retrieving image"
@@ -238,13 +242,21 @@ BASELINE_HEARTBEAT_SECONDS = 30.0
 
 def _emit_phase_substep(ctx: PhaseContext, phase: str, msg: str) -> None:
     """Journal one progress line as a ``substep`` event nested under
-    ``phase`` (renders like the upgrade sub-steps — see
-    :mod:`upgrade_verify.checklist`)."""
+    ``phase``.
+
+    The ``progress: True`` flag distinguishes it from the milestone
+    sub-steps (``_emit_substep``): a progress sub-step supersedes its
+    predecessors, so the checklist renders one self-updating line —
+    live as an in-place rewrite, in the full render collapsed to the
+    last one (see :mod:`upgrade_verify.checklist`). The name stays
+    general: the upgrade phase's apt progress will reuse this flag.
+    """
     ctx.notify({
         "ts": state_module.now_iso(),
         "type": "substep",
         "phase": phase,
         "msg": msg,
+        "progress": True,
     })
 
 

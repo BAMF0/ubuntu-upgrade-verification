@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import datetime
+import io
+import os
+import sys
 
 import pytest
 
@@ -144,6 +147,63 @@ class TestRender:
         assert "- fetching packages — running" in text
         assert "unrelated" not in text  # only under the matching phase
 
+    def test_progress_substeps_collapse_to_the_last_one(self):
+        """A phase's progress sub-steps supersede each other — the
+        bounded render keeps exactly the last one."""
+        events = [
+            {"type": "substep", "phase": "baseline", "progress": True,
+             "msg": "Need to get 45.7 MB of archives."},
+            {"type": "substep", "phase": "baseline", "progress": True,
+             "msg": "Get:1 http://… InRelease [256 kB]"},
+            {"type": "substep", "phase": "baseline", "progress": True,
+             "msg": "Unpacking libc6 (2.39-0ubuntu8) ..."},
+        ]
+        state = {
+            "run_id": "r",
+            "phases": [
+                phase("done", id="baseline",
+                      title="baseline (apt update && apt full-upgrade)"),
+            ],
+            "verdict": "pass",
+        }
+        text = checklist.render(state, events)
+        assert "- Unpacking libc6 (2.39-0ubuntu8) ..." in text
+        assert "Need to get" not in text
+        assert "InRelease" not in text
+
+    def test_milestones_survive_around_the_collapsed_progress_line(self):
+        """Milestone sub-steps all render, in order; a progress
+        sub-step collapses to its last occurrence while keeping its
+        position between the milestones."""
+        events = [
+            {"type": "substep", "phase": "upgrade", "msg": "started",
+             "status": "done"},
+            {"type": "substep", "phase": "upgrade", "progress": True,
+             "msg": "Get:1 libc6"},
+            {"type": "substep", "phase": "upgrade", "progress": True,
+             "msg": "Get:42 linux-image"},
+            {"type": "substep", "phase": "upgrade", "msg": "frontend",
+             "status": "done"},
+            {"type": "substep", "phase": "upgrade", "msg": "commit",
+             "status": "done"},
+        ]
+        state = {
+            "run_id": "r",
+            "phases": [
+                phase("running", id="upgrade", title="upgrade (attempts: 1)"),
+            ],
+            "verdict": None,
+        }
+        text = checklist.render(state, events)
+        lines = [ln for ln in text.splitlines()
+                 if ln.startswith("        - ")]
+        assert lines == [
+            "        - started — done",
+            "        - Get:42 linux-image",
+            "        - frontend — done",
+            "        - commit — done",
+        ]
+
     def test_unknown_status_does_not_crash(self):
         state = {"run_id": "r", "phases": [phase("weird")]}
         text = checklist.render(state)
@@ -216,3 +276,131 @@ class TestLiveChecklist:
         live = checklist.LiveChecklist(self.specs())
         live({"type": "run", "status": "finished", "verdict": "aborted"})
         assert capsys.readouterr().out == ""
+
+
+# ---------------------------------------------------------------------------
+# Live progress sub-steps (in-place line on a TTY, appended when piped)
+# ---------------------------------------------------------------------------
+
+
+class FakeTty(io.StringIO):
+    """A stdout that claims to be a terminal — progress sub-steps
+    rewrite one line in place only when ``isatty()`` is true."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+class TestLiveChecklistProgress:
+    def specs(self):
+        return [
+            pipeline.PhaseSpec("provision", "provision container", 60,
+                               run=lambda ctx: None),
+            pipeline.PhaseSpec("baseline", "baseline", 60),
+        ]
+
+    @staticmethod
+    def progress(msg: str) -> dict:
+        return {"type": "substep", "phase": "baseline", "msg": msg,
+                "progress": True}
+
+    def test_tty_rewrites_the_progress_line_in_place(self, monkeypatch):
+        """On a terminal, consecutive progress events rewrite ONE line:
+        ``\r`` + text + erase-to-end-of-line, no newline in between."""
+        out = FakeTty()
+        monkeypatch.setattr(sys, "stdout", out)
+        live = checklist.LiveChecklist(self.specs())
+        live(self.progress("Get:1 libc6"))
+        live(self.progress("Get:2 perl-base"))
+        live(self.progress("Get:3 apt"))
+        assert out.getvalue() == (
+            "\r        - Get:1 libc6\x1b[K"
+            "\r        - Get:2 perl-base\x1b[K"
+            "\r        - Get:3 apt\x1b[K"
+        )
+        assert live._progress_open
+
+    def test_tty_truncates_to_the_terminal_width(self, monkeypatch):
+        """A progress line longer than the terminal is cut (with an
+        ellipsis) so it cannot wrap and break the one-line rewrite."""
+        monkeypatch.setattr(checklist.shutil, "get_terminal_size",
+                            lambda: os.terminal_size((20, 24)))
+        out = FakeTty()
+        monkeypatch.setattr(sys, "stdout", out)
+        live = checklist.LiveChecklist(self.specs())
+        live(self.progress("Get:1 http://archive.ubuntu.com/ubuntu "
+                           "noble InRelease"))
+        text = out.getvalue()
+        assert text.startswith("\r")
+        assert text.endswith("\x1b[K")
+        visible = text[1:-len("\x1b[K")]
+        assert len(visible) == 20  # exactly one terminal line
+        assert visible.endswith("…")
+        assert "Get:1" in visible
+
+    @pytest.mark.parametrize(
+        "followup",
+        [
+            # each of these must first terminate the open progress line
+            pytest.param({"type": "log", "msg": "baseline: full-upgrade"},
+                         id="log"),
+            pytest.param({"type": "substep", "phase": "baseline",
+                          "msg": "Setting up libc6"}, id="milestone"),
+            pytest.param({"type": "phase", "phase": "baseline",
+                          "status": "done", "duration": 31.0},
+                         id="phase"),
+        ],
+    )
+    def test_tty_terminates_the_line_before_any_other_line(
+            self, monkeypatch, followup):
+        out = FakeTty()
+        monkeypatch.setattr(sys, "stdout", out)
+        live = checklist.LiveChecklist(self.specs())
+        live(self.progress("Get:1 libc6"))
+        live(followup)
+        text = out.getvalue()
+        # the progress line's newline comes FIRST, then the new line
+        assert "\n" in text
+        head, _, rest = text.partition("\n")
+        assert head == "\r        - Get:1 libc6\x1b[K"
+        assert rest != ""  # something was printed after the newline
+
+    def test_tty_finish_terminates_the_open_line(self, monkeypatch):
+        """The defensive close: even with no terminating event, the
+        open progress line ends with a newline (run summary safety)."""
+        out = FakeTty()
+        monkeypatch.setattr(sys, "stdout", out)
+        live = checklist.LiveChecklist(self.specs())
+        live(self.progress("Get:1 libc6"))
+        live.finish()
+        assert out.getvalue().endswith("\x1b[K\n")
+        assert not live._progress_open
+
+    def test_piped_output_appends_one_line_per_progress_event(
+            self, capsys):
+        """Not a TTY: today's behaviour — every progress event appends
+        its own nested line, and no ANSI escape is ever emitted."""
+        live = checklist.LiveChecklist(self.specs())
+        live(self.progress("Get:1 libc6"))
+        live(self.progress("Unpacking libc6 (2.39-0ubuntu8) ..."))
+        live({"type": "substep", "phase": "baseline", "msg": "started",
+              "substep": "started"})
+        live({"type": "log", "msg": "baseline complete"})
+        out = capsys.readouterr().out
+        assert out == (
+            "        - Get:1 libc6\n"
+            "        - Unpacking libc6 (2.39-0ubuntu8) ...\n"
+            "        - started\n"
+            "  · baseline complete\n"
+        )
+        assert "\r" not in out  # no in-place rewrites
+        assert "\x1b" not in out  # no ANSI escapes
+
+    def test_piped_progress_is_untouched_by_finish(self, capsys):
+        """finish() is a no-op when no in-place line is open (the
+        non-TTY path never opens one)."""
+        live = checklist.LiveChecklist(self.specs())
+        live(self.progress("Get:1 libc6"))
+        live.finish()
+        out = capsys.readouterr().out
+        assert out == "        - Get:1 libc6\n"

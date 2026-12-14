@@ -747,6 +747,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         context.cancel_event.set()
         executor.finalize_stopped(pipeline.INTERRUPTED_MESSAGE)
         verdict = pipeline.VERDICT_STOPPED
+    finally:
+        # An open in-place progress line (TTY) must not bleed under
+        # the summary or error lines below. The run's final `run`
+        # event already terminates it; this covers the early-return
+        # path just above (and any crash between events).
+        if live is not None:
+            live.finish()
 
     # -- result.json + human-readable summary ------------------------------
     # The verdict phase recorded the checks' verdict in the run state;

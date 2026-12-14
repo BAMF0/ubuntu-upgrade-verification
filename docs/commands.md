@@ -399,7 +399,11 @@ containing:
 - **`events.jsonl`** — append-only event log: `phase` transitions, `log`
   progress lines, `substep` lines for the upgrade's sub-steps (parsed from
   the upgrader's `main.log`), and the final `run` event carrying the
-  verdict.
+  verdict. The provision/baseline download-progress lines are `substep`
+  events too, distinguished from the upgrade's discrete sub-steps by an
+  optional `"progress": true` key: they repeat and each supersedes the
+  last, so the live checklist rewrites them as one in-place line and a
+  full render keeps only the last one.
 - **`result.json`** — the verification result (written whenever the run
   finishes — a `stopped` run included): `schema_version`, run id,
   timestamps, environment metadata

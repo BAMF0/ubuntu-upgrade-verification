@@ -85,12 +85,15 @@ narration, not a health signal — silence there is almost never a problem:
   (`Need to get`, `Get:`, `Fetched`, `Unpacking`, `Setting up`) are
   streamed, plus at most one heartbeat line per ~30 s; long
   `Progress: [ n%]` stretches therefore appear as occasional single
-  lines. The complete output of both commands is in `logs/baseline.log`
-  regardless.
+  lines. During a run each streamed line replaces the previous one on
+  a single, in-place-updated line (terminal only); `status` shows only
+  the latest one under the phase. The complete output of both commands
+  is in `logs/baseline.log` regardless.
 - Progress lines never change what a run does: they are `substep`
-  events in `events.jsonl`, rendered nested under their phase by
-  `status`; the captured logs, the state and the verdict are unaffected
-  by their presence or absence.
+  events in `events.jsonl`, flagged `"progress": true`, rendered as
+  one self-updating line while the run streams and collapsed to the
+  last one by `status`; the captured logs, the state and the verdict
+  are unaffected by their presence or absence.
 
 ### LXD connection and privilege errors
 

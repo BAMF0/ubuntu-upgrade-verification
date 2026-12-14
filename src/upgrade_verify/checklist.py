@@ -12,11 +12,20 @@ Two consumers share the same line format:
 Upgrade sub-steps (increment 6) need no renderer change: events of type
 ``substep`` that carry the upgrade phase's id render as nested lines
 under that phase. Emitting those events is the whole extension.
+
+Progress sub-steps (the ``progress: True`` events of the provision
+image fetch and the baseline apt streaming) are different in kind:
+they repeat and each one supersedes the last. The live checklist
+rewrites a single line in place (TTY only), and the full render keeps
+only the last one — otherwise a long upgrade's every ``Get:``/
+``Unpacking`` line would overrun the checklist.
 """
 
 from __future__ import annotations
 
 import datetime
+import shutil
+import sys
 import textwrap
 from collections.abc import Iterable, Sequence
 from typing import Any
@@ -113,11 +122,29 @@ def _detail_lines(error: str) -> list[str]:
 def _substeps_for(
     phase_id: str, events: Iterable[dict[str, Any]]
 ) -> list[str]:
-    """Nested sub-step lines for one phase (upgrade sub-steps, inc. 6)."""
+    """Nested sub-step lines for one phase, kept bounded.
+
+    Milestone sub-steps (increment 6, the upgrade markers) all render,
+    in order. Progress sub-steps (``progress: True`` — the provision
+    image-fetch percents, the baseline apt lines) collapse to the
+    last one: they repeat, each superseding its predecessor, and a
+    long upgrade would otherwise print one nested line per apt line.
+    The surviving line keeps its event's position, so the ordering
+    against the milestones stays truthful.
+    """
+    nested = [
+        event for event in events
+        if event.get("type") == "substep" and event.get("phase") == phase_id
+    ]
+    last_progress = max(
+        (index for index, event in enumerate(nested)
+         if event.get("progress")),
+        default=None,
+    )
     lines: list[str] = []
-    for event in events:
-        if event.get("type") != "substep" or event.get("phase") != phase_id:
-            continue
+    for index, event in enumerate(nested):
+        if event.get("progress") and index != last_progress:
+            continue  # a superseded progress line
         msg = str(event.get("msg") or event.get("substep") or "")
         status = event.get("status") or ""
         suffix = f" — {status}" if status else ""
@@ -189,7 +216,18 @@ class LiveChecklist:
     event the executor emits — the same dicts appended to
     ``events.jsonl``, so the streamed output and the persisted log stay
     in lockstep.
+
+    Progress sub-step events (``progress: True``) render as one line
+    that updates in place — but only when stdout is a terminal; piped
+    output keeps one line per event so the full stream stays in the
+    log. Every other printed line first terminates the in-place line,
+    so nothing is ever written on top of it.
     """
+
+    #: Marker replacing the tail of a progress line that would exceed
+    #: the terminal width (a wrapped line would break the one-line,
+    #: rewrite-in-place assumption).
+    _ELLIPSIS = "…"
 
     def __init__(self, specs: Sequence[Any]):
         self._positions: dict[str, tuple[int, str]] = {
@@ -197,6 +235,51 @@ class LiveChecklist:
             for position, spec in enumerate(specs, start=1)
         }
         self._total = len(specs)
+        # Whether an in-place progress line is open (written without a
+        # trailing newline; TTY only — non-terminal output never sets it).
+        self._progress_open = False
+
+    # -- the in-place progress line --------------------------------------
+
+    def _terminate_progress_line(self) -> None:
+        """End the open in-place progress line, if one exists.
+
+        The line is written without a trailing newline, so any other
+        output must first emit that newline — otherwise it lands on
+        top of the progress text.
+        """
+        if self._progress_open:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            self._progress_open = False
+
+    def _write_progress(self, msg: str) -> None:
+        """Print one progress sub-step: in place on a terminal, one
+        appended line otherwise (piped output must stay complete)."""
+        if not sys.stdout.isatty():
+            print(f"        - {msg}", flush=True)
+            return
+        text = f"        - {msg}"
+        columns = shutil.get_terminal_size().columns
+        if columns > 0 and len(text) > columns:
+            text = text[:columns - 1] + self._ELLIPSIS
+        # \r returns to column 0, \x1b[K erases to the end of the line
+        # (a previous, longer text must leave no tail); no newline —
+        # the next progress event overwrites this very line.
+        sys.stdout.write(f"\r{text}\x1b[K")
+        sys.stdout.flush()
+        self._progress_open = True
+
+    def finish(self) -> None:
+        """Terminate an open in-place progress line, if any.
+
+        A phase-completion event already does this on every normal
+        path; this is the defensive close for paths where nothing
+        printable follows (a crash between events, the run summary).
+        """
+        self._terminate_progress_line()
+
+    # -- the event callback ------------------------------------------------
 
     def __call__(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
@@ -204,6 +287,7 @@ class LiveChecklist:
             entry = self._positions.get(str(event.get("phase")))
             if entry is None:
                 return
+            self._terminate_progress_line()
             position, title = entry
             phase = {"title": title, "status": event.get("status")}
             for key in ("duration", "error", "started_at"):
@@ -215,12 +299,20 @@ class LiveChecklist:
                 for line in _detail_lines(str(error)):
                     print(line, flush=True)
         elif kind == "log":
+            self._terminate_progress_line()
             print(f"  · {event.get('msg', '')}", flush=True)
         elif kind == "substep":
-            # Upgrade sub-steps (increment 6): streamed with the same
-            # indent the full render nests them under (see
-            # _substeps_for); only events of a known phase print.
+            # Sub-steps of a known phase only; progress ones update the
+            # in-place line, milestones (the upgrade markers) list.
             if str(event.get("phase")) in self._positions:
                 msg = str(event.get("msg") or event.get("substep") or "")
-                print(f"        - {msg}", flush=True)
-        # "run" events: the caller prints the final summary itself.
+                if event.get("progress"):
+                    self._write_progress(msg)
+                else:
+                    self._terminate_progress_line()
+                    print(f"        - {msg}", flush=True)
+        else:
+            # "run" events (and anything unrecognized): the caller
+            # prints the final summary itself — an open progress line
+            # must be terminated before that output follows.
+            self._terminate_progress_line()

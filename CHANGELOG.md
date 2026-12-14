@@ -6,6 +6,16 @@ with [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+- **Changed** — download-progress sub-steps render as one
+  self-updating line. The provision image-fetch and baseline apt
+  `substep` events now carry an optional `"progress": true` key in
+  `events.jsonl` (schema unchanged otherwise). During a run on a
+  terminal, each progress line rewrites the previous one in place
+  instead of appending a new line, so a long upgrade can no longer
+  overrun the checklist; `status` collapses a phase's progress
+  sub-steps to the latest one. The upgrade's milestone sub-steps
+  (`started`, `frontend`, `calculate`, `commit`, …) still render as a
+  full list, and piped (non-terminal) output keeps one line per event.
 - **Added** — `upgrade-verify init`: an interactive (or flag-driven, or
   `--yes`) scaffolder that writes a valid `upgrade-test.yaml` for a new
   verification. Prompts image, instance type, upgrader, kind, flavor and

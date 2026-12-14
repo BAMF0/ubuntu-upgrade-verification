@@ -1577,6 +1577,9 @@ class TestBaselineProgress:
             ("baseline", "Unpacking libc6 (2.39-0ubuntu8) ..."),
             ("baseline", "Setting up libc6 (2.39-0ubuntu8) ..."),
         ]
+        # every one of them is flagged as a self-updating progress line
+        assert all(e.get("progress") is True
+                   for e in store.read_events() if e["type"] == "substep")
         # the streaming did not touch the capture: both command logs
         # carry the FULL output — the quiet lines included
         log = (store.logs_path / "baseline.log").read_text(encoding="utf-8")
@@ -1642,8 +1645,6 @@ class TestBaselineProgress:
         text = checklist.render(store.read_state(), store.read_events())
         lines = text.splitlines()
         image_line = lines.index("        - retrieving image: 40%")
-        apt_line = lines.index(
-            "        - Need to get 45.7 MB of archives.")
         unpack_line = lines.index(
             "        - Unpacking libc6 (2.39-0ubuntu8) ...")
         provision_line = next(i for i, ln in enumerate(lines)
@@ -1656,7 +1657,29 @@ class TestBaselineProgress:
         # under provision, the apt lines under baseline — before the
         # upgrade phase, whose substeps they must not leak into
         assert provision_line < image_line < baseline_line
-        assert baseline_line < apt_line < unpack_line < upgrade_line
+        assert baseline_line < unpack_line < upgrade_line
+        # a phase's progress substeps collapse to the LAST one — the
+        # superseded "Need to get" line no longer renders at all
+        assert "Need to get 45.7 MB" not in text
+
+    def test_progress_substeps_carry_the_flag_milestones_do_not(
+            self, tmp_path: Path):
+        """The two substep emitters differ by one marker: progress
+        substeps (``progress: True``) render as one self-updating
+        line; the upgrade's milestone substeps stay unflagged so they
+        keep rendering as a bounded list."""
+        store = make_store(tmp_path)
+        ctx = make_context(store)
+        pipeline._emit_phase_substep(ctx, "baseline", "Get:1 something")
+        pipeline._emit_substep(ctx, "started", "analyzing")
+        events = [e for e in store.read_events()
+                  if e["type"] == "substep"]
+        assert [(e["phase"], e["msg"]) for e in events] == [
+            ("baseline", "Get:1 something"),
+            ("upgrade", "analyzing"),
+        ]
+        assert events[0].get("progress") is True
+        assert "progress" not in events[1]
 
 
 # ---------------------------------------------------------------------------
