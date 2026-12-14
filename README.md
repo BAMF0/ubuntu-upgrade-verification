@@ -165,7 +165,7 @@ defensive `aborted`); `2` tool or usage error.
   behaviour registered; should not occur with the pipeline complete.
 
 See [docs/verification.md](docs/verification.md) for the checks and
-assertions behind the verdict, and what a `pass` does *not* mean.
+assertions behind the verdict, and the limitations of a `pass` verdict.
 
 ## Documentation
 
@@ -181,12 +181,13 @@ assertions behind the verdict, and what a `pass` does *not* mean.
 
 A `pass` verdict means the upgrade worked inside a disposable container (or
 VM) on that image, that day, with that upgrader build — read
-[docs/troubleshooting.md](docs/troubleshooting.md#limitations-what-a-pass-does-not-mean)
+[docs/troubleshooting.md](docs/troubleshooting.md#limitations-of-a-pass-verdict)
 before trusting a green result. In short:
 
 - A container is not a real machine: no kernel, initramfs, GRUB or actual
-  boot; the "reboot" is a stop/start emulation. VM mode removes exactly
-  this limitation.
+  boot; the "reboot" is a stop/start emulation. VM mode adds the real boot
+  path (kernel, initramfs, systemd, cloud-init) but its reboot is still a
+  stop/start, not a guest-initiated one.
 - Interactive UX is not covered: v1 runs only
   `DistUpgradeViewNonInteractive` (confirmations auto-answered, conffile
   prompts auto-answered "no").
@@ -212,13 +213,12 @@ they found it.
 
 ## Contributing
 
-Bug reports and patches are welcome — the test suite is the contract:
-`uv run pytest -q` must stay green, and every manifest example in the
-documentation is validated by `tests/test_docs.py`, so a documentation edit
-that breaks the schema fails the suite rather than misleading users.
+Bug reports and patches are welcome. Changes should pass the existing test
+suite (`uv run pytest -q`), and every manifest example in the documentation
+is validated by `tests/test_docs.py`, so a documentation edit that breaks
+the schema fails the suite.
 
 ## License
 
 GPL-3.0-or-later — see [LICENSE](LICENSE). The tool drives
-`ubuntu-release-upgrader` subjects but is an independent verification
-harness, not part of the upgrader itself.
+`ubuntu-release-upgrader` subjects and is maintained independently.

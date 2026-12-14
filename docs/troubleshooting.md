@@ -2,13 +2,14 @@
 
 ## Prerequisites checklist
 
-Run through this before filing anything — most failures are environmental:
+Check these prerequisites. Most run failures are environmental:
 
 1. **LXD is installed and reachable**: `lxc version` works as your user.
    The tool autodetects the socket (`/var/snap/lxd/common/lxd/unix.socket`
    for a snap install, else `/var/lib/lxd/unix.socket`).
-2. **Your user is in the `lxd` group** (`id -nG | grep -w lxd`). No root
-   needed; without it the client is not trusted and every verb exits 2.
+2. **Your user is in the `lxd` group** (`id -nG | grep -w lxd`). Root
+   access is not required. Without membership in the `lxd` group the
+   client is not trusted, and every verb exits 2.
 3. **LXD is initialized**: a fresh host may have no storage pool or
    `lxdbr0` bridge yet — run `lxd init` once.
 4. **The resolved pool can snapshot/restore** — see below.
@@ -131,14 +132,14 @@ Every issue prints one path-precise line, e.g.
 `upgrade.kind: 'devel' is invalid with upgrader 'proposed'`. The full field
 reference, the `kind`/`upgrader` matrix and the validation rules are in
 [configuration.md](configuration.md). Common ones: `frontend` and
-pool/storage fields in the manifest (removed/moved to tool config on
-purpose — the error text says where they went); `checks.enabled: []` (a
+pool/storage fields in the manifest (these were removed or moved to tool
+config; the error text says where they went); `checks.enabled: []` (a
 zero-check run must not silently report `pass`); `sources.replace: true`
 combined with a `disable` list; a local checkout whose
 `<datadir>/DistUpgrade.cfg` does not list the image's base codename in
 `Sources:From`.
 
-## Limitations: what a `pass` does *not* mean
+## Limitations of a `pass` verdict
 
 Read this before trusting a green result:
 
@@ -147,8 +148,9 @@ Read this before trusting a green result:
   (which does clear `/run`, satisfying the upgrader's reboot-required
   guard, but exercises none of the boot path). A kernel or boot-time
   regression invisible to userspace checks will not be caught. VM mode
-  ([`lxd.type: vm`](instances.md)) removes exactly this limitation — its
-  "reboot" is still a stop/start, though, not a guest-initiated one.
+  ([`lxd.type: vm`](instances.md)) adds the real boot path (kernel,
+  initramfs, systemd, cloud-init), though its "reboot" is still a
+  stop/start, not a guest-initiated one.
 - **Interactive UX is not covered.** v1 runs only
   `DistUpgradeViewNonInteractive`: every confirmation is auto-answered
   yes, conffile prompts are auto-answered "no", and no TTY interaction

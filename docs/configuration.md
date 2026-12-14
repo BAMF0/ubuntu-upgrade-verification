@@ -100,10 +100,10 @@ rejected at manifest load, not mid-run.
 | `lxd.project` | `upgrade-verifications` | The dedicated LXD project every operation is scoped to. |
 | `lxd.type` | `container` | `container` or `vm` — provision a LXD virtual machine instead (see [instances.md](instances.md)). |
 
-There is **no** `lxd.storage`/`lxd.pool` field on purpose: the storage pool
-is *tool* configuration, resolved per host (see
-[Tool configuration](#tool-configuration)). A manifest that tries to set it
-is rejected with a hint.
+The storage pool is tool configuration, resolved per host (see
+[Tool configuration](#tool-configuration)). The manifest has no
+`lxd.storage`/`lxd.pool` field. A manifest that sets such a field is
+rejected with a hint.
 
 ### `image` (required)
 
@@ -309,5 +309,6 @@ client is a clear tool error, not a stack trace.
 
 `XX.YY` image aliases are resolved to codenames via the system
 `distro_info` module when importable, else via a built-in map
-(14.04 trusty … 26.04 resolute). Inside a venv without system site-packages
-the fallback is always the map — which is exactly why it exists.
+(14.04 trusty … 26.04 resolute). The map exists so codename resolution
+also works inside a venv without system site-packages, where
+`distro_info` is not importable.

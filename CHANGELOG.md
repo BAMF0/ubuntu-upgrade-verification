@@ -18,14 +18,14 @@ virtual machine, isolated in its own LXD project.
   the document is fully valid. `run --dry-run` prints the resolved plan
   without touching LXD.
 - **LXD wrapper and bootstrap** — all LXD access goes through one wrapper
-  module (pylxd quirks contained): socket autodetection (snap/deb), a
-  dedicated tool project bootstrapped with `features.images=false`,
-  `features.networks=false`, `features.profiles=true` and a default profile
-  (root disk on the resolved pool, eth0 on the host bridge), and an
-  empirical snapshot-capability probe (empty scratch instance → snapshot →
-  restore → delete) whose result is cached per (LXD version, pool) — with a
-  separate `|vm` variant for virtual-machine runs — and re-checked before
-  every run.
+  module, which contains the pylxd quirks. The wrapper autodetects the LXD
+  socket (snap or deb install) and bootstraps a dedicated tool project
+  with `features.images=false`, `features.networks=false`,
+  `features.profiles=true` and a default profile (root disk on the
+  resolved pool, eth0 on the host bridge). Snapshot capability is probed
+  empirically (empty scratch instance → snapshot → restore → delete). The
+  result is cached per (LXD version, pool) with a separate `|vm` variant
+  for virtual-machine runs, and the probe is re-checked before every run.
 - **Fixed 14-phase pipeline** — provision → `after_provision` hooks →
   preconditions (flavour seed, deb822 sources, packages) → baseline (apt
   update + unattended full-upgrade) → reboot emulation → `after_baseline`

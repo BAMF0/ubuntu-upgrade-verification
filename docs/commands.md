@@ -15,9 +15,19 @@ verb wins.
 | `--dir DIR` | Testing directory holding `upgrade-test.yaml` and `runs/` (default: current directory). |
 | `--manifest PATH` | Path to the manifest (default: `DIR/upgrade-test.yaml`). |
 | `--pool POOL` | LXD storage pool for the tool project (default: `$UPV_POOL`, then `config.toml`, then the host default — see [configuration.md](configuration.md#storage-pool-resolution)). |
-| `--quiet` | Suppress progress narration on stdout while keeping every command's **result** output and all errors (errors are on stderr regardless). `run` skips the live checklist, the `starting run` banner and the pre-summary lines but still writes `state.json`/`result.json` and still prints the final summary (the `no_upgrade` lines stay); `clean` prints nothing on success — the exit code carries the outcome — while `--dry-run`'s listing is the requested result and is never suppressed; `status`, `compare` and `restore` are unaffected (their printed output IS the result). |
+| `--quiet` | Suppress progress narration on stdout while keeping every command's **result** output and all errors (errors are on stderr regardless). The per-verb effects are listed below the table. |
 | `--verbose` | Add diagnostics on **stderr only** — stdout, including machine output such as `status --json`, never changes. `run` writes its resolved plan (the same block `run --dry-run` prints) before executing, and every verb logs one line: `run directory: <abs path>` for `status`/`restore`/`compare` and run-scoped `clean`, `testing directory: <abs path>` for `run` and the whole-project `clean --all`/`--force` (no run is resolved there). |
 | `--version` | Print `upgrade-verify <version>` and exit 0 (main parser only — not repeated on the verbs). |
+
+`--quiet` affects each verb as follows:
+
+- `run` skips the live checklist, the `starting run` banner and the
+  pre-summary lines, but it still writes `state.json`/`result.json` and
+  still prints the final summary (the `no_upgrade` lines stay).
+- `clean` prints nothing on success. The exit code carries the outcome. A
+  `--dry-run` listing is the requested result and is never suppressed.
+- `status`, `compare` and `restore` are unaffected, because their printed
+  output is the result.
 
 `--quiet` and `--verbose` are mutually exclusive; giving both is a usage error
 (exit 2).
@@ -238,10 +248,10 @@ resolved. `--json` prints the machine-readable form.
 upgrade-verify stop [--wait] [RUN]
 ```
 
-Requests that an in-flight run stops. The verb drops a `stop-requested`
-marker file into the run's directory — the only thing it touches: no LXD
-is contacted, so it is safe to use from a second terminal while `run` is
-executing, exactly like `status --watch`. The pipeline observes the
+Requests that an in-flight run stops. The verb creates a `stop-requested`
+marker file in the run's directory. No LXD is contacted, so it is safe
+to use from a second terminal while `run` is executing, like
+`status --watch`. The pipeline observes the
 marker at its checkpoints (the phase-loop head, the upgrade poll-tick
 head, the upgrade attempt-loop head *before* any retry snapshot
 restore, and the health-probe loop head) and the run ends cleanly with
