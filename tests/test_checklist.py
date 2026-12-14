@@ -151,6 +151,28 @@ class TestRender:
         assert "provision container (image: ubuntu:24.04)" in text
         assert "[ ]  1/1" in text
 
+    def test_verdict_reason_renders_as_a_reason_line(self):
+        """A run stopped out of band (the marker / Ctrl-C) shows WHY it
+        stopped — one indented ``reason:`` line under the verdict."""
+        reason = ("stop requested — the run ends before phase "
+                  "'hooks_after_provision'")
+        state = dict(FINISHED_STATE, verdict="stopped",
+                     verdict_reason=reason)
+        text = checklist.render(state)
+        lines = text.splitlines()
+        assert lines[lines.index("verdict: stopped") + 1] == \
+            f"  reason: {reason}"
+        # it is the LAST content line — nothing renders after it
+        assert text.rstrip("\n").endswith(f"  reason: {reason}")
+
+    def test_no_reason_line_without_a_verdict_reason(self):
+        text = checklist.render(FINISHED_STATE)
+        assert "verdict: aborted" in text
+        assert "reason:" not in text
+        # a falsy reason is equally silent
+        text = checklist.render(dict(FINISHED_STATE, verdict_reason=None))
+        assert "reason:" not in text
+
 
 # ---------------------------------------------------------------------------
 # Live printer (run streaming)
