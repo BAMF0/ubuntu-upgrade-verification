@@ -1047,7 +1047,7 @@ class TestStopVerb:
     @staticmethod
     def _run(testing_dir, name="noble-lts-2026-12-11T09-45-00", *,
              finished=False, pid):
-        """A fabricated run directory whose state carries the schema-2
+        """A fabricated run directory whose state carries the
         ``pid`` field (``finished_at``/verdict per ``finished``)."""
         from upgrade_verify import state as run_state
 
@@ -1055,7 +1055,7 @@ class TestStopVerb:
         run_dir.mkdir(parents=True)
         (run_dir / "logs").mkdir()
         state = {
-            "schema_version": 2,
+            "schema_version": run_state.STATE_SCHEMA_VERSION,
             "run_id": name,
             "pid": pid,
             "instance": "uv-stop01",
@@ -1382,9 +1382,9 @@ class TestRunVerb:
         assert pre["os_release"]["VERSION_CODENAME"] == "noble"
         assert post["os_release"]["VERSION_CODENAME"] == "resolute"
 
-        # result.json (proposal §5 schema; 2 since the stop increment)
+        # result.json (proposal §5 schema)
         result = json.loads((run_dir / "result.json").read_text())
-        assert result["schema_version"] == 2
+        assert result["schema_version"] == 1
         assert result["run_id"] == run_dir.name
         assert result["verdict"] == "pass"
         assert result["base"] == {"release": "24.04", "codename": "noble",
@@ -1694,7 +1694,7 @@ class TestRunVerb:
         # result.json reflects the finished stopped state (so the
         # finalization completed before the normal single write)
         result = json.loads((run_dir / "result.json").read_text())
-        assert result["schema_version"] == 2
+        assert result["schema_version"] == 1
         assert result["verdict"] == "stopped"
         assert result["errors"][0] == {
             "phase": "baseline",

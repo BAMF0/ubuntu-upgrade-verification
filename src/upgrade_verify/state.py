@@ -73,10 +73,10 @@ STOP_MARKER_NAME = "stop-requested"
 #: are invalid in LXD instance names and awkward in shell paths).
 RUN_STAMP_FORMAT = "%Y-%m-%dT%H-%M-%S"
 
-#: Version of the state.json schema written by this tool.
-#: 1 → 2 (inc. "stop"): the initial run state records ``pid`` (the
-#: running process's id — ``stop``'s stale-run liveness check).
-STATE_SCHEMA_VERSION = 2
+#: Version of the state.json schema written by this tool. Stays at 1
+#: while the tool is unreleased; the initial run state records ``pid``
+#: (the running process's id — ``stop``'s stale-run liveness check).
+STATE_SCHEMA_VERSION = 1
 
 #: A run directory name ends with this stamp (used to order runs).
 _STAMP_RE = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})$")
