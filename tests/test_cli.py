@@ -1365,11 +1365,13 @@ class TestRunVerb:
 
         captured = capsys.readouterr()
         out = captured.out
-        # the streamed checklist walked all fourteen phases
+        # the streamed checklist walked all fifteen phases
         assert "starting run noble-lts-" in out
-        assert "[✓] 12/14  health probe" in out
-        assert "[✓] 13/14  checks + assertions" in out
-        assert "[✓] 14/14  verdict (result.json + summary)" in out
+        assert "[✓]  8/15  pre-upgrade assertions (0 entries)" in out
+        assert "[✓]  9/15  upgrade (attempts: 1)" in out
+        assert "[✓] 13/15  health probe" in out
+        assert "[✓] 14/15  checks + assertions" in out
+        assert "[✓] 15/15  verdict (result.json + summary)" in out
         # the human-readable summary (run's default output)
         assert "== upgrade-verify summary — run noble-lts-" in out
         assert "verdict: pass" in out
@@ -1392,7 +1394,7 @@ class TestRunVerb:
         assert (run_dir / "states" / "pre.json").is_file()
         assert (run_dir / "states" / "post.json").is_file()
 
-        # coherent state: all fourteen phases done, verdict pass
+        # coherent state: all fifteen phases done, verdict pass
         state = json.loads((run_dir / "state.json").read_text())
         assert state["verdict"] == "pass"
         assert state["finished_at"]
@@ -1404,7 +1406,7 @@ class TestRunVerb:
         assert state["arch"] == "amd64"
         assert state["lxd_version"] == fake_lxd.SERVER_VERSION
         statuses = {p["id"]: p["status"] for p in state["phases"]}
-        assert len(statuses) == 14
+        assert len(statuses) == 15
         assert set(statuses.values()) == {"done"}
         # the checks phase recorded every check individually
         assert [c["id"] for c in state["checks"]] == [
@@ -1414,7 +1416,7 @@ class TestRunVerb:
         ]
         assert all(c["status"] == "pass" for c in state["checks"])
         assert [a["id"] for a in state["assertions"]] == \
-            ["essential_preserved"]
+            ["post_upgrade.essential_preserved"]
         # the collected pre/post states
         pre = json.loads((run_dir / "states" / "pre.json").read_text())
         post = json.loads((run_dir / "states" / "post.json").read_text())
@@ -1611,6 +1613,64 @@ class TestRunVerb:
                    if c["status"] == "fail"}
         assert failing == {"release_changed", "sources_rewritten"}
 
+    def test_run_failing_pre_upgrade_assertion_aborts_before_the_upgrade(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        """Spec E: a ``pre_upgrade`` assertion that cannot hold ends
+        the run with verdict ``fail`` BEFORE the upgrade — the upgrade
+        phase is skipped, no attempt runs, the container and the
+        snapshots are kept, and every pre-upgrade entry is reported."""
+        manifest_dir = tmp_path / "testing"
+        manifest_dir.mkdir()
+        write_manifest(manifest_dir, MINIMAL_MANIFEST_YAML + (
+            "assertions:\n"
+            "  pre_upgrade:\n"
+            "    packages_present: [bash, uv-never-installed]\n"
+        ))
+
+        tool = self._tool_client()
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                            fake_lxd.host_client())
+        assert cli.main(["run", "--dir", str(manifest_dir)]) == \
+            cli.EXIT_FAIL
+
+        captured = capsys.readouterr()
+        assert "verdict: fail" in captured.out
+        assert "assertions: 1 pass, 1 fail, 0 skipped" in captured.out
+        assert ("[✗] pre_upgrade.packages_present[1] — "
+                "'uv-never-installed' is NOT installed before the "
+                "upgrade") in captured.out
+
+        run_dir = sorted((manifest_dir / "runs").iterdir())[0]
+        state = json.loads((run_dir / "state.json").read_text())
+        assert state["verdict"] == "fail"
+        assert state["verdict_reason"].startswith(
+            "1 of 2 pre-upgrade assertion(s) failed:")
+        statuses = {p["id"]: p["status"] for p in state["phases"]}
+        assert statuses["pre_upgrade_assertions"] == "done"
+        assert statuses["upgrade"] == "skipped"
+        assert statuses["verdict"] == "skipped"
+        # both entries were evaluated and recorded (evaluate-all)
+        assert [a["id"] for a in state["pre_upgrade_assertions"]] == [
+            "pre_upgrade.packages_present[0]",
+            "pre_upgrade.packages_present[1]",
+        ]
+        # the upgrade never launched: no attempt logs, container kept
+        assert not (run_dir / "logs" / "attempt-1").exists()
+        assert state["instance"] in tool.instances_map
+        assert (run_dir / "states" / "pre.json").is_file()
+        # the snapshot the aborted run kept is restorable
+        assert state["snapshots"]["pre"]["name"] == "pre-upgrade"
+        # result.json: the run-level reason + the recorded entries
+        result = json.loads((run_dir / "result.json").read_text())
+        assert result["verdict"] == "fail"
+        assert result["errors"][0]["phase"] is None
+        assert result["errors"][0]["error"] == state["verdict_reason"]
+        assert [a["id"] for a in result["assertions"]] == [
+            "pre_upgrade.packages_present[0]",
+            "pre_upgrade.packages_present[1]",
+        ]
+
     def test_run_creates_a_unique_instance_per_invocation(
         self, tmp_path, capsys, monkeypatch
     ):
@@ -1716,7 +1776,7 @@ class TestRunVerb:
 
         out = capsys.readouterr().out
         # no live checklist, no banner, no lifecycle lines
-        assert "[✓] 12/14  health probe" not in out
+        assert "[✓] 13/15  health probe" not in out
         assert "[▶]" not in out
         assert "starting run" not in out
         assert "run dir:" not in out
@@ -1758,7 +1818,7 @@ class TestRunVerb:
         assert "no LXD resources were touched" not in captured.err
         # the default stdout output is all still there
         assert "starting run noble-lts-" in captured.out
-        assert "[✓] 12/14  health probe" in captured.out
+        assert "[✓] 13/15  health probe" in captured.out
         assert "verdict: pass" in captured.out
 
     def test_run_quiet_still_prints_the_no_upgrade_result(

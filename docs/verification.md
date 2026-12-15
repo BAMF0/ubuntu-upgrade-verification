@@ -1,10 +1,16 @@
 # Verification: checks, assertions and verdicts
 
-After the post-upgrade reboot emulation, the pipeline runs a health probe,
-collects the post-upgrade state, and evaluates the eight fixed checks plus
-the manifest's declarative assertions. A failing check or assertion does
-**not** fail a phase — the verdict phase combines the recorded results, so
-one run reports everything that was wrong, not just the first thing.
+The manifest's declarative assertions come in two checkpoints
+(`assertions.pre_upgrade` and `assertions.post_upgrade`). The pre-upgrade
+checkpoint runs right after the pre-upgrade snapshot and before the
+upgrade; the post-upgrade one runs after the post-upgrade reboot
+emulation, where the pipeline also evaluates the eight fixed checks. A
+failing check or post-upgrade assertion does **not** fail a phase — the
+verdict phase combines the recorded results, so one run reports
+everything that was wrong, not just the first thing. A failing
+pre-upgrade assertion is different: the run ends with verdict `fail`
+**before** the upgrade (see below), because there is no point upgrading a
+container that does not match its manifest.
 
 ## The health probe
 
@@ -52,22 +58,44 @@ with the phase that failed.
 
 ## Declarative assertions
 
-Each assertion is reported individually with a pass/fail/skipped status
-and a concrete detail:
+Each assertion is reported individually with a pass/fail/skipped status,
+a concrete detail and a checkpoint-prefixed id
+(`pre_upgrade.packages_present[0]`, `post_upgrade.commands[0]`):
 
 - **`packages_present` / `packages_absent`** (one entry per package) —
-  checked against the post-upgrade dpkg state; a held package counts as
-  installed.
-- **`essential_preserved`** — no `Essential: yes` and no explicitly
-  installed package was removed; opt out with `essential_preserved: false`
-  (recorded as `skipped`).
+  checked against the checkpoint's collected dpkg state (a held package
+  counts as installed).
+- **`essential_preserved`** (post-upgrade only) — no `Essential: yes` and
+  no explicitly installed package was removed; opt out with
+  `essential_preserved: false` (recorded as `skipped`). It does not apply
+  before the upgrade — nothing was removed yet — and is rejected inside
+  `pre_upgrade`.
 - **`services_active`** (one entry per service) — one live
-  `systemctl is-active` per service inside the upgraded instance.
+  `systemctl is-active` per service inside the instance.
 - **`commands`** (one entry per command) — one live `sh -c` per entry:
   `run` is required, `expect_rc` defaults to `0`, and
   `expect_stdout_contains` is optional. A command that cannot run at all
   fails its assertion, so the verdict stays meaningful even when the
   instance flakes mid-checks.
+
+### The pre-upgrade checkpoint
+
+`assertions.pre_upgrade` is evaluated after the baseline phase and
+before the upgrade: package lists are checked against the collected
+pre-upgrade state (`states/pre.json` — the state the pre-upgrade
+snapshot captured), services and commands run live. **All entries are
+evaluated first** (evaluate-all-then-abort), each recorded individually;
+if any failed, the run ends with verdict `fail` before the upgrade.
+The container, the snapshots and all artifacts are kept, so the state
+that failed the checkpoint can be inspected — `status` names the
+failing entries, and the summary, `result.json` and the
+[`report`](commands.md#report) verb list every one of them. An empty
+`pre_upgrade` block changes nothing about the run.
+
+A list inside `pre_upgrade` must be non-empty when present (omit the
+field to assert nothing) — the same rule as the `sources` effective-set
+fields. See
+[configuration.md](configuration.md#assertions) for the full schema.
 
 ### `expected_target`: warn vs strict
 
@@ -90,9 +118,10 @@ The verdict phase combines the recorded checks and assertions:
 
 - **`pass`** — every enabled check and every declarative assertion passed
   (`warn` and `skipped` entries are acceptable); exit code 0.
-- **`fail`** — a check or assertion failed, or a phase failed (error,
-  timeout, instance death); the summary names the failing entries; exit
-  code 1.
+- **`fail`** — a check or assertion failed, a pre-upgrade assertion
+  failed (the run ends before the upgrade, naming every failing entry),
+  or a phase failed (error, timeout, instance death); the summary names
+  the failing entries; exit code 1.
 - **`no_upgrade`** — the subject reported there is nothing to upgrade
   (the published/proposed `-c` preflight found no new release);
   environmental, not a failure; exit code 0.

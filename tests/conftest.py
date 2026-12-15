@@ -36,13 +36,18 @@ checks:
   enabled: all
 assertions:
   expected_target: resolute
-  packages_present: [ubuntu-desktop]
-  essential_preserved: true
-  services_active: [NetworkManager]
-  commands:
-    - run: "lsb_release -cs"
-      expect_rc: 0
-      expect_stdout_contains: resolute
+  strict: false
+  pre_upgrade:
+    packages_present: [ubuntu-desktop]
+    packages_absent: [cups]
+  post_upgrade:
+    packages_present: [ubuntu-desktop]
+    essential_preserved: true
+    services_active: [NetworkManager]
+    commands:
+      - run: "lsb_release -cs"
+        expect_rc: 0
+        expect_stdout_contains: resolute
 timeouts:
   baseline: 30m
   upgrade: 4h

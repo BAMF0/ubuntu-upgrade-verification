@@ -10,8 +10,10 @@ import pytest
 from upgrade_verify import checks, logparse
 from upgrade_verify.manifest import (
     AssertionsBlock,
+    AssertionSet,
     CommandAssertion,
     Manifest,
+    PostUpgradeAssertions,
     CHECK_IDS,
 )
 
@@ -350,32 +352,42 @@ class TestAggregatingChecks:
 
 
 class TestDeclarativeAssertions:
-    def _block(self, **kwargs) -> AssertionsBlock:
-        return AssertionsBlock(**kwargs)
+    """The two checkpoint evaluators: the post-upgrade one keeps the
+    existing semantics (ids now prefixed ``post_upgrade.``), the
+    pre-upgrade one (spec E) checks the same vocabulary against the
+    collected pre-upgrade state."""
 
-    def test_packages_present_and_absent(self):
+    def _post(self, **kwargs) -> PostUpgradeAssertions:
+        return PostUpgradeAssertions(**kwargs)
+
+    def _pre(self, **kwargs) -> AssertionSet:
+        return AssertionSet(**kwargs)
+
+    def test_post_upgrade_packages_present_and_absent(self):
         post = dict(POST, packages={
             "bash": {"status": "ii", "version": "1"},
             "sl": {"status": "ii", "version": "1"},
         })
-        results = checks.evaluate_assertions(
-            self._block(packages_present=["bash", "missing"],
-                        packages_absent=["sl", "cowsay"]),
+        results = checks.evaluate_post_upgrade_assertions(
+            self._post(packages_present=["bash", "missing"],
+                       packages_absent=["sl", "cowsay"]),
             pre=PRE, post=post, exec_fn=None)
         by_id = {entry.id: entry for entry in results}
-        assert by_id["packages_present[0]"].status == "pass"
-        assert by_id["packages_present[1]"].status == "fail"
-        assert "NOT installed" in by_id["packages_present[1]"].detail
-        assert by_id["packages_absent[0]"].status == "fail"
-        assert "still installed" in by_id["packages_absent[0]"].detail
-        assert by_id["packages_absent[1]"].status == "pass"
+        assert by_id["post_upgrade.packages_present[0]"].status == "pass"
+        assert by_id["post_upgrade.packages_present[1]"].status == "fail"
+        assert "NOT installed after the upgrade" \
+            in by_id["post_upgrade.packages_present[1]"].detail
+        assert by_id["post_upgrade.packages_absent[0]"].status == "fail"
+        assert "still installed after the upgrade" \
+            in by_id["post_upgrade.packages_absent[0]"].detail
+        assert by_id["post_upgrade.packages_absent[1]"].status == "pass"
 
     def test_held_packages_count_as_installed(self):
         post = dict(POST, packages={
             "sl": {"status": "hi", "version": "1"},  # hold ok installed
         })
-        results = checks.evaluate_assertions(
-            self._block(packages_present=["sl"]),
+        results = checks.evaluate_post_upgrade_assertions(
+            self._post(packages_present=["sl"]),
             pre=PRE, post=post, exec_fn=None)
         assert results[0].status == "pass"
 
@@ -385,10 +397,11 @@ class TestDeclarativeAssertions:
             "my-tool": {"status": "ii", "version": "1"},
         }, essential=["bash"], manual=["my-tool"])
         post = dict(POST, packages={})  # both removed
-        results = checks.evaluate_assertions(
-            self._block(essential_preserved=True),
+        results = checks.evaluate_post_upgrade_assertions(
+            self._post(essential_preserved=True),
             pre=pre, post=post, exec_fn=None)
         entry = results[0]
+        assert entry.id == "post_upgrade.essential_preserved"
         assert entry.status == "fail"
         assert "essential: bash" in entry.detail
         assert "explicitly-installed: my-tool" in entry.detail
@@ -400,45 +413,71 @@ class TestDeclarativeAssertions:
         post = dict(POST, packages={
             "bash": {"status": "ii", "version": "2"},  # upgraded, kept
         })
-        results = checks.evaluate_assertions(
-            self._block(essential_preserved=True),
+        results = checks.evaluate_post_upgrade_assertions(
+            self._post(essential_preserved=True),
             pre=pre, post=post, exec_fn=None)
         assert results[0].status == "pass"
 
     def test_essential_preserved_disabled_is_skipped(self):
-        results = checks.evaluate_assertions(
-            self._block(essential_preserved=False),
+        results = checks.evaluate_post_upgrade_assertions(
+            self._post(essential_preserved=False),
             pre=PRE, post=POST, exec_fn=None)
         assert results[0].status == "skipped"
         assert "disabled" in results[0].detail
+        assert "assertions.post_upgrade.essential_preserved" \
+            in results[0].detail
 
-    def test_services_active(self):
+    def test_post_upgrade_entry_order_is_unchanged(self):
+        # the recorded order matches the historical flat one:
+        # packages_present, packages_absent, essential_preserved,
+        # services_active, commands
+        exec_fn = fake_exec({
+            ("systemctl", "is-active", "ssh"):
+                SimpleNamespace(exit_code=0, stdout="active\n", stderr=""),
+            ("sh", "-c", "true"):
+                SimpleNamespace(exit_code=0, stdout="", stderr=""),
+        })
+        results = checks.evaluate_post_upgrade_assertions(
+            self._post(packages_present=["bash"], packages_absent=["sl"],
+                       services_active=["ssh"],
+                       commands=[CommandAssertion(run="true")]),
+            pre=PRE, post=POST, exec_fn=exec_fn)
+        assert [entry.id for entry in results] == [
+            "post_upgrade.packages_present[0]",
+            "post_upgrade.packages_absent[0]",
+            "post_upgrade.essential_preserved",
+            "post_upgrade.services_active[0]",
+            "post_upgrade.commands[0]",
+        ]
+
+    def test_post_upgrade_services_active(self):
         exec_fn = fake_exec({
             ("systemctl", "is-active", "ssh"):
                 SimpleNamespace(exit_code=0, stdout="active\n", stderr=""),
             ("systemctl", "is-active", "broken"):
                 SimpleNamespace(exit_code=3, stdout="inactive\n", stderr=""),
         })
-        results = checks.evaluate_assertions(
-            self._block(services_active=["ssh", "broken"]),
+        results = checks.evaluate_post_upgrade_assertions(
+            self._post(services_active=["ssh", "broken"]),
             pre=PRE, post=POST, exec_fn=exec_fn)
         by_id = {entry.id: entry for entry in results}
-        assert by_id["services_active[0]"].status == "pass"
-        assert by_id["services_active[1]"].status == "fail"
-        assert "exited 3" in by_id["services_active[1]"].detail
+        assert by_id["post_upgrade.services_active[0]"].status == "pass"
+        assert by_id["post_upgrade.services_active[1]"].status == "fail"
+        assert "exited 3" in by_id["post_upgrade.services_active[1]"].detail
 
     def test_services_active_exec_failure_fails_the_assertion(self):
         def boom(argv):
             raise RuntimeError("container gone")
 
-        results = checks.evaluate_assertions(
-            self._block(services_active=["ssh"]),
+        results = checks.evaluate_post_upgrade_assertions(
+            self._post(services_active=["ssh"]),
             pre=PRE, post=POST, exec_fn=boom)
         by_id = {entry.id: entry for entry in results}
-        assert by_id["services_active[0]"].status == "fail"
-        assert "container gone" in by_id["services_active[0]"].detail
+        assert by_id["post_upgrade.services_active[0]"].status == "fail"
+        assert "container gone" in \
+            by_id["post_upgrade.services_active[0]"].detail
 
-    def test_commands_rc_and_stdout_contains(self):
+    def test_post_upgrade_commands_rc_and_stdout_contains(self):
         exec_fn = fake_exec({
             ("sh", "-c", "lsb_release -cs"):
                 SimpleNamespace(exit_code=0, stdout="resolute\n", stderr=""),
@@ -447,22 +486,103 @@ class TestDeclarativeAssertions:
             ("sh", "-c", "echo nope"):
                 SimpleNamespace(exit_code=0, stdout="nope\n", stderr=""),
         })
-        block = self._block(commands=[
+        block = self._post(commands=[
             CommandAssertion(run="lsb_release -cs", expect_rc=0,
                              expect_stdout_contains="resolute"),
             CommandAssertion(run="false", expect_rc=0),
             CommandAssertion(run="echo nope", expect_rc=0,
                              expect_stdout_contains="resolute"),
         ])
-        results = checks.evaluate_assertions(
+        results = checks.evaluate_post_upgrade_assertions(
             block, pre=PRE, post=POST, exec_fn=exec_fn)
         by_id = {entry.id: entry for entry in results}
-        assert by_id["commands[0]"].status == "pass"
-        assert by_id["commands[1]"].status == "fail"
-        assert "exit code 1, expected 0" in by_id["commands[1]"].detail
-        assert by_id["commands[2]"].status == "fail"
+        assert by_id["post_upgrade.commands[0]"].status == "pass"
+        assert by_id["post_upgrade.commands[1]"].status == "fail"
+        assert "exit code 1, expected 0" \
+            in by_id["post_upgrade.commands[1]"].detail
+        assert by_id["post_upgrade.commands[2]"].status == "fail"
         assert "stdout does not contain 'resolute'" \
-            in by_id["commands[2]"].detail
+            in by_id["post_upgrade.commands[2]"].detail
+
+
+class TestPreUpgradeAssertions:
+    """``evaluate_pre_upgrade_assertions`` (spec E): the shared
+    vocabulary against the collected pre-upgrade state — packages from
+    the state file, services/commands live, every id prefixed
+    ``pre_upgrade.`` — with no ``essential_preserved`` entry (it is
+    post-upgrade-only)."""
+
+    def test_packages_checked_against_the_pre_state(self):
+        state = dict(PRE, packages={
+            "bash": {"status": "ii", "version": "1"},
+            "sl": {"status": "ii", "version": "1"},
+        })
+        results = checks.evaluate_pre_upgrade_assertions(
+            AssertionSet(packages_present=["bash", "missing"],
+                         packages_absent=["sl", "cowsay"]),
+            state=state, exec_fn=None)
+        by_id = {entry.id: entry for entry in results}
+        assert by_id["pre_upgrade.packages_present[0]"].status == "pass"
+        assert "'bash' is installed before the upgrade" \
+            in by_id["pre_upgrade.packages_present[0]"].detail
+        assert by_id["pre_upgrade.packages_present[1]"].status == "fail"
+        assert "'missing' is NOT installed before the upgrade" \
+            in by_id["pre_upgrade.packages_present[1]"].detail
+        assert by_id["pre_upgrade.packages_absent[0]"].status == "fail"
+        assert "'sl' is installed before the upgrade" \
+            in by_id["pre_upgrade.packages_absent[0]"].detail
+        assert by_id["pre_upgrade.packages_absent[1]"].status == "pass"
+        assert "'cowsay' is absent before the upgrade" \
+            in by_id["pre_upgrade.packages_absent[1]"].detail
+
+    def test_held_packages_count_as_installed(self):
+        state = dict(PRE, packages={
+            "sl": {"status": "hi", "version": "1"},  # hold ok installed
+        })
+        results = checks.evaluate_pre_upgrade_assertions(
+            AssertionSet(packages_present=["sl"]),
+            state=state, exec_fn=None)
+        assert results[0].status == "pass"
+
+    def test_services_active_and_commands_run_live(self):
+        exec_fn = fake_exec({
+            ("systemctl", "is-active", "ssh"):
+                SimpleNamespace(exit_code=0, stdout="active\n", stderr=""),
+            ("systemctl", "is-active", "broken"):
+                SimpleNamespace(exit_code=3, stdout="inactive\n", stderr=""),
+            ("sh", "-c", "test -f /etc/foo"):
+                SimpleNamespace(exit_code=0, stdout="", stderr=""),
+            ("sh", "-c", "false"):
+                SimpleNamespace(exit_code=1, stdout="", stderr=""),
+        })
+        results = checks.evaluate_pre_upgrade_assertions(
+            AssertionSet(services_active=["ssh", "broken"],
+                         commands=[CommandAssertion(run="test -f /etc/foo"),
+                                   CommandAssertion(run="false")]),
+            state=PRE, exec_fn=exec_fn)
+        by_id = {entry.id: entry for entry in results}
+        assert by_id["pre_upgrade.services_active[0]"].status == "pass"
+        assert by_id["pre_upgrade.services_active[1]"].status == "fail"
+        assert by_id["pre_upgrade.commands[0]"].status == "pass"
+        assert by_id["pre_upgrade.commands[1]"].status == "fail"
+        assert "exit code 1, expected 0" \
+            in by_id["pre_upgrade.commands[1]"].detail
+
+    def test_live_command_failure_fails_its_assertion(self):
+        def boom(argv):
+            raise RuntimeError("container gone")
+
+        results = checks.evaluate_pre_upgrade_assertions(
+            AssertionSet(commands=[CommandAssertion(run="true")]),
+            state=PRE, exec_fn=boom)
+        assert results[0].id == "pre_upgrade.commands[0]"
+        assert results[0].status == "fail"
+        assert "could not run 'true'" in results[0].detail
+
+    def test_empty_block_yields_no_entries(self):
+        results = checks.evaluate_pre_upgrade_assertions(
+            AssertionSet(), state=PRE, exec_fn=None)
+        assert results == []
 
 
 # ---------------------------------------------------------------------------
@@ -492,7 +612,8 @@ class TestRunChecksDriver:
         assert [entry.id for entry in checks_list] == list(CHECK_IDS)
         assert all(entry.status == "pass" for entry in checks_list)
         # only the default essential_preserved assertion is configured
-        assert [entry.id for entry in assertions] == ["essential_preserved"]
+        assert [entry.id for entry in assertions] == \
+            ["post_upgrade.essential_preserved"]
         assert assertions[0].status == "pass"
 
     def test_disabled_checks_are_skipped_not_omitted(self):

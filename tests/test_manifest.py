@@ -60,10 +60,16 @@ class TestLoadValid:
         assert m.hooks.after_upgrade == ["echo upgraded"]
         assert m.checks.enabled == "all"
         assert m.assertions.expected_target == "resolute"
-        assert m.assertions.packages_present == ["ubuntu-desktop"]
-        assert m.assertions.essential_preserved is True
-        assert m.assertions.services_active == ["NetworkManager"]
-        assert m.assertions.commands == [
+        assert m.assertions.strict is False
+        assert m.assertions.pre_upgrade == mf.AssertionSet(
+            packages_present=["ubuntu-desktop"],
+            packages_absent=["cups"],
+        )
+        assert m.assertions.post_upgrade.packages_present == \
+            ["ubuntu-desktop"]
+        assert m.assertions.post_upgrade.essential_preserved is True
+        assert m.assertions.post_upgrade.services_active == ["NetworkManager"]
+        assert m.assertions.post_upgrade.commands == [
             mf.CommandAssertion(
                 run="lsb_release -cs", expect_rc=0,
                 expect_stdout_contains="resolute",
@@ -669,41 +675,54 @@ class TestAssertionsShape:
 
     def test_command_requires_run(self, tmp_path):
         errors = load_invalid(
-            tmp_path, self.BASE + "assertions:\n  commands:\n    - expect_rc: 0\n"
+            tmp_path, self.BASE
+            + "assertions:\n  post_upgrade:\n    commands:\n"
+              "    - expect_rc: 0\n"
         )
-        assert messages(errors) == ["assertions.commands[0].run: required"]
+        assert messages(errors) == [
+            "assertions.post_upgrade.commands[0].run: required"
+        ]
 
     def test_command_unknown_key(self, tmp_path):
         errors = load_invalid(
             tmp_path,
-            self.BASE + "assertions:\n  commands:\n    - run: ls\n      bogus: 1\n",
+            self.BASE + "assertions:\n  post_upgrade:\n    commands:\n"
+                        "    - run: ls\n      bogus: 1\n",
         )
         assert messages(errors) == [
-            "assertions.commands[0].bogus: unknown field (valid fields: "
-            "expect_rc, expect_stdout_contains, run)"
+            "assertions.post_upgrade.commands[0].bogus: unknown field "
+            "(valid fields: expect_rc, expect_stdout_contains, run)"
         ]
 
     def test_command_expect_rc_must_be_int(self, tmp_path):
         errors = load_invalid(
             tmp_path,
-            self.BASE + 'assertions:\n  commands:\n    - run: ls\n      expect_rc: "0"\n',
+            self.BASE + 'assertions:\n  post_upgrade:\n    commands:\n'
+                        '    - run: ls\n      expect_rc: "0"\n',
         )
         assert messages(errors) == [
-            'assertions.commands[0].expect_rc: must be an integer, got str'
+            'assertions.post_upgrade.commands[0].expect_rc: must be an '
+            'integer, got str'
         ]
 
     def test_command_defaults(self, tmp_path):
         loaded = load_text(
-            tmp_path, self.BASE + "assertions:\n  commands:\n    - run: ls\n"
+            tmp_path, self.BASE
+            + "assertions:\n  post_upgrade:\n    commands:\n    - run: ls\n"
         )
-        assert loaded.manifest.assertions.commands == [mf.CommandAssertion(run="ls")]
+        assert loaded.manifest.assertions.post_upgrade.commands == [
+            mf.CommandAssertion(run="ls")
+        ]
 
     def test_essential_preserved_must_be_bool(self, tmp_path):
         errors = load_invalid(
-            tmp_path, self.BASE + "assertions:\n  essential_preserved: yes please\n"
+            tmp_path, self.BASE
+            + "assertions:\n  post_upgrade:\n"
+              "    essential_preserved: yes please\n"
         )
         assert messages(errors) == [
-            "assertions.essential_preserved: must be a boolean, got str"
+            "assertions.post_upgrade.essential_preserved: must be a "
+            "boolean, got str"
         ]
 
     def test_expected_target_must_be_string(self, tmp_path):
@@ -724,6 +743,152 @@ class TestAssertionsShape:
         )
         assert messages(errors) == [
             "assertions.strict: must be a boolean, got str"
+        ]
+
+
+class TestPreUpgradeAssertionsShape:
+    """``assertions.pre_upgrade`` (spec E): the shared vocabulary, the
+    post-upgrade-only/misplaced keys rejected with hints, and the
+    empty-list rule (mirrors the sources effective-set fields)."""
+
+    BASE = 'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n  upgrader: published\n'
+
+    def test_loads_every_entry(self, tmp_path):
+        loaded = load_text(
+            tmp_path, self.BASE
+            + "assertions:\n  pre_upgrade:\n"
+              "    packages_present: [foo, bar]\n"
+              "    packages_absent: [baz]\n"
+              "    services_active: [sshd]\n"
+              "    commands:\n    - run: \"test -f /etc/foo\"\n"
+        )
+        pre = loaded.manifest.assertions.pre_upgrade
+        assert pre == mf.AssertionSet(
+            packages_present=["foo", "bar"],
+            packages_absent=["baz"],
+            services_active=["sshd"],
+            commands=[mf.CommandAssertion(run="test -f /etc/foo")],
+        )
+
+    def test_empty_block_and_absent_block_are_defaults(self, tmp_path):
+        for extra in ("assertions:\n  pre_upgrade: {}\n",
+                      "assertions:\n  pre_upgrade:\n",
+                      "assertions:\n  post_upgrade: {}\n"):
+            loaded = load_text(tmp_path, self.BASE + extra)
+            assert loaded.manifest.assertions.pre_upgrade == mf.AssertionSet()
+
+    @pytest.mark.parametrize(
+        "field", ["packages_present", "packages_absent", "services_active",
+                  "commands"],
+    )
+    def test_empty_list_is_rejected(self, tmp_path, field):
+        errors = load_invalid(
+            tmp_path, self.BASE
+            + f"assertions:\n  pre_upgrade:\n    {field}: []\n",
+        )
+        assert messages(errors) == [
+            f"assertions.pre_upgrade.{field}: must not be empty — an empty "
+            "list would assert nothing (omit the field when there is "
+            "nothing to assert)"
+        ]
+
+    def test_unknown_key_is_rejected_path_precisely(self, tmp_path):
+        errors = load_invalid(
+            tmp_path, self.BASE
+            + "assertions:\n  pre_upgrade:\n    bogus: 1\n",
+        )
+        assert messages(errors) == [
+            "assertions.pre_upgrade.bogus: unknown field (valid fields: "
+            "commands, packages_absent, packages_present, services_active)"
+        ]
+
+    @pytest.mark.parametrize(
+        "key, hint",
+        [
+            ("expected_target",
+             "unknown field — 'expected_target' is top-level in assertions "
+             "(it configures the post-upgrade release_changed check)"),
+            ("strict",
+             "unknown field — 'strict' is top-level in assertions (it "
+             "configures the post-upgrade release_changed check)"),
+            ("essential_preserved",
+             "unknown field — 'essential_preserved' belongs to "
+             "assertions.post_upgrade (it verifies what the upgrade "
+             "removed)"),
+        ],
+    )
+    def test_misplaced_keys_get_their_hints(self, tmp_path, key, hint):
+        errors = load_invalid(
+            tmp_path, self.BASE
+            + f"assertions:\n  pre_upgrade:\n    {key}: resolute\n",
+        )
+        assert messages(errors) == [f"assertions.pre_upgrade.{key}: {hint}"]
+
+    def test_must_be_a_mapping(self, tmp_path):
+        errors = load_invalid(
+            tmp_path, self.BASE + "assertions:\n  pre_upgrade: nope\n",
+        )
+        assert messages(errors) == [
+            "assertions.pre_upgrade: must be a mapping, got str"
+        ]
+
+    def test_post_upgrade_must_be_a_mapping(self, tmp_path):
+        errors = load_invalid(
+            tmp_path, self.BASE + "assertions:\n  post_upgrade: nope\n",
+        )
+        assert messages(errors) == [
+            "assertions.post_upgrade: must be a mapping, got str"
+        ]
+
+    @pytest.mark.parametrize(
+        "key, hint",
+        [
+            ("expected_target",
+             "unknown field — 'expected_target' is top-level in assertions "
+             "(it configures the post-upgrade release_changed check)"),
+            ("strict",
+             "unknown field — 'strict' is top-level in assertions (it "
+             "configures the post-upgrade release_changed check)"),
+        ],
+    )
+    def test_post_upgrade_top_level_keys_get_their_hints(
+        self, tmp_path, key, hint,
+    ):
+        errors = load_invalid(
+            tmp_path, self.BASE
+            + f"assertions:\n  post_upgrade:\n    {key}: resolute\n",
+        )
+        assert messages(errors) == [f"assertions.post_upgrade.{key}: {hint}"]
+
+    def test_post_upgrade_empty_lists_stay_valid(self, tmp_path):
+        # the post-upgrade entries keep their historical semantics: an
+        # empty list asserts nothing (only pre_upgrade rejects empties)
+        loaded = load_text(
+            tmp_path, self.BASE
+            + "assertions:\n  post_upgrade:\n"
+              "    packages_present: []\n"
+              "    packages_absent: []\n"
+              "    services_active: []\n"
+              "    commands: []\n",
+        )
+        assert loaded.manifest.assertions.post_upgrade == \
+            mf.PostUpgradeAssertions()
+
+    @pytest.mark.parametrize(
+        "key",
+        ["packages_present", "packages_absent", "essential_preserved",
+         "services_active", "commands"],
+    )
+    def test_flat_entry_at_the_assertions_level_gets_the_moved_hint(
+        self, tmp_path, key,
+    ):
+        errors = load_invalid(
+            tmp_path, self.BASE + f"assertions:\n  {key}: []\n",
+        )
+        assert messages(errors) == [
+            f"assertions.{key}: unknown field — the declarative assertion "
+            "entries moved into the 'pre_upgrade' and 'post_upgrade' "
+            "sub-blocks (expected_target and strict stay top-level)"
         ]
 
 
@@ -1097,13 +1262,15 @@ class TestPlanResolution:
     def test_phases_are_the_fixed_pipeline(self, tmp_path):
         loaded = load_text(tmp_path, VALID_MANIFEST_YAML)
         phases = mf.resolve_plan(loaded).phases
-        assert len(phases) == 14
+        assert len(phases) == 15
         assert phases[0] == "provision container (image: ubuntu:24.04)"
         assert phases[1] == "after_provision hooks (1 command)"
         assert "snapshot pre-upgrade" in phases
         assert phases.index("snapshot pre-upgrade") < phases.index(
-            "upgrade (attempts: 2)"
+            "pre-upgrade assertions (2 entries)"
         )
+        assert phases.index("pre-upgrade assertions (2 entries)") < \
+            phases.index("upgrade (attempts: 2)")
         assert phases.index("upgrade (attempts: 2)") < phases.index(
             "snapshot post-upgrade"
         )
@@ -1137,7 +1304,13 @@ class TestFormatPlan:
         assert "hooks:         after_provision=1  after_baseline=0  after_upgrade=1" in text
         assert "checks:        all" in text
         assert "expected_target:      resolute" in text
-        assert "commands:             1" in text
+        # the two checkpoint sub-blocks render nested under assertions
+        assert "  pre_upgrade:" in text
+        assert "    packages_present:     [ubuntu-desktop]" in text
+        assert "    packages_absent:      [cups]" in text
+        assert "  post_upgrade:" in text
+        assert "    essential_preserved:  true" in text
+        assert "    commands:             1" in text
         assert "timeouts:      baseline=30m  upgrade=4h  hook=10m  probe=5m" in text
         assert "planned phases:" in text
         assert "  1. provision container (image: ubuntu:24.04)" in text

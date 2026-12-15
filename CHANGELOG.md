@@ -76,6 +76,17 @@ with [SemVer](https://semver.org/spec/v2.0.0.html).
   section with the recorded CLI invocation and the archived manifest.
   Read-only, deterministic, any verdict; `--output FILE` writes to a
   file instead of stdout.
+- **Changed** — declarative assertions come in two checkpoints,
+  `assertions.pre_upgrade` and `assertions.post_upgrade`; the previous
+  flat post-upgrade fields moved into `post_upgrade` (old names are
+  rejected with hints). A new `pre_upgrade_assertions` phase — after
+  the pre-upgrade snapshot, before the upgrade — evaluates the
+  pre-upgrade set: every entry is evaluated and recorded individually,
+  and if any failed the run ends with verdict `fail` before the
+  upgrade, with the container, the snapshots and all artifacts kept for
+  inspection — a mis-provisioned container fails fast instead of
+  wasting the upgrade. Lists inside `pre_upgrade` must be non-empty
+  when present — omit the field to assert nothing.
 
 ## 1.0.0 — 2026-12-11
 

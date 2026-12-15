@@ -47,14 +47,21 @@ checks:
 assertions:
   expected_target: resolute        # warn on mismatch (fail with strict: true)
   strict: false
-  packages_present: [ubuntu-desktop]
-  packages_absent: []
-  essential_preserved: true        # default; false skips the check
-  services_active: [NetworkManager]
-  commands:
-    - run: "lsb_release -cs"
-      expect_rc: 0
-      expect_stdout_contains: resolute
+  pre_upgrade:                     # evaluated after the baseline, before the upgrade
+    packages_present: [ubuntu-desktop]
+    packages_absent: [cups]
+    services_active: [NetworkManager]
+    commands:
+      - run: "test -f /etc/foo"
+  post_upgrade:                    # the post-upgrade assertions
+    packages_present: [ubuntu-desktop]
+    packages_absent: []
+    essential_preserved: true      # default; false skips the check
+    services_active: [NetworkManager]
+    commands:
+      - run: "lsb_release -cs"
+        expect_rc: 0
+        expect_stdout_contains: resolute
 timeouts:
   baseline: 30m                    # duration strings: 90s, 30m, 4h, 1h30m
   upgrade: 4h                       # PER ATTEMPT (worst case: (1+retries)×)
@@ -236,17 +243,57 @@ as `skipped`.
 
 ### `assertions`
 
-Declarative, each reported individually:
+Declarative, each reported individually with a `<checkpoint>.`-prefixed
+id (`pre_upgrade.packages_present[0]`, `post_upgrade.essential_preserved`).
+The block holds two checkpoint sub-blocks plus the two top-level fields
+that configure the post-upgrade `release_changed` check:
 
 | Field | Default | Meaning |
 |---|---|---|
 | `expected_target` | none | Resulting codename to expect; warns on mismatch unless `strict` enforces it (see [verification.md](verification.md#expected_target-warn-vs-strict)). |
 | `strict` | `false` | Make an `expected_target` mismatch fail the run. |
+| `pre_upgrade` | `{}` | The pre-upgrade checkpoint (see below). |
+| `post_upgrade` | `{}` | The post-upgrade checkpoint (see below). |
+
+**`assertions.pre_upgrade`** is evaluated after the baseline phase and
+before the upgrade, so a mis-provisioned container fails fast: package
+lists are checked against the collected pre-upgrade state
+(`states/pre.json` — what the pre-upgrade snapshot captured), services
+and commands run live in the instance. Every entry is evaluated first
+(evaluate-all-then-abort); if any failed, the run ends with verdict
+`fail` **before** the upgrade while the container, the snapshots and
+all artifacts are kept. A block with no entries is a no-op.
+
+| Field | Meaning |
+|---|---|
+| `packages_present` | Packages that must be installed before the upgrade (a held package counts as installed). |
+| `packages_absent` | Packages that must not be installed before the upgrade. |
+| `services_active` | One live `systemctl is-active` per service. |
+| `commands` | One live `sh -c` per entry: `run` (required), `expect_rc` (default `0`), `expect_stdout_contains` (optional). |
+
+Every list inside `pre_upgrade` must be non-empty when present: an
+empty list would assert nothing — omit the field instead (the same
+rule as `sources.pockets`/`sources.components`). The fields that
+configure other checks do not apply at this checkpoint — nothing was
+removed yet (`essential_preserved`), and the top-level
+`expected_target`/`strict` configure the post-upgrade
+`release_changed` check — so all three are rejected inside
+`pre_upgrade` with a path-precise error.
+
+**`assertions.post_upgrade`** holds the post-upgrade assertions (their
+behavior is unchanged from the previous flat form; see
+[verification.md](verification.md#declarative-assertions)):
+
+| Field | Default | Meaning |
+|---|---|---|
 | `packages_present` | `[]` | Packages that must be installed after the upgrade (a held package counts as installed). |
 | `packages_absent` | `[]` | Packages that must not be installed after the upgrade. |
 | `essential_preserved` | `true` | No `Essential: yes` and no explicitly-installed package may be removed; `false` skips the check. |
 | `services_active` | `[]` | One live `systemctl is-active` per service. |
 | `commands` | `[]` | One live `sh -c` per entry: `run` (required), `expect_rc` (default `0`), `expect_stdout_contains` (optional). |
+
+Empty post-upgrade lists stay valid: they assert nothing, exactly like
+an omitted field.
 
 ### `timeouts`
 
@@ -273,10 +320,14 @@ logs, then re-runs the subject.
 ## Validation rules (all enforced before any LXD call)
 
 Unknown keys anywhere are rejected with the valid field list (with dedicated
-hints for `frontend`, any pool/storage field, and the removed `sources`
-toggles/`replace`); the `kind`/`upgrader` matrix above; `local` iff
+hints for `frontend`, any pool/storage field, the removed `sources`
+toggles/`replace`, and the assertion entries that moved into the
+`pre_upgrade`/`post_upgrade` sub-blocks); the `kind`/`upgrader` matrix
+above; `local` iff
 `upgrader: local`; `sources.pockets` / `sources.components`, when present,
-must be non-empty, duplicate-free lists of known values; `flavor` must be
+must be non-empty, duplicate-free lists of known values; the lists inside
+`assertions.pre_upgrade` must likewise be non-empty when present (see
+[above](#assertions)); `flavor` must be
 a path-safe id (see above); hook phases must be known; `checks.enabled`
 must be `all` or a list of known, non-empty
 ids; durations must parse; `retries` must be a non-negative integer; the

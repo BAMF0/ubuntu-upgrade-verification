@@ -34,6 +34,15 @@ renders, kept alongside this list so the two cannot drift):
 7. ``assertions_pass`` — every declarative assertion passed;
 8. ``flavor_seed_preserved`` — the flavour's seed metapackage is still
    installed (implicit whenever ``flavor`` is set).
+
+The manifest's ``assertions`` block holds two checkpoint sub-blocks
+(spec E): ``pre_upgrade`` (evaluated after the baseline phase, before
+the upgrade — the pipeline records its entries and ends the run with
+verdict ``fail`` when any failed) and ``post_upgrade`` (evaluated by
+the checks phase, feeding ``assertions_pass``). Every entry is
+reported individually with its checkpoint-prefixed id
+(``pre_upgrade.packages_present[0]``,
+``post_upgrade.essential_preserved``, …).
 """
 
 from __future__ import annotations
@@ -43,7 +52,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import compare, logparse
-from .manifest import AssertionsBlock, Manifest, CHECK_IDS
+from .manifest import (
+    AssertionSet,
+    Manifest,
+    PostUpgradeAssertions,
+    CHECK_IDS,
+)
 
 #: Check/assertion statuses (result.json records these verbatim).
 STATUS_PASS = "pass"
@@ -370,91 +384,95 @@ def check_flavor_seed(
 # Declarative assertions (each reported individually)
 # ---------------------------------------------------------------------------
 
+#: When a checkpoint's package assertions were evaluated, by checkpoint
+#: id (the recorded detail names it; the post-upgrade wording is the
+#: historical one).
+_CHECKPOINT_WORDS: dict[str, str] = {
+    "pre_upgrade": "before the upgrade",
+    "post_upgrade": "after the upgrade",
+}
 
-def evaluate_assertions(
-    assertions: AssertionsBlock,
-    *,
-    pre: dict[str, Any],
-    post: dict[str, Any],
-    exec_fn: ExecFn,
+
+def _assert_packages_present(
+    block: AssertionSet, *, checkpoint: str, installed: dict[str, str]
 ) -> list[AssertionResult]:
-    """Evaluate the manifest's declarative assertions.
-
-    ``packages_present``/``packages_absent`` (one entry per package),
-    ``essential_preserved`` (no ``Essential: yes`` and no
-    explicitly-installed package removed), ``services_active`` (one live
-    ``systemctl is-active`` per service) and ``commands`` (one live
-    ``sh -c`` per command, exit code + optional stdout-contains). A live
-    command that cannot run at all fails its assertion (the verdict
-    stays meaningful even when the container flakes mid-checks).
-    """
-    results: list[AssertionResult] = []
-    pre_installed = compare.installed_packages(pre)
-    post_installed = compare.installed_packages(post)
-
-    def add(entry_id: str, ok: bool, detail: str,
-            skipped: bool = False) -> None:
-        status = STATUS_SKIPPED if skipped else (
-            STATUS_PASS if ok else STATUS_FAIL)
-        results.append(AssertionResult(entry_id, status, detail))
-
-    for index, name in enumerate(assertions.packages_present):
-        ok = name in post_installed
-        add(f"packages_present[{index}]", ok,
+    """One entry per package that must be installed at the checkpoint."""
+    results = []
+    word = _CHECKPOINT_WORDS[checkpoint]
+    for index, name in enumerate(block.packages_present):
+        ok = name in installed
+        results.append(AssertionResult(
+            f"{checkpoint}.packages_present[{index}]",
+            STATUS_PASS if ok else STATUS_FAIL,
             f"'{name}' is {'installed' if ok else 'NOT installed'} "
-            "after the upgrade")
-    for index, name in enumerate(assertions.packages_absent):
-        ok = name not in post_installed
-        add(f"packages_absent[{index}]", ok,
-            f"'{name}' is {'absent' if ok else 'still installed'} "
-            "after the upgrade")
+            f"{word}",
+        ))
+    return results
 
-    if not assertions.essential_preserved:
-        add("essential_preserved", True,
-            "disabled in the manifest (assertions.essential_preserved: "
-            "false)", skipped=True)
-    else:
-        removed_essential = sorted(
-            name for name in (pre.get("essential") or [])
-            if name in pre_installed and name not in post_installed
-        )
-        removed_manual = sorted(
-            name for name in (pre.get("manual") or [])
-            if name in pre_installed and name not in post_installed
-        )
-        if removed_essential or removed_manual:
-            parts = []
-            if removed_essential:
-                parts.append("essential: " + ", ".join(removed_essential))
-            if removed_manual:
-                parts.append("explicitly-installed: "
-                             + ", ".join(removed_manual))
-            add("essential_preserved", False,
-                "the upgrade removed packages it should have preserved ("
-                + "; ".join(parts) + ")")
+
+def _assert_packages_absent(
+    block: AssertionSet, *, checkpoint: str, installed: dict[str, str]
+) -> list[AssertionResult]:
+    """One entry per package that must not be installed at the
+    checkpoint."""
+    results = []
+    word = _CHECKPOINT_WORDS[checkpoint]
+    for index, name in enumerate(block.packages_absent):
+        ok = name not in installed
+        if ok:
+            state_word = "absent"
+        elif checkpoint == "post_upgrade":
+            state_word = "still installed"  # the historical wording
         else:
-            add("essential_preserved", True,
-                "no essential or explicitly-installed packages were "
-                "removed by the upgrade")
+            state_word = "installed"
+        results.append(AssertionResult(
+            f"{checkpoint}.packages_absent[{index}]",
+            STATUS_PASS if ok else STATUS_FAIL,
+            f"'{name}' is {state_word} {word}",
+        ))
+    return results
 
-    for index, service in enumerate(assertions.services_active):
+
+def _assert_services_active(
+    block: AssertionSet, *, checkpoint: str, exec_fn: ExecFn
+) -> list[AssertionResult]:
+    """One live ``systemctl is-active`` per service."""
+    results = []
+    for index, service in enumerate(block.services_active):
         try:
             result = exec_fn(["systemctl", "is-active", service])
             active = result.exit_code == 0 and result.stdout.strip() == "active"
-            add(f"services_active[{index}]", active,
+            results.append(AssertionResult(
+                f"{checkpoint}.services_active[{index}]",
+                STATUS_PASS if active else STATUS_FAIL,
                 f"service '{service}': systemctl is-active exited "
-                f"{result.exit_code} ({result.stdout.strip() or 'no output'})")
+                f"{result.exit_code} "
+                f"({result.stdout.strip() or 'no output'})",
+            ))
         except Exception as exc:
-            add(f"services_active[{index}]", False,
+            results.append(AssertionResult(
+                f"{checkpoint}.services_active[{index}]", STATUS_FAIL,
                 f"service '{service}': could not run systemctl "
-                f"is-active ({exc})")
+                f"is-active ({exc})",
+            ))
+    return results
 
-    for index, command in enumerate(assertions.commands):
+
+def _assert_commands(
+    block: AssertionSet, *, checkpoint: str, exec_fn: ExecFn
+) -> list[AssertionResult]:
+    """One live ``sh -c`` per command: exit code plus the optional
+    stdout-contains. A command that cannot run at all fails its
+    assertion (the verdict stays meaningful even when the container
+    flakes mid-checks)."""
+    results = []
+    for index, command in enumerate(block.commands):
         try:
             result = exec_fn(["sh", "-c", command.run])
         except Exception as exc:
-            add(f"commands[{index}]", False,
-                f"could not run {command.run!r} ({exc})")
+            results.append(AssertionResult(
+                f"{checkpoint}.commands[{index}]", STATUS_FAIL,
+                f"could not run {command.run!r} ({exc})"))
             continue
         problems = []
         if result.exit_code != command.expect_rc:
@@ -466,10 +484,112 @@ def evaluate_assertions(
                 f"stdout does not contain "
                 f"{command.expect_stdout_contains!r} "
                 f"(got: {result.stdout.strip()[:120] or '(no output)'!r})")
-        add(f"commands[{index}]", not problems,
+        results.append(AssertionResult(
+            f"{checkpoint}.commands[{index}]",
+            STATUS_PASS if not problems else STATUS_FAIL,
             f"{command.run!r}: " + ("as expected" if not problems
-                                    else "; ".join(problems)))
+                                    else "; ".join(problems)),
+        ))
+    return results
 
+
+def _essential_preserved_assertion(
+    *, pre: dict[str, Any], post: dict[str, Any]
+) -> AssertionResult:
+    """The post-upgrade removal check: no ``Essential: yes`` and no
+    explicitly-installed package may be removed."""
+    pre_installed = compare.installed_packages(pre)
+    post_installed = compare.installed_packages(post)
+    removed_essential = sorted(
+        name for name in (pre.get("essential") or [])
+        if name in pre_installed and name not in post_installed
+    )
+    removed_manual = sorted(
+        name for name in (pre.get("manual") or [])
+        if name in pre_installed and name not in post_installed
+    )
+    if removed_essential or removed_manual:
+        parts = []
+        if removed_essential:
+            parts.append("essential: " + ", ".join(removed_essential))
+        if removed_manual:
+            parts.append("explicitly-installed: " + ", ".join(removed_manual))
+        return AssertionResult(
+            "post_upgrade.essential_preserved", STATUS_FAIL,
+            "the upgrade removed packages it should have preserved ("
+            + "; ".join(parts) + ")",
+        )
+    return AssertionResult(
+        "post_upgrade.essential_preserved", STATUS_PASS,
+        "no essential or explicitly-installed packages were removed by "
+        "the upgrade",
+    )
+
+
+def evaluate_pre_upgrade_assertions(
+    block: AssertionSet,
+    *,
+    state: dict[str, Any],
+    exec_fn: ExecFn,
+) -> list[AssertionResult]:
+    """Evaluate the ``assertions.pre_upgrade`` sub-block (spec E).
+
+    ``packages_present``/``packages_absent`` are checked against the
+    collected pre-upgrade state (the state the pre-upgrade snapshot
+    captured); ``services_active``/``commands`` run live in the
+    container. Every entry is reported individually with its
+    ``pre_upgrade.``-prefixed id — the caller decides what a failure
+    means (the pipeline evaluates all entries, then ends the run with
+    verdict ``fail`` before the upgrade).
+    """
+    installed = compare.installed_packages(state)
+    return [
+        *_assert_packages_present(block, checkpoint="pre_upgrade",
+                                  installed=installed),
+        *_assert_packages_absent(block, checkpoint="pre_upgrade",
+                                 installed=installed),
+        *_assert_services_active(block, checkpoint="pre_upgrade",
+                                 exec_fn=exec_fn),
+        *_assert_commands(block, checkpoint="pre_upgrade",
+                          exec_fn=exec_fn),
+    ]
+
+
+def evaluate_post_upgrade_assertions(
+    block: PostUpgradeAssertions,
+    *,
+    pre: dict[str, Any],
+    post: dict[str, Any],
+    exec_fn: ExecFn,
+) -> list[AssertionResult]:
+    """Evaluate the ``assertions.post_upgrade`` sub-block — the
+    existing declarative entries, unchanged, now with
+    ``post_upgrade.``-prefixed ids.
+
+    ``packages_present``/``packages_absent`` are checked against the
+    collected post-upgrade state, ``essential_preserved`` compares the
+    pre/post states (no essential or explicitly-installed package
+    removed; a ``False`` block skips the check), and
+    ``services_active``/``commands`` run live in the container.
+    """
+    installed = compare.installed_packages(post)
+    results = [
+        *_assert_packages_present(block, checkpoint="post_upgrade",
+                                  installed=installed),
+        *_assert_packages_absent(block, checkpoint="post_upgrade",
+                                 installed=installed),
+    ]
+    if not block.essential_preserved:
+        results.append(AssertionResult(
+            "post_upgrade.essential_preserved", STATUS_SKIPPED,
+            "disabled in the manifest "
+            "(assertions.post_upgrade.essential_preserved: false)"))
+    else:
+        results.append(_essential_preserved_assertion(pre=pre, post=post))
+    results.extend(_assert_services_active(block, checkpoint="post_upgrade",
+                                           exec_fn=exec_fn))
+    results.extend(_assert_commands(block, checkpoint="post_upgrade",
+                                    exec_fn=exec_fn))
     return results
 
 
@@ -506,8 +626,9 @@ def run_checks(
     command result; ``main_log_text`` the final attempt's archived
     main.log (``None`` when it was never archived).
     """
-    assertions = evaluate_assertions(
-        manifest.assertions, pre=pre, post=post, exec_fn=exec_fn)
+    assertions = evaluate_post_upgrade_assertions(
+        manifest.assertions.post_upgrade, pre=pre, post=post,
+        exec_fn=exec_fn)
     upgrade = run_state.get("upgrade") or {}
     attempt = int(upgrade.get("attempts_used") or 0)
     intended = logparse.intended_target(main_log_text or "") or None

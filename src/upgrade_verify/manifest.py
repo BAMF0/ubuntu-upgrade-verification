@@ -204,15 +204,42 @@ class CommandAssertion:
 
 
 @dataclass
+class AssertionSet:
+    """One checkpoint's declarative assertion entries (the vocabulary
+    shared by the ``pre_upgrade`` and ``post_upgrade`` sub-blocks)."""
+
+    packages_present: list[str] = field(default_factory=list)
+    packages_absent: list[str] = field(default_factory=list)
+    services_active: list[str] = field(default_factory=list)
+    commands: list[CommandAssertion] = field(default_factory=list)
+
+
+@dataclass
+class PostUpgradeAssertions(AssertionSet):
+    """The ``post_upgrade`` sub-block: the shared vocabulary plus the
+    removal check (post-upgrade only — before the upgrade nothing was
+    removed yet, so ``essential_preserved`` has no pre-upgrade
+    meaning)."""
+
+    #: No ``Essential: yes`` and no explicitly-installed package may
+    #: be removed; ``False`` skips the check.
+    essential_preserved: bool = True
+
+
+@dataclass
 class AssertionsBlock:
+    """The manifest's ``assertions`` block (spec E): two checkpoint
+    sub-blocks plus the top-level fields that configure the
+    post-upgrade ``release_changed`` check."""
+
     expected_target: str | None = None
     #: Enforce ``expected_target`` mismatches (fail) instead of warning.
     strict: bool = False
-    packages_present: list[str] = field(default_factory=list)
-    packages_absent: list[str] = field(default_factory=list)
-    essential_preserved: bool = True
-    services_active: list[str] = field(default_factory=list)
-    commands: list[CommandAssertion] = field(default_factory=list)
+    #: Evaluated after the baseline phase, before the upgrade.
+    pre_upgrade: AssertionSet = field(default_factory=AssertionSet)
+    #: Evaluated post-upgrade (the existing declarative entries).
+    post_upgrade: PostUpgradeAssertions = field(
+        default_factory=PostUpgradeAssertions)
 
 
 @dataclass
@@ -453,6 +480,54 @@ _TOGGLES_REMOVED_HINT = (
     "to keep the image's set"
 )
 
+#: Hint for an assertion entry left at the ``assertions`` top level (it
+#: moved into a checkpoint sub-block; ``expected_target``/``strict``
+#: stay top-level). Keyed by the removed name.
+_ASSERTIONS_MOVED_HINTS = {
+    name: (
+        "unknown field — the declarative assertion entries moved into "
+        "the 'pre_upgrade' and 'post_upgrade' sub-blocks "
+        "(expected_target and strict stay top-level)"
+    )
+    for name in ("packages_present", "packages_absent", "essential_preserved",
+                 "services_active", "commands")
+}
+
+#: Hints for the top-level ``assertions`` fields misplaced inside a
+#: sub-block (they configure the post-upgrade ``release_changed``
+#: check, not a checkpoint).
+_SUB_BLOCK_TOP_LEVEL_HINTS = {
+    "expected_target": (
+        "unknown field — 'expected_target' is top-level in assertions "
+        "(it configures the post-upgrade release_changed check)"
+    ),
+    "strict": (
+        "unknown field — 'strict' is top-level in assertions (it "
+        "configures the post-upgrade release_changed check)"
+    ),
+}
+
+#: Hints for ``assertions.pre_upgrade`` keys that exist but belong
+#: elsewhere.
+_PRE_UPGRADE_MISPLACED_HINTS = {
+    **_SUB_BLOCK_TOP_LEVEL_HINTS,
+    "essential_preserved": (
+        "unknown field — 'essential_preserved' belongs to "
+        "assertions.post_upgrade (it verifies what the upgrade removed)"
+    ),
+}
+
+#: Hints for ``assertions.post_upgrade`` keys that belong elsewhere.
+_POST_UPGRADE_MISPLACED_HINTS = dict(_SUB_BLOCK_TOP_LEVEL_HINTS)
+
+#: A present-but-empty list inside ``assertions.pre_upgrade``: an
+#: empty list would assert nothing — omit the field instead (mirrors
+#: the ``sources`` effective-set rule).
+_EMPTY_PRE_UPGRADE_LIST_HINT = (
+    "must not be empty — an empty list would assert nothing (omit the "
+    "field when there is nothing to assert)"
+)
+
 
 def _issue(errors: list[ManifestIssue], path: str, message: str) -> None:
     errors.append(ManifestIssue(path=path, message=message))
@@ -660,18 +735,27 @@ def _validate_local(
 
 
 def _validate_commands(
-    value: Any, errors: list[ManifestIssue]
+    value: Any, path: str, errors: list[ManifestIssue],
+    *, reject_empty: bool = False,
 ) -> list[CommandAssertion]:
-    """Validate ``assertions.commands`` entries."""
+    """Validate one checkpoint's ``commands`` entries.
+
+    ``path`` is the full manifest path of the ``commands`` field
+    (``assertions.pre_upgrade.commands`` /
+    ``assertions.post_upgrade.commands``); ``reject_empty`` enforces
+    the pre-upgrade no-empty-list rule.
+    """
     commands: list[CommandAssertion] = []
     if value is None:
         return commands
     if not isinstance(value, list):
-        _issue(errors, "assertions.commands",
-               f"must be a list, got {_typename(value)}")
+        _issue(errors, path, f"must be a list, got {_typename(value)}")
+        return commands
+    if reject_empty and not value:
+        _issue(errors, path, _EMPTY_PRE_UPGRADE_LIST_HINT)
         return commands
     for index, item in enumerate(value):
-        item_path = f"assertions.commands[{index}]"
+        item_path = f"{path}[{index}]"
         if not isinstance(item, dict):
             _issue(errors, item_path, f"must be a mapping, got {_typename(item)}")
             continue
@@ -700,6 +784,102 @@ def _validate_commands(
                 expect_stdout_contains=contains,
             ))
     return commands
+
+
+def _assertion_sub_block(
+    doc: dict[Any, Any], key: str, known: set[str],
+    errors: list[ManifestIssue],
+    hints: dict[str, str] | None = None,
+) -> dict[Any, Any]:
+    """The mapping at ``assertions.<key>``; errors carry the full
+    ``assertions.<key>`` path (like :func:`_section`, but nested one
+    level inside ``assertions``)."""
+    value = doc.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        _issue(errors, f"assertions.{key}",
+               f"must be a mapping, got {_typename(value)}")
+        return {}
+    _check_unknown_keys(value, f"assertions.{key}", known, errors, hints)
+    return value
+
+
+def _nonempty_str_list(
+    value: Any, path: str, errors: list[ManifestIssue]
+) -> list[str]:
+    """A ``pre_upgrade`` list field: absent means no entry, and a
+    present list must be non-empty (the ``sources`` rule — an empty
+    list would assert nothing)."""
+    if value is None:
+        return []
+    if isinstance(value, list) and not value:
+        _issue(errors, path, _EMPTY_PRE_UPGRADE_LIST_HINT)
+        return []
+    return _str_list(value, path, errors) or []
+
+
+def _validate_pre_upgrade(
+    doc: dict[Any, Any], errors: list[ManifestIssue]
+) -> AssertionSet:
+    """Validate ``assertions.pre_upgrade`` (spec E).
+
+    The vocabulary is the shared one minus the post-upgrade-only
+    entries: ``essential_preserved`` verifies what the upgrade removed
+    and ``expected_target``/``strict`` (top-level) configure the
+    post-upgrade ``release_changed`` check — none applies before the
+    upgrade. Empty lists are rejected.
+    """
+    sub = _assertion_sub_block(
+        doc, "pre_upgrade",
+        {"packages_present", "packages_absent", "services_active",
+         "commands"},
+        errors, _PRE_UPGRADE_MISPLACED_HINTS,
+    )
+    return AssertionSet(
+        packages_present=_nonempty_str_list(
+            sub.get("packages_present"),
+            "assertions.pre_upgrade.packages_present", errors),
+        packages_absent=_nonempty_str_list(
+            sub.get("packages_absent"),
+            "assertions.pre_upgrade.packages_absent", errors),
+        services_active=_nonempty_str_list(
+            sub.get("services_active"),
+            "assertions.pre_upgrade.services_active", errors),
+        commands=_validate_commands(
+            sub.get("commands"), "assertions.pre_upgrade.commands", errors,
+            reject_empty=True),
+    )
+
+
+def _validate_post_upgrade(
+    doc: dict[Any, Any], errors: list[ManifestIssue]
+) -> PostUpgradeAssertions:
+    """Validate ``assertions.post_upgrade`` — the existing declarative
+    entries, unchanged (empty lists assert nothing and stay valid)."""
+    sub = _assertion_sub_block(
+        doc, "post_upgrade",
+        {"packages_present", "packages_absent", "essential_preserved",
+         "services_active", "commands"},
+        errors, _POST_UPGRADE_MISPLACED_HINTS,
+    )
+    return PostUpgradeAssertions(
+        packages_present=_opt_str_list(
+            sub.get("packages_present"),
+            "assertions.post_upgrade.packages_present", errors),
+        packages_absent=_opt_str_list(
+            sub.get("packages_absent"),
+            "assertions.post_upgrade.packages_absent", errors),
+        essential_preserved=_bool_field(
+            sub.get("essential_preserved"),
+            "assertions.post_upgrade.essential_preserved", errors,
+            default=True),
+        services_active=_opt_str_list(
+            sub.get("services_active"),
+            "assertions.post_upgrade.services_active", errors),
+        commands=_validate_commands(
+            sub.get("commands"), "assertions.post_upgrade.commands", errors),
+    )
 
 
 def _check_local_from(
@@ -926,29 +1106,20 @@ def _validate_document(
     checks = ChecksBlock(enabled=enabled)
 
     # -- assertions --------------------------------------------------------
+    # Two checkpoint sub-blocks (spec E); expected_target/strict stay
+    # top-level (they configure the post-upgrade release_changed
+    # check, not a checkpoint).
     assertions_doc = _section(doc, "assertions", errors,
-                              {"expected_target", "strict",
-                               "packages_present", "packages_absent",
-                               "essential_preserved", "services_active",
-                               "commands"})
+                              {"expected_target", "strict", "pre_upgrade",
+                               "post_upgrade"},
+                              hints=_ASSERTIONS_MOVED_HINTS)
     assertions = AssertionsBlock(
         expected_target=_opt_str(assertions_doc.get("expected_target"),
                                  "assertions.expected_target", errors),
         strict=_bool_field(assertions_doc.get("strict"),
                            "assertions.strict", errors, default=False),
-        packages_present=_opt_str_list(
-            assertions_doc.get("packages_present"),
-            "assertions.packages_present", errors),
-        packages_absent=_opt_str_list(
-            assertions_doc.get("packages_absent"),
-            "assertions.packages_absent", errors),
-        essential_preserved=_bool_field(
-            assertions_doc.get("essential_preserved"),
-            "assertions.essential_preserved", errors, default=True),
-        services_active=_opt_str_list(
-            assertions_doc.get("services_active"),
-            "assertions.services_active", errors),
-        commands=_validate_commands(assertions_doc.get("commands"), errors),
+        pre_upgrade=_validate_pre_upgrade(assertions_doc, errors),
+        post_upgrade=_validate_post_upgrade(assertions_doc, errors),
     )
 
     # -- timeouts ----------------------------------------------------------
@@ -1124,6 +1295,7 @@ _PHASE_TIMEOUT_DEFAULTS = {
     "preconditions": 10 * 60,
     "reboot": 5 * 60,
     "snapshot": 10 * 60,
+    "pre_upgrade_assertions": 10 * 60,
     "checks": 10 * 60,
     "verdict": 60,
 }
@@ -1161,15 +1333,21 @@ class PhaseDef:
 
 
 def phase_definitions(manifest: Manifest) -> list[PhaseDef]:
-    """The fixed 14-phase pipeline (proposal §5), as plan data.
+    """The fixed 15-phase pipeline (proposal §5 + spec E), as plan data.
 
     Titles are annotated with manifest values (image, hook counts,
-    attempts); timeouts come from ``manifest.timeouts`` where the block
-    covers the phase, else from :data:`_PHASE_TIMEOUT_DEFAULTS`.
+    attempts, pre-upgrade assertion entries); timeouts come from
+    ``manifest.timeouts`` where the block covers the phase, else from
+    :data:`_PHASE_TIMEOUT_DEFAULTS`.
     """
 
     def count(commands: list[str]) -> str:
         return f"{len(commands)} command" + ("s" if len(commands) != 1 else "")
+
+    def entry_count(block: AssertionSet) -> str:
+        total = (len(block.packages_present) + len(block.packages_absent)
+                 + len(block.services_active) + len(block.commands))
+        return f"{total} " + ("entry" if total == 1 else "entries")
 
     hooks = manifest.hooks
     timeouts = manifest.timeouts
@@ -1199,6 +1377,10 @@ def phase_definitions(manifest: Manifest) -> list[PhaseDef]:
         PhaseDef("snapshot_pre_upgrade",
                  "snapshot pre-upgrade",
                  _PHASE_TIMEOUT_DEFAULTS["snapshot"]),
+        PhaseDef("pre_upgrade_assertions",
+                 "pre-upgrade assertions ("
+                 + entry_count(manifest.assertions.pre_upgrade) + ")",
+                 _PHASE_TIMEOUT_DEFAULTS["pre_upgrade_assertions"]),
         PhaseDef("upgrade",
                  f"upgrade (attempts: {1 + manifest.retries})",
                  # safety net only; the poll loop enforces the real
@@ -1380,11 +1562,20 @@ def format_plan(plan: Plan, *, trailer: bool = True) -> str:
     add("assertions:")
     add(f"  expected_target:      {assertions.expected_target or '(none)'}"
         + ("  (strict)" if assertions.strict else "  (warn on mismatch)"))
-    add(f"  packages_present:     {_fmt_list(assertions.packages_present)}")
-    add(f"  packages_absent:      {_fmt_list(assertions.packages_absent)}")
-    add(f"  essential_preserved:  {str(assertions.essential_preserved).lower()}")
-    add(f"  services_active:      {_fmt_list(assertions.services_active)}")
-    add(f"  commands:             {len(assertions.commands)}")
+    pre = assertions.pre_upgrade
+    add("  pre_upgrade:")
+    add(f"    packages_present:     {_fmt_list(pre.packages_present)}")
+    add(f"    packages_absent:      {_fmt_list(pre.packages_absent)}")
+    add(f"    services_active:      {_fmt_list(pre.services_active)}")
+    add(f"    commands:             {len(pre.commands)}")
+    post = assertions.post_upgrade
+    add("  post_upgrade:")
+    add(f"    packages_present:     {_fmt_list(post.packages_present)}")
+    add(f"    packages_absent:      {_fmt_list(post.packages_absent)}")
+    add(f"    essential_preserved:  "
+        f"{str(post.essential_preserved).lower()}")
+    add(f"    services_active:      {_fmt_list(post.services_active)}")
+    add(f"    commands:             {len(post.commands)}")
 
     timeouts = manifest.timeouts
     add(f"timeouts:      baseline={format_duration(timeouts.baseline)}"

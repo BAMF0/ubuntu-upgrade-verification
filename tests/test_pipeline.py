@@ -92,7 +92,8 @@ class TestPhaseSpecs:
         assert [s.id for s in specs] == [
             "provision", "hooks_after_provision", "preconditions",
             "baseline", "reboot_baseline", "hooks_after_baseline",
-            "snapshot_pre_upgrade", "upgrade", "snapshot_post_upgrade",
+            "snapshot_pre_upgrade", "pre_upgrade_assertions", "upgrade",
+            "snapshot_post_upgrade",
             "hooks_after_upgrade", "reboot_post_upgrade", "health_probe",
             "checks", "verdict",
         ]
@@ -120,18 +121,21 @@ class TestPhaseSpecs:
         )
         # phases without a manifest timeout get sensible defaults
         assert by_id["provision"].timeout >= 10 * 60
+        assert by_id["pre_upgrade_assertions"].timeout == 10 * 60
         assert by_id["verdict"].timeout == 60
 
-    def test_all_fourteen_phases_have_behaviours(self, tmp_path: Path):
-        """Increment 7 completes the pipeline: every phase of the fixed
-        14-phase order is implemented (nothing stops with verdict
-        ``aborted`` any more)."""
+    def test_all_fifteen_phases_have_behaviours(self, tmp_path: Path):
+        """Increment 7 completes the pipeline (spec E then adds the
+        pre-upgrade assertions phase): every phase of the fixed 15-phase
+        order is implemented (nothing stops with verdict ``aborted``
+        any more)."""
         m = load_manifest(tmp_path)
         specs = pipeline.phase_specs(m)
         assert [s.id for s in specs] == [
             "provision", "hooks_after_provision", "preconditions",
             "baseline", "reboot_baseline", "hooks_after_baseline",
-            "snapshot_pre_upgrade", "upgrade", "snapshot_post_upgrade",
+            "snapshot_pre_upgrade", "pre_upgrade_assertions", "upgrade",
+            "snapshot_post_upgrade",
             "hooks_after_upgrade", "reboot_post_upgrade", "health_probe",
             "checks", "verdict",
         ]
@@ -1667,10 +1671,10 @@ class TestBaselineProgress:
         ctx.image = manifest_module.parse_image_ref(m.image)
         specs = pipeline.phase_specs(m)
         executor = pipeline.Pipeline(ctx, specs)
-        executor._begin(0, specs[0])  # 1/14 provision
+        executor._begin(0, specs[0])  # 1/15 provision
         pipeline._BEHAVIOURS["provision"](ctx)
         executor._complete(0, specs[0], pipeline.PHASE_DONE, duration=12.0)
-        executor._begin(3, specs[3])  # 4/14 baseline
+        executor._begin(3, specs[3])  # 4/15 baseline
         pipeline._BEHAVIOURS["baseline"](ctx)
         executor._complete(3, specs[3], pipeline.PHASE_DONE, duration=31.0)
 
@@ -1837,7 +1841,198 @@ class TestSnapshotPhase:
 
 
 # ---------------------------------------------------------------------------
-# The upgrade phase (8), against the fake pylxd client
+# Pre-upgrade assertions (8): evaluate-all-then-abort (spec E)
+# ---------------------------------------------------------------------------
+
+#: A manifest whose pre-upgrade block passes against the fixture
+#: pre-state (bash installed, cowsay absent, ssh active).
+PRE_PASSING_MANIFEST_YAML = (
+    'image: "ubuntu:24.04"\n'
+    "upgrade:\n"
+    "  kind: lts\n"
+    "  upgrader: published\n"
+    "assertions:\n"
+    "  pre_upgrade:\n"
+    "    packages_present: [bash]\n"
+    "    packages_absent: [cowsay]\n"
+    "    services_active: [ssh]\n"
+    "    commands:\n"
+    "      - run: \"echo pre-ok\"\n"
+)
+
+#: A manifest whose pre-upgrade block has one failing package and one
+#: failing service entry (the other entries pass — proving all were
+#: evaluated before the abort).
+PRE_FAILING_MANIFEST_YAML = (
+    'image: "ubuntu:24.04"\n'
+    "upgrade:\n"
+    "  kind: lts\n"
+    "  upgrader: published\n"
+    "assertions:\n"
+    "  pre_upgrade:\n"
+    "    packages_present: [bash, uv-never-installed]\n"
+    "    services_active: [ssh, broken]\n"
+)
+
+
+def pre_upgrade_env(
+    tmp_path: Path,
+    manifest_yaml: str,
+    *,
+    instance_kwargs: dict | None = None,
+    seed_pre_state: bool = True,
+):
+    """A context + fake running container for the pre-upgrade
+    assertions phase. ``states/pre.json`` is seeded as the snapshot
+    phase would have written it (the package lists' input); tests that
+    want the missing-file error pass ``seed_pre_state=False``."""
+    from upgrade_verify import compare as compare_module
+
+    write_manifest(tmp_path, manifest_yaml)
+    m = manifest_module.load_manifest(tmp_path).manifest
+    client = fake_lxd.FakeClient(project="uv-unit")
+    instance = client.add_instance("uv-pre", status="Running",
+                                   **(instance_kwargs or {}))
+    store = make_store(tmp_path)
+    ctx = make_context(store, client=client, manifest=m)
+    ctx.state["instance"] = "uv-pre"
+    ctx.state["base_codename"] = "noble"
+    if seed_pre_state:
+        pre = compare_module.parse_collected_output(collector_output())
+        store.write_json("states/pre.json", pre)
+    return ctx, store, instance, m
+
+
+class TestPreUpgradeAssertionsPhase:
+    def test_no_block_is_a_no_op(self, tmp_path: Path):
+        ctx, store, instance, m = pre_upgrade_env(
+            tmp_path, 'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n'
+                      "  upgrader: published\n",
+        )
+        pipeline._BEHAVIOURS["pre_upgrade_assertions"](ctx)
+        # nothing evaluated, nothing recorded, no exec at all
+        assert ctx.state.get("pre_upgrade_assertions") is None
+        assert instance.execute_calls == []
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert "no pre-upgrade assertions configured — nothing to check" \
+            in messages
+
+    def test_passing_block_records_every_entry(self, tmp_path: Path):
+        ctx, store, instance, m = pre_upgrade_env(
+            tmp_path, PRE_PASSING_MANIFEST_YAML, instance_kwargs={
+                "exec_results": [
+                    fake_lxd.FakeExecResult(0, "active\n"),   # is-active
+                    fake_lxd.FakeExecResult(0, "pre-ok\n"),    # sh -c
+                ]})
+        pipeline._BEHAVIOURS["pre_upgrade_assertions"](ctx)
+        entries = ctx.state["pre_upgrade_assertions"]
+        assert [(e["id"], e["status"]) for e in entries] == [
+            ("pre_upgrade.packages_present[0]", "pass"),
+            ("pre_upgrade.packages_absent[0]", "pass"),
+            ("pre_upgrade.services_active[0]", "pass"),
+            ("pre_upgrade.commands[0]", "pass"),
+        ]
+        # the live checks ran in the container; the packages were read
+        # from states/pre.json (no dpkg collection exec)
+        assert [call[0] for call in instance.execute_calls] == [
+            ("systemctl", "is-active", "ssh"),
+            ("sh", "-c", "echo pre-ok"),
+        ]
+        # persisted, and the phase completed (no raise)
+        assert len(store.read_state()["pre_upgrade_assertions"]) == 4
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert any(msg.startswith("pre-upgrade assertions passed (4 "
+                                  "entries)") for msg in messages)
+
+    def test_failing_block_aborts_with_verdict_fail(
+        self, tmp_path: Path
+    ):
+        ctx, store, instance, m = pre_upgrade_env(
+            tmp_path, PRE_FAILING_MANIFEST_YAML, instance_kwargs={
+                "exec_results": [
+                    fake_lxd.FakeExecResult(0, "active\n"),   # ssh
+                    fake_lxd.FakeExecResult(3, "inactive\n"),   # broken
+                ]})
+        with pytest.raises(pipeline.RunStop) as excinfo:
+            pipeline._BEHAVIOURS["pre_upgrade_assertions"](ctx)
+        # evaluate-all-then-abort: BOTH failures recorded and named
+        assert excinfo.value.verdict == pipeline.VERDICT_FAIL
+        reason = excinfo.value.reason
+        assert reason.startswith(
+            "2 of 4 pre-upgrade assertion(s) failed: ")
+        assert "pre_upgrade.packages_present[1]: " \
+            "'uv-never-installed' is NOT installed" in reason
+        assert "pre_upgrade.services_active[1]: " in reason
+        # every entry was evaluated and persisted — including the
+        # passing ones after the first failure
+        entries = store.read_state()["pre_upgrade_assertions"]
+        assert [(e["id"], e["status"]) for e in entries] == [
+            ("pre_upgrade.packages_present[0]", "pass"),
+            ("pre_upgrade.packages_present[1]", "fail"),
+            ("pre_upgrade.services_active[0]", "pass"),
+            ("pre_upgrade.services_active[1]", "fail"),
+        ]
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert ("pre-upgrade assertions failed: "
+                "pre_upgrade.packages_present[1], "
+                "pre_upgrade.services_active[1]") in messages
+
+    def test_the_executor_ends_the_run_before_the_upgrade_phase(
+        self, tmp_path: Path
+    ):
+        """A failing pre-upgrade assertion ends the run with verdict
+        ``fail`` before the upgrade: the phase itself counts as done,
+        the upgrade phase is skipped and the verdict_reason names the
+        failures."""
+        ctx, store, instance, m = pre_upgrade_env(
+            tmp_path, PRE_FAILING_MANIFEST_YAML, instance_kwargs={
+                "exec_results": [
+                    fake_lxd.FakeExecResult(0, "active\n"),
+                    fake_lxd.FakeExecResult(3, "inactive\n"),
+                ]})
+
+        def must_not_run(ctx):
+            raise AssertionError("the upgrade phase must not run")
+
+        specs = [
+            pipeline.PhaseSpec(
+                id="pre_upgrade_assertions",
+                title="pre-upgrade assertions", timeout=None,
+                run=pipeline._BEHAVIOURS["pre_upgrade_assertions"]),
+            pipeline.PhaseSpec(id="upgrade", title="upgrade",
+                               timeout=None, run=must_not_run),
+        ]
+        assert pipeline.Pipeline(ctx, specs).execute() == \
+            pipeline.VERDICT_FAIL
+        assert [p["status"] for p in ctx.state["phases"]] == [
+            pipeline.PHASE_DONE, pipeline.PHASE_SKIPPED,
+        ]
+        assert ctx.state["verdict"] == pipeline.VERDICT_FAIL
+        assert ctx.state["verdict_reason"].startswith(
+            "2 of 4 pre-upgrade assertion(s) failed")
+
+    def test_missing_pre_state_fails_the_phase(self, tmp_path: Path):
+        ctx, store, instance, m = pre_upgrade_env(
+            tmp_path, PRE_PASSING_MANIFEST_YAML, seed_pre_state=False)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["pre_upgrade_assertions"](ctx)
+        assert "cannot evaluate the pre-upgrade assertions" \
+            in str(excinfo.value)
+
+    def test_missing_instance_fails_the_phase(self, tmp_path: Path):
+        ctx, store, instance, m = pre_upgrade_env(
+            tmp_path, PRE_PASSING_MANIFEST_YAML)
+        del ctx.state["instance"]
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["pre_upgrade_assertions"](ctx)
+        assert "no container was provisioned" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# The upgrade phase (9), against the fake pylxd client
 # ---------------------------------------------------------------------------
 
 #: A published-lts manifest with a tiny per-attempt budget (the poll
@@ -3172,10 +3367,11 @@ CHECKS_MANIFEST_YAML = (
     "timeouts:\n"
     "  probe: 1s\n"
     "assertions:\n"
-    "  packages_present: [bash]\n"
-    "  commands:\n"
-    "    - run: \"echo probe-ok\"\n"
-    "      expect_rc: 0\n"
+    "  post_upgrade:\n"
+    "    packages_present: [bash]\n"
+    "    commands:\n"
+    "      - run: \"echo probe-ok\"\n"
+    "        expect_rc: 0\n"
 )
 
 
@@ -3209,7 +3405,8 @@ def checks_env(
         for phase_id in ("provision", "hooks_after_provision",
                          "preconditions", "baseline", "reboot_baseline",
                          "hooks_after_baseline", "snapshot_pre_upgrade",
-                         "upgrade", "snapshot_post_upgrade",
+                         "pre_upgrade_assertions", "upgrade",
+                         "snapshot_post_upgrade",
                          "hooks_after_upgrade", "reboot_post_upgrade",
                          "health_probe", "checks", "verdict")
     ]
@@ -3357,8 +3554,9 @@ class TestChecksPhase:
                                 .read_text(encoding="utf-8"))
         assert post_state["os_release"]["VERSION_CODENAME"] == "resolute"
         assertion_ids = [a["id"] for a in ctx.state["assertions"]]
-        assert assertion_ids == ["packages_present[0]",
-                                 "essential_preserved", "commands[0]"]
+        assert assertion_ids == ["post_upgrade.packages_present[0]",
+                                 "post_upgrade.essential_preserved",
+                                 "post_upgrade.commands[0]"]
         assert all(a["status"] == "pass"
                    for a in ctx.state["assertions"])
         # a passing checks phase is done — the verdict phase decides

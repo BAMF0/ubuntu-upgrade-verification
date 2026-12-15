@@ -29,7 +29,9 @@ codename), the ``upgrader`` command record, the ``upgrades`` attempt
 count, the ``subject`` identity (spec C: the local checkout's git
 repo/commit/branch/dirty + payload digest, or the installed upgrader's
 version + channel — ``null`` for runs that never reached the upgrade
-phase), the individually reported ``checks`` and ``assertions``, the
+phase), the individually reported ``checks`` and ``assertions`` (the
+two checkpoints' entries in evaluation order, ids prefixed
+``pre_upgrade.``/``post_upgrade.`` — spec E), the
 ``verdict``, ``errors``, the ``snapshots`` and the ``artifacts`` paths.
 (A stopped run's ``verdict_reason`` explains the stop under ``errors``
 as a run-level entry — ``phase: null``, since a clean stop has no
@@ -144,7 +146,16 @@ def build_result(state: dict[str, Any], run_dir: str | Path | None = None) -> di
         # self-contained for the report renderer.
         "subject": state.get("subject"),
         "checks": state.get("checks") or [],
-        "assertions": state.get("assertions") or [],
+        # Spec E: the assertion entries of both checkpoints, in
+        # evaluation order (pre-upgrade first) — the ids carry their
+        # checkpoint prefix (``pre_upgrade.…``/``post_upgrade.``), so
+        # the summary and the report's Assertions section render one
+        # list. A run that failed pre-upgrade never recorded
+        # post-upgrade entries; the pre-upgrade ones stand alone.
+        "assertions": [
+            *(state.get("pre_upgrade_assertions") or []),
+            *(state.get("assertions") or []),
+        ],
         "verdict": state.get("verdict"),
         "errors": errors,
         "snapshots": state.get("snapshots") or {},

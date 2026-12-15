@@ -1,6 +1,6 @@
 """The pipeline executor: fixed phase order, per-phase timeouts, run state.
 
-The 14-phase order and the per-phase timeouts are plan data
+The 15-phase order and the per-phase timeouts are plan data
 (:func:`upgrade_verify.manifest.phase_definitions`); this module runs
 them. Behaviour is attached per phase id in :data:`_BEHAVIOURS` — a
 phase without an entry is *not implemented* and stops the run cleanly
@@ -58,7 +58,16 @@ with verdict ``aborted`` (upgrade-verify is built incrementally):
   installed upgrader's package version + channel for
   published/proposed (captured once at phase start, post-baseline —
   the baseline ``full-upgrade`` may have upgraded it after
-  preconditions; best-effort, never fails the phase).
+  preconditions; best-effort, never fails the phase);
+* spec E (pre-upgrade assertions): the ``pre_upgrade_assertions``
+  phase (after the pre-upgrade snapshot, before the upgrade)
+  evaluates every ``assertions.pre_upgrade`` entry — package lists
+  against the collected pre-upgrade state, services/commands live —
+  records each individually under ``pre_upgrade_assertions`` and, only
+  once all were evaluated, ends the run with verdict ``fail`` when
+  any failed (evaluate-all-then-abort: a mis-provisioned container
+  fails fast before the upgrade while the container, the snapshots
+  and all artifacts stay available for inspection).
 
 On every phase transition the executor appends an ``events.jsonl`` line
 and atomically rewrites ``state.json`` (see :mod:`upgrade_verify.state`),
@@ -136,9 +145,11 @@ class PhaseError(Exception):
 class RunStop(Exception):
     """A phase callable raises this to stop the run *cleanly* with a
     specific verdict — used by the upgrade phase's no-op detection
-    (``do-release-upgrade -c`` → verdict ``no_upgrade``, exit 0) and
-    by the stop path (marker observed mid-run → verdict ``stopped``,
-    exit 1).
+    (``do-release-upgrade -c`` → verdict ``no_upgrade``, exit 0), by
+    the pre-upgrade assertions phase (a failed
+    ``assertions.pre_upgrade`` entry → verdict ``fail``, exit 1,
+    before the upgrade) and by the stop path (marker observed
+    mid-run → verdict ``stopped``, exit 1).
 
     The phase itself counts as ``done`` (it did its job: it determined
     there is nothing to verify — or, for a stop, it carried the run to
@@ -862,7 +873,7 @@ def _phase_reboot(ctx: PhaseContext) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Snapshots (phases 7 and 9): pre-upgrade / post-upgrade, stateless
+# Snapshots (phases 7 and 10): pre-upgrade / post-upgrade, stateless
 # ---------------------------------------------------------------------------
 
 
@@ -925,7 +936,75 @@ def _make_snapshot_phase(which: str) -> Callable[[PhaseContext], None]:
 
 
 # ---------------------------------------------------------------------------
-# The upgrade phase (8): subjects, detached runner, poll loop, retries
+# Pre-upgrade assertions (8): evaluate-all-then-abort (spec E)
+# ---------------------------------------------------------------------------
+
+
+def _phase_pre_upgrade_assertions(ctx: PhaseContext) -> None:
+    """Evaluate ``assertions.pre_upgrade``; abort before the upgrade on
+    any failure (spec E).
+
+    Every entry is evaluated first — ``packages_present``/
+    ``packages_absent`` against the collected pre-upgrade state
+    (``states/pre.json``, the state the pre-upgrade snapshot captured),
+    ``services_active``/``commands`` live in the container — and
+    recorded individually in the run state under
+    ``pre_upgrade_assertions``. Only then is the outcome decided: any
+    failure ends the run with verdict ``fail`` via :class:`RunStop`
+    BEFORE the upgrade phase, so a mis-provisioned container fails
+    fast while the container, the snapshots and all artifacts are
+    kept. An empty block is a no-op (the phase completes without
+    touching the container).
+    """
+    from . import checks as checks_module  # lazy: avoid an import cycle
+    from . import compare, lxd  # lazy like every phase behaviour
+
+    block = ctx.manifest.assertions.pre_upgrade
+    if not (block.packages_present or block.packages_absent
+            or block.services_active or block.commands):
+        ctx.log("no pre-upgrade assertions configured — nothing to check")
+        return
+    try:
+        pre = compare.load_state_file(
+            compare.state_file_path(ctx.store.run_dir, "pre"))
+    except compare.StateCollectionError as exc:
+        raise PhaseError(
+            f"cannot evaluate the pre-upgrade assertions: {exc}"
+        ) from exc
+    instance = _require_instance(ctx)
+    results = checks_module.evaluate_pre_upgrade_assertions(
+        block, state=pre,
+        exec_fn=lambda argv: lxd.run_command(instance, argv))
+    entries = [
+        {"id": entry.id, "status": entry.status, "detail": entry.detail}
+        for entry in results
+    ]
+    ctx.update_state(pre_upgrade_assertions=entries)
+    failed = [entry for entry in entries
+              if entry["status"] == checks_module.STATUS_FAIL]
+    if failed:
+        # Evaluate-all-then-abort: every entry was evaluated and
+        # recorded; the reason names the failures (capped like the
+        # assertions_pass check — the recorded entries carry the full
+        # detail, and the summary/report list every failing one).
+        quoted = "; ".join(f"{entry['id']}: {entry['detail']}"
+                           for entry in failed[:3])
+        if len(failed) > 3:
+            quoted += f" (+{len(failed) - 3} more)"
+        ctx.log(f"pre-upgrade assertions failed: "
+                + ", ".join(entry["id"] for entry in failed))
+        raise RunStop(
+            VERDICT_FAIL,
+            f"{len(failed)} of {len(entries)} pre-upgrade assertion(s) "
+            f"failed: {quoted}",
+        )
+    ctx.log(f"pre-upgrade assertions passed ({len(entries)} "
+            + ("entry" if len(entries) == 1 else "entries")
+            + ") — proceeding to the upgrade")
+
+
+# ---------------------------------------------------------------------------
+# The upgrade phase (9): subjects, detached runner, poll loop, retries
 # ---------------------------------------------------------------------------
 
 #: Poll cadence of the upgrade attempt loop in seconds (proposal §5:
@@ -1823,7 +1902,7 @@ def _phase_upgrade(ctx: PhaseContext) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Health probe (12): container Running, shell reachable, systemd up
+# Health probe (13): container Running, shell reachable, systemd up
 # ---------------------------------------------------------------------------
 
 #: Poll cadence of the health probe in seconds (mirrors POLL_INTERVAL).
@@ -1911,7 +1990,7 @@ def _phase_health_probe(ctx: PhaseContext) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Checks + assertions (13): post-state collection, then the fixed checks
+# Checks + assertions (14): post-state collection, then the fixed checks
 # ---------------------------------------------------------------------------
 
 
@@ -1994,7 +2073,7 @@ def _phase_checks(ctx: PhaseContext) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Verdict (14): combine the checks+assertions into the run's verdict
+# Verdict (15): combine the checks+assertions into the run's verdict
 # ---------------------------------------------------------------------------
 
 
@@ -2026,6 +2105,7 @@ _BEHAVIOURS: dict[str, Callable[[PhaseContext], None]] = {
     "reboot_baseline": _phase_reboot,
     "hooks_after_baseline": _make_hook_phase("after_baseline"),
     "snapshot_pre_upgrade": _make_snapshot_phase("pre"),
+    "pre_upgrade_assertions": _phase_pre_upgrade_assertions,
     "upgrade": _phase_upgrade,
     "snapshot_post_upgrade": _make_snapshot_phase("post"),
     "hooks_after_upgrade": _make_hook_phase("after_upgrade"),
@@ -2261,8 +2341,10 @@ class Pipeline:
           ``skipped``, verdict ``aborted``;
         * a phase raises :class:`RunStop` → ``done``, remaining phases
           ``skipped``, the run finishes cleanly with the carried verdict
-          (the upgrade phase's ``no_upgrade`` path; from inc. "stop"
-          also the ``stopped`` verdict the marker checkpoints raise);
+          (the upgrade phase's ``no_upgrade`` path; the pre-upgrade
+          assertions phase's ``fail`` when an entry failed; from inc.
+          "stop" also the ``stopped`` verdict the marker checkpoints
+          raise);
         * an out-of-band stop is requested (the ``stop-requested``
           marker) → observed at the phase-loop head: that phase never
           begins, all remaining phases are ``skipped`` and the run

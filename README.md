@@ -9,7 +9,7 @@ You describe the verification in a small YAML manifest: the image to start
 from, the upgrader to run (the published `do-release-upgrade`, one from
 `-proposed`, or a local `ubuntu-release-upgrader` checkout), the apt sources,
 packages and flavour to precondition, and what the resulting system must look
-like. The tool provisions a throwaway instance, walks a fixed 14-phase
+like. The tool provisions a throwaway instance, walks a fixed 15-phase
 pipeline around the upgrade, streams a live checklist, and finishes with a
 verdict, a JSON result, and pre/post snapshots you can restore and diff.
 
@@ -104,10 +104,10 @@ snapshots it, runs `do-release-upgrade` (non-interactive), snapshots the
 result, and checks it — streaming a checklist like:
 
 ```
-[✓]  1/14  provision container (image: ubuntu:24.04)  done 9.8s
-[✓]  3/14  preconditions (flavour seed, sources, packages)  done 4.2s
-[✓]  8/14  upgrade (attempts: 1)  done 3m12s
-[✓] 13/14  checks + assertions  done 4.1s
+[✓]  1/15  provision container (image: ubuntu:24.04)  done 9.8s
+[✓]  3/15  preconditions (flavour seed, sources, packages)  done 4.2s
+[✓]  9/15  upgrade (attempts: 1)  done 3m12s
+[✓] 14/15  checks + assertions  done 4.1s
 
 == upgrade-verify summary — run noble-lts-2026-12-11T09-42-11 ==
 verdict: pass
@@ -155,7 +155,8 @@ defensive `aborted`); `2` tool or usage error.
 
 - **`pass`** — every enabled check and every declarative assertion passed
   (`warn` and `skipped` entries are acceptable); exit code 0.
-- **`fail`** — a check or assertion failed, or a phase failed (error,
+- **`fail`** — a check or assertion failed, a pre-upgrade assertion
+  failed (the run ends before the upgrade), or a phase failed (error,
   timeout, instance death); the summary names the failing entries; exit 1.
 - **`no_upgrade`** — the subject reported there is nothing to upgrade;
   environmental, not a failure; exit 0.

@@ -311,6 +311,9 @@ class TestEmission:
                         "sources:", "packages:", "hooks:", "checks:",
                         "assertions:", "timeouts:", "retries"):
             assert section in text, f"annotated output misses {section}"
+        # the assertions template shows both checkpoint sub-blocks
+        assert "  pre_upgrade:" in text
+        assert "  post_upgrade:" in text
         # chosen values uncommented, defaults commented
         assert "\nimage: \"ubuntu:26.04\"" in text
         assert "  kind: lts" in text

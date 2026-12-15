@@ -15,7 +15,8 @@ from upgrade_verify.manifest import CHECK_IDS
 
 
 def complete_state(tmp_path, *, verdict="pass", checks=None,
-                   assertions=None, phase_error=None) -> dict:
+                   assertions=None, pre_upgrade_assertions=None,
+                   phase_error=None) -> dict:
     """A run state as the pipeline leaves it, plus collected states on
     disk (built with the compare module's own parser)."""
     phases = [
@@ -65,8 +66,12 @@ def complete_state(tmp_path, *, verdict="pass", checks=None,
             {"id": "sources_rewritten", "status": "pass", "detail": "ok"},
         ],
         "assertions": assertions if assertions is not None else [
-            {"id": "essential_preserved", "status": "pass", "detail": "ok"},
+            {"id": "post_upgrade.essential_preserved", "status": "pass",
+             "detail": "ok"},
         ],
+        # Spec E: recorded by the pre-upgrade assertions phase (a run
+        # that failed there records no post-upgrade entries at all).
+        "pre_upgrade_assertions": pre_upgrade_assertions,
     }
 
 
@@ -207,6 +212,58 @@ class TestBuildResult:
         assert result["errors"][0]["error"].startswith(
             "do-release-upgrade -c reported")
 
+    def test_pre_upgrade_assertions_merge_before_the_post_ones(
+        self, run_dir, tmp_path
+    ):
+        """Spec E: result.json carries one assertions list — the
+        pre-upgrade checkpoint's entries first (evaluation order), the
+        post-upgrade ones after; the ids carry their checkpoint
+        prefix."""
+        state = complete_state(
+            tmp_path,
+            pre_upgrade_assertions=[
+                {"id": "pre_upgrade.packages_present[0]", "status": "pass",
+                 "detail": "'bash' is installed before the upgrade"},
+            ],
+            assertions=[
+                {"id": "post_upgrade.essential_preserved", "status": "pass",
+                 "detail": "ok"},
+            ],
+        )
+        result = report.build_result(state, run_dir)
+        assert [entry["id"] for entry in result["assertions"]] == [
+            "pre_upgrade.packages_present[0]",
+            "post_upgrade.essential_preserved",
+        ]
+
+    def test_a_pre_upgrade_failure_stands_alone_without_post_entries(
+        self, run_dir, tmp_path
+    ):
+        """A run that failed pre-upgrade never reached the checks phase:
+        its pre-upgrade entries are the whole assertions list, and the
+        verdict_reason explains the abort."""
+        state = complete_state(
+            tmp_path, verdict="fail",
+            pre_upgrade_assertions=[
+                {"id": "pre_upgrade.packages_present[1]", "status": "fail",
+                 "detail": "'uv-never-installed' is NOT installed before "
+                           "the upgrade"},
+            ],
+            assertions=[],
+        )
+        state["verdict_reason"] = (
+            "1 of 1 pre-upgrade assertion(s) failed: "
+            "pre_upgrade.packages_present[1]: 'uv-never-installed' is "
+            "NOT installed before the upgrade"
+        )
+        result = report.build_result(state, run_dir)
+        assert [entry["id"] for entry in result["assertions"]] == [
+            "pre_upgrade.packages_present[1]",
+        ]
+        assert result["errors"][0] == {
+            "phase": None, "error": state["verdict_reason"],
+        }
+
     def test_phase_boundary_stop_reason_is_not_attributed_to_a_completed_phase(
         self, run_dir, tmp_path
     ):
@@ -287,7 +344,7 @@ class TestFormatSummary:
                  "detail": "still reference the base codename 'noble'"},
             ],
             assertions=[
-                {"id": "commands[0]", "status": "fail",
+                {"id": "post_upgrade.commands[0]", "status": "fail",
                  "detail": "exit code 1, expected 0"},
             ])
         result = report.build_result(state, run_dir)
@@ -296,7 +353,41 @@ class TestFormatSummary:
         assert "checks:   1 pass, 0 warn, 1 fail, 0 skipped" in text
         assert "[✗] sources_rewritten — still reference the base " \
             "codename 'noble'" in text
-        assert "[✗] commands[0] — exit code 1, expected 0" in text
+        assert ("[✗] post_upgrade.commands[0] — exit code 1, "
+                "expected 0") in text
+
+    def test_summary_counts_and_lists_pre_upgrade_assertions(
+        self, run_dir, tmp_path
+    ):
+        """Spec E: a run that failed pre-upgrade reports its entries —
+        the counts line includes them and every failing one is listed
+        with its prefixed id."""
+        state = complete_state(
+            tmp_path, verdict="fail",
+            checks=[],
+            pre_upgrade_assertions=[
+                {"id": "pre_upgrade.packages_present[0]", "status": "pass",
+                 "detail": "'bash' is installed before the upgrade"},
+                {"id": "pre_upgrade.packages_present[1]", "status": "fail",
+                 "detail": "'uv-never-installed' is NOT installed before "
+                           "the upgrade"},
+            ],
+            assertions=[],
+        )
+        state["verdict_reason"] = (
+            "1 of 2 pre-upgrade assertion(s) failed: "
+            "pre_upgrade.packages_present[1]: 'uv-never-installed' is "
+            "NOT installed before the upgrade"
+        )
+        result = report.build_result(state, run_dir)
+        text = report.format_summary(result, run_dir)
+        assert "assertions: 1 pass, 1 fail, 0 skipped" in text
+        assert ("[✗] pre_upgrade.packages_present[1] — "
+                "'uv-never-installed' is NOT installed before the "
+                "upgrade") in text
+        # the run-level reason names the abort
+        assert "errors:" in text
+        assert "1 of 2 pre-upgrade assertion(s) failed" in text
 
     def test_summary_without_a_run_dir_omits_artifacts(self, tmp_path):
         result = report.build_result(complete_state(tmp_path))
@@ -374,12 +465,15 @@ class TestFormatReport:
 
     @staticmethod
     def reportable_state(tmp_path, run_dir, *, verdict="pass", checks=None,
-                         assertions=None, phase_error=None):
+                         assertions=None, pre_upgrade_assertions=None,
+                         phase_error=None):
         """A finished run state carrying everything the report reads:
         the recorded invocation (INC-4), the effective-sources record
-        (INC-1) and a published subject (INC-3)."""
+        (INC-1), a published subject (INC-3) and the pre-upgrade
+        assertion entries (INC-6)."""
         state = complete_state(tmp_path, verdict=verdict, checks=checks,
                                assertions=assertions,
+                               pre_upgrade_assertions=pre_upgrade_assertions,
                                phase_error=phase_error)
         state["invocation"] = ["upgrade-verify", "run",
                                "--dir", str(run_dir.parent)]
@@ -403,8 +497,8 @@ class TestFormatReport:
     ):
         state = self.reportable_state(
             tmp_path, run_dir, checks=all_checks(),
-            assertions=[{"id": "essential_preserved", "status": "pass",
-                         "detail": "nothing removed"}])
+            assertions=[{"id": "post_upgrade.essential_preserved",
+                         "status": "pass", "detail": "nothing removed"}])
         (run_dir / "manifest.yaml").write_text(
             RICH_MANIFEST_YAML, encoding="utf-8")
         text = self.render(tmp_path, run_dir, state)
@@ -589,11 +683,11 @@ class TestFormatReport:
 
     def test_every_declared_assertion_is_listed(self, run_dir, tmp_path):
         assertions = [
-            {"id": "packages_present[0]", "status": "pass",
+            {"id": "post_upgrade.packages_present[0]", "status": "pass",
              "detail": "'ubuntu-desktop' is installed after the upgrade"},
-            {"id": "packages_absent[1]", "status": "pass",
+            {"id": "post_upgrade.packages_absent[1]", "status": "pass",
              "detail": "'cups' is absent after the upgrade"},
-            {"id": "commands[0]", "status": "fail",
+            {"id": "post_upgrade.commands[0]", "status": "fail",
              "detail": "'lsb_release -cs': exit code 1, expected 0"},
         ]
         state = self.reportable_state(
@@ -604,6 +698,41 @@ class TestFormatReport:
         for entry in assertions:
             assert (f"- **{entry['id']}** — {entry['status']}: "
                     f"{entry['detail']}") in text
+
+    def test_pre_upgrade_assertions_render_in_the_assertions_section(
+        self, run_dir, tmp_path
+    ):
+        """Spec E: the Assertions section lists the pre-upgrade
+        checkpoint's entries (first — evaluation order) alongside the
+        post-upgrade ones; a failing one also lands in Failures."""
+        state = self.reportable_state(
+            tmp_path, run_dir, verdict="fail",
+            checks=all_checks()[:1],
+            pre_upgrade_assertions=[
+                {"id": "pre_upgrade.packages_present[0]", "status": "pass",
+                 "detail": "'bash' is installed before the upgrade"},
+                {"id": "pre_upgrade.services_active[0]", "status": "fail",
+                 "detail": "service 'sshd': systemctl is-active exited 3 "
+                           "(inactive)"},
+            ],
+            assertions=[
+                {"id": "post_upgrade.essential_preserved", "status": "pass",
+                 "detail": "nothing removed"},
+            ])
+        text = self.render(tmp_path, run_dir, state)
+        assertions = text.split("## Assertions", 1)[1].split("##", 1)[0]
+        assert ("- **pre_upgrade.packages_present[0]** — pass: "
+                "'bash' is installed before the upgrade") in assertions
+        assert ("- **pre_upgrade.services_active[0]** — fail: "
+                "service 'sshd': systemctl is-active exited 3 "
+                "(inactive)") in assertions
+        # the pre-upgrade entry precedes the post-upgrade one
+        assert assertions.index("pre_upgrade.packages_present[0]") < \
+            assertions.index("post_upgrade.essential_preserved")
+        # the failing pre-upgrade entry is a Failures bullet too
+        failures = text.split("## Failures", 1)[1]
+        assert ("**pre_upgrade.services_active[0]** (assertion)") \
+            in failures
 
     def test_no_assertions_render_a_note(self, run_dir, tmp_path):
         state = self.reportable_state(tmp_path, run_dir,
@@ -620,21 +749,22 @@ class TestFormatReport:
                                "'noble'"}
         state = self.reportable_state(
             tmp_path, run_dir, verdict="fail", checks=checks,
-            assertions=[{"id": "commands[0]", "status": "fail",
+            assertions=[{"id": "post_upgrade.commands[0]",
+                         "status": "fail",
                          "detail": "exit code 1, expected 0"}])
         text = self.render(tmp_path, run_dir, state)
         assert "## Failures" in text
         assert ("- **sources_rewritten** (check): still reference the "
                 "base codename 'noble'") in text
-        assert "- **commands[0]** (assertion): exit code 1, expected 0" \
-            in text
+        assert ("- **post_upgrade.commands[0]** (assertion): exit "
+                "code 1, expected 0") in text
 
     def test_no_failures_section_when_nothing_failed(self, run_dir,
                                                      tmp_path):
         state = self.reportable_state(
             tmp_path, run_dir, checks=all_checks(),
-            assertions=[{"id": "essential_preserved", "status": "pass",
-                         "detail": "ok"}])
+            assertions=[{"id": "post_upgrade.essential_preserved",
+                         "status": "pass", "detail": "ok"}])
         text = self.render(tmp_path, run_dir, state)
         assert "## Failures" not in text
 

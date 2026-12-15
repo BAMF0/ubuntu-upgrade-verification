@@ -115,25 +115,25 @@ recorded), then provisions the instance and walks the phases, streaming a
 live checklist:
 
 ```
-[▶]  1/14  provision container (image: ubuntu:24.04)  running 2.1s
+[▶]  1/15  provision container (image: ubuntu:24.04)  running 2.1s
   · creating container 'uv-…' from 'ubuntu:24.04' on pool 'workshop'
         - retrieving image: 40%
         - retrieving image: 80%
         - retrieving image: 100%
-[✓]  1/14  provision container (image: ubuntu:24.04)  done 1m08s
-[✓]  2/14  after_provision hooks (1 command)  done 0.4s
-[✓]  4/14  baseline (apt update && apt full-upgrade)  done 2m05s
+[✓]  1/15  provision container (image: ubuntu:24.04)  done 1m08s
+[✓]  2/15  after_provision hooks (1 command)  done 0.4s
+[✓]  4/15  baseline (apt update && apt full-upgrade)  done 2m05s
         - Need to get 45.7 MB of archives.
         - Fetched 45.7 MB in 4s (11.4 MB/s)
         - Unpacking libc6 (2.39-0ubuntu8) ...
         - Setting up libc6 (2.39-0ubuntu8) ...
-[✓]  8/14  upgrade (attempts: 1)  done 3m12s
+[✓]  9/15  upgrade (attempts: 1)  done 3m12s
         - release-upgrader started
         - upgrading from noble to resolute
         - rewriting apt sources
         - installing upgrades (commit returned True)
         - upgrade process exited with code 0
-[✓] 14/14  verdict (result.json + summary)  done 0.1s
+[✓] 15/15  verdict (result.json + summary)  done 0.1s
 
 == upgrade-verify summary — run noble-lts-2026-12-11T09-42-11 ==
 verdict: pass
@@ -182,13 +182,19 @@ where it covers the phase, else from the fixed internal default:
 | 5 | `reboot emulation` (instance stop/start) | 5m (fixed) |
 | 6 | `after_baseline` hooks | `timeouts.hook` (10m) |
 | 7 | `snapshot pre-upgrade` (+ pre-state collection) | 10m (fixed) |
-| 8 | `upgrade` (attempts: `1 + retries`) | `timeouts.upgrade` (4h) per attempt |
-| 9 | `snapshot post-upgrade` | 10m (fixed) |
-| 10 | `after_upgrade` hooks | `timeouts.hook` (10m) |
-| 11 | `reboot emulation` (instance stop/start) | 5m (fixed) |
-| 12 | `health probe` | `timeouts.probe` (5m) |
-| 13 | `checks + assertions` | 10m (fixed) |
-| 14 | `verdict` (result.json + summary) | 60s (fixed) |
+| 8 | `pre-upgrade assertions` (evaluates `assertions.pre_upgrade`) | 10m (fixed) |
+| 9 | `upgrade` (attempts: `1 + retries`) | `timeouts.upgrade` (4h) per attempt |
+| 10 | `snapshot post-upgrade` | 10m (fixed) |
+| 11 | `after_upgrade` hooks | `timeouts.hook` (10m) |
+| 12 | `reboot emulation` (instance stop/start) | 5m (fixed) |
+| 13 | `health probe` | `timeouts.probe` (5m) |
+| 14 | `checks + assertions` | 10m (fixed) |
+| 15 | `verdict` (result.json + summary) | 60s (fixed) |
+
+A failing `pre_upgrade` assertion ends the run at phase 8 with verdict
+`fail` before the upgrade — the container, the snapshots and all
+artifacts are kept (see
+[verification.md](verification.md#the-pre-upgrade-checkpoint)).
 
 The baseline and its reboot emulation exist because `do-release-upgrade`
 refuses to start when upgradable packages are pending or
@@ -449,7 +455,9 @@ between the kind and the timestamp, e.g.
   no-op-detection mode, `attempts_used`, `retried`, `exit_code`, one entry
   per attempt) and `subject` (the tested subject's identity — see the
   `subject/` bullet below); the health probe records `health_probe`; the
-  checks phase records `checks`/`assertions` (one entry each with status
+  pre-upgrade assertions phase records `pre_upgrade_assertions` (one
+  entry per declared pre-upgrade assertion); the checks phase records
+  `checks`/`assertions` (one entry each with status
   and detail).
 - **`events.jsonl`** — append-only event log: `phase` transitions, `log`
   progress lines, `substep` lines for the upgrade's sub-steps (parsed from
@@ -473,7 +481,9 @@ between the kind and the timestamp, e.g.
   string/server/alias), `base`/`target` (release + codename), the
   `upgrader` command record, the `subject` identity (passed through from
   `state.json`), `upgrades` (attempts, retried), the
-  individually reported `checks` and `assertions`, `verdict`, `errors`,
+  individually reported `checks` and `assertions` (both checkpoints'
+  entries in evaluation order, ids prefixed `pre_upgrade.`/
+  `post_upgrade.`), `verdict`, `errors`,
   `snapshots` and `artifacts` paths. Each `errors` entry names the
   phase it belongs to, except a clean-stop reason (`stopped`,
   `no_upgrade`), which is run-level and carries `"phase": null` — no

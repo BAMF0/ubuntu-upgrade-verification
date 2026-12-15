@@ -25,7 +25,7 @@ script ``tests/real_upgrade_smoke.py`` (not collected by pytest).
   probe, whole-project ``clean --all``.
 * ``test_run_provisions_and_status_watches`` (increment 4): a real
   ``run`` provisions an ubuntu:24.04 container, streams the checklist,
-  and — with increment 7 in place — completes all fourteen phases with
+  and — with increment 7 in place — completes all fifteen phases with
   verdict ``pass``; separate ``status`` / ``status --watch``
   invocations render the run from its state.json/events.jsonl — the
   watch runs concurrently with the run process.
@@ -176,7 +176,8 @@ def write_run_manifest(
         if packages_hold:
             lines.append(f"  hold: {packages_hold}\n")
     if assertions_packages_present is not None:
-        lines.append("assertions:\n  packages_present: "
+        lines.append("assertions:\n  post_upgrade:\n"
+                     "    packages_present: "
                      f"{assertions_packages_present}\n")
     hook_phases = [("after_provision", hooks_after_provision),
                    ("after_baseline", hooks_after_baseline),
@@ -388,7 +389,7 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
     ``run`` (subprocess) provisions a real ubuntu:24.04 container in a
     unique temp project on the zfs pool, streams the live checklist
     through the stub-upgrade upgrade phase, and — increment 7 in place
-    — completes all fourteen phases with verdict ``pass``. While it is
+    — completes all fifteen phases with verdict ``pass``. While it is
     still running, a SECOND process runs ``status --watch`` and
     follows it live; afterwards a separate ``status`` renders the
     recorded state plus the summary. The container is removed with the
@@ -433,15 +434,15 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         assert "running" in watch_out
         assert "verdict: pass" in watch_out
 
-        # -- the run finished: all fourteen phases done, verdict pass --
+        # -- the run finished: all fifteen phases done, verdict pass --
         run_rc = run_proc.wait(timeout=1500)
         run_out, run_err = run_proc.communicate()
         assert run_rc == cli.EXIT_PASS, run_err
-        assert "[✓]  1/14  provision container (image: ubuntu:24.04)" \
+        assert "[✓]  1/15  provision container (image: ubuntu:24.04)" \
             in run_out
-        assert "[✓] 12/14  health probe" in run_out
-        assert "[✓] 13/14  checks + assertions" in run_out
-        assert "[✓] 14/14  verdict (result.json + summary)" in run_out
+        assert "[✓] 13/15  health probe" in run_out
+        assert "[✓] 14/15  checks + assertions" in run_out
+        assert "[✓] 15/15  verdict (result.json + summary)" in run_out
         assert "        - upgrade process exited with code 0" in run_out
         # the human-readable summary
         assert "== upgrade-verify summary — run noble-lts-" in run_out
@@ -464,7 +465,7 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         assert state["health_probe"]["status"] == "pass"
         statuses = {p["id"]: p["status"] for p in state["phases"]}
         assert set(statuses.values()) == {"done"}
-        assert len(statuses) == 14
+        assert len(statuses) == 15
         # the checks phase recorded all eight checks, all passing
         assert len(state["checks"]) == 8
         assert all(c["status"] == "pass" for c in state["checks"])
@@ -504,7 +505,7 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         assert events[-1]["verdict"] == "pass"
         phase_events = [e for e in events if e["type"] == "phase"]
         assert [e["status"] for e in phase_events] == \
-            ["running", "done"] * 14
+            ["running", "done"] * 15
 
         # -- the container really exists and runs in the temp project ---
         instances = lxd.project_instances(tool_client)
@@ -524,7 +525,7 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         )
         assert status.returncode == 0, status.stderr
         assert "noble-lts-" in status.stdout
-        assert "[✓]  1/14  provision container (image: ubuntu:24.04)" \
+        assert "[✓]  1/15  provision container (image: ubuntu:24.04)" \
             in status.stdout
         assert "verdict: pass" in status.stdout
         assert "== upgrade-verify summary — run noble-lts-" in status.stdout
@@ -586,26 +587,26 @@ def test_run_preconditions_baseline_and_reboot(tmp_path, monkeypatch):
             capture_output=True, text=True, timeout=1500,
         )
         assert run.returncode == cli.EXIT_PASS, run.stderr
-        # all fourteen phases completed on the live checklist
-        assert "[✓]  1/14  provision container (image: ubuntu:24.04)" \
+        # all fifteen phases completed on the live checklist
+        assert "[✓]  1/15  provision container (image: ubuntu:24.04)" \
             in run.stdout
-        assert "[✓]  2/14  after_provision hooks (1 command)" in run.stdout
-        assert "[✓]  3/14  preconditions (flavour seed, sources, " \
+        assert "[✓]  2/15  after_provision hooks (1 command)" in run.stdout
+        assert "[✓]  3/15  preconditions (flavour seed, sources, " \
             "packages)" in run.stdout
-        assert "[✓]  4/14  baseline (apt update && apt full-upgrade)" \
+        assert "[✓]  4/15  baseline (apt update && apt full-upgrade)" \
             in run.stdout
-        assert "[✓]  5/14  reboot emulation (container stop/start)" \
+        assert "[✓]  5/15  reboot emulation (container stop/start)" \
             in run.stdout
-        assert "[✓]  6/14  after_baseline hooks (1 command)" in run.stdout
-        assert "[✓]  7/14  snapshot pre-upgrade" in run.stdout
-        assert "[✓]  8/14  upgrade (attempts: 1)" in run.stdout
-        assert "[✓]  9/14  snapshot post-upgrade" in run.stdout
-        assert "[✓] 10/14  after_upgrade hooks (1 command)" in run.stdout
-        assert "[✓] 11/14  reboot emulation (container stop/start)" \
+        assert "[✓]  6/15  after_baseline hooks (1 command)" in run.stdout
+        assert "[✓]  7/15  snapshot pre-upgrade" in run.stdout
+        assert "[✓]  9/15  upgrade (attempts: 1)" in run.stdout
+        assert "[✓]  10/15  snapshot post-upgrade" in run.stdout
+        assert "[✓] 11/15  after_upgrade hooks (1 command)" in run.stdout
+        assert "[✓] 12/15  reboot emulation (container stop/start)" \
             in run.stdout
-        assert "[✓] 12/14  health probe" in run.stdout
-        assert "[✓] 13/14  checks + assertions" in run.stdout
-        assert "[✓] 14/14  verdict (result.json + summary)" in run.stdout
+        assert "[✓] 13/15  health probe" in run.stdout
+        assert "[✓] 14/15  checks + assertions" in run.stdout
+        assert "[✓] 15/15  verdict (result.json + summary)" in run.stdout
         assert "base codename: noble" in run.stdout
         assert "verdict: pass" in run.stdout
 
@@ -631,7 +632,7 @@ def test_run_preconditions_baseline_and_reboot(tmp_path, monkeypatch):
         ]
         statuses = {p["id"]: p["status"] for p in state["phases"]}
         assert set(statuses.values()) == {"done"}
-        assert len(statuses) == 14
+        assert len(statuses) == 15
         # the health probe recorded its result; the checks all passed
         assert state["health_probe"]["status"] == "pass"
         assert {c["status"] for c in state["checks"]} == {"pass"}
@@ -858,7 +859,7 @@ def test_run_upgrade_timeout_retry_and_snapshots(tmp_path, monkeypatch):
         assert state["snapshots"]["post"]["name"] == "post-upgrade"
         statuses = {p["id"]: p["status"] for p in state["phases"]}
         assert set(statuses.values()) == {"done"}
-        assert len(statuses) == 14
+        assert len(statuses) == 15
         # the retry succeeded and the checks ran against attempt 2's
         # result: everything enabled passed
         assert {c["status"] for c in state["checks"]} == {"pass"}
@@ -986,12 +987,13 @@ def test_run_failing_variant_and_compare(tmp_path, monkeypatch):
         # the summary names the failing assertion and the aggregating
         # check; the phases themselves all completed
         assert "verdict: fail" in run.stdout
-        assert "[✗] packages_present[0] — 'uv-never-installed' is NOT " \
-            "installed after the upgrade" in run.stdout
+        assert ("[✗] post_upgrade.packages_present[0] — "
+                "'uv-never-installed' is NOT "
+                "installed after the upgrade") in run.stdout
         assert "[✗] assertions_pass — 1 of 2 declarative assertion(s) " \
             "failed" in run.stdout
-        assert "[✓] 13/14  checks + assertions" in run.stdout
-        assert "[✓] 14/14  verdict (result.json + summary)" in run.stdout
+        assert "[✓] 14/15  checks + assertions" in run.stdout
+        assert "[✓] 15/15  verdict (result.json + summary)" in run.stdout
 
         run_dir = sorted(p for p in (testing_dir / "runs").iterdir())[0]
         state = json.loads((run_dir / "state.json").read_text())
@@ -1000,7 +1002,7 @@ def test_run_failing_variant_and_compare(tmp_path, monkeypatch):
         assert set(statuses.values()) == {"done"}
         # the failing assertion + the aggregating check are recorded
         assertion = next(a for a in state["assertions"]
-                         if a["id"] == "packages_present[0]")
+                         if a["id"] == "post_upgrade.packages_present[0]")
         assert assertion["status"] == "fail"
         failed_checks = {c["id"] for c in state["checks"]
                          if c["status"] == "fail"}
