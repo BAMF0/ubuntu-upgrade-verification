@@ -86,6 +86,20 @@ whichever exist), pushed into the instance as `/subject`, and its
 codename in `Sources:From` — a local run that could only be a no-op is
 rejected at manifest load, not mid-run.
 
+At delivery time the run records the checkout's identity in its
+`state.json` (`subject`): the git repo URL, commit, branch and dirty
+flag (when the checkout is a git repository) plus a deterministic sha256
+content digest of the delivered payload — identical content digests
+identically however file metadata differs. A dirty checkout's `git diff`
+is stored as `subject/local.diff` in the run directory, so the exact
+tested tree is reconstructible (commit + diff); untracked files are
+covered by the digest but not by the diff. Capture is best-effort and
+read-only over the checkout: a non-git checkout (or a missing `git`
+binary) records the digest only, and identity capture never fails the
+run. For `published`/`proposed` the recorded identity is instead the
+installed `do-release-upgrade` package version + channel (see
+[commands.md](commands.md#run-artifacts)).
+
 ## Manifest reference
 
 ### `lxd`

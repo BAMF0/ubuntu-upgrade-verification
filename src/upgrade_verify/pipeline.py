@@ -49,7 +49,16 @@ with verdict ``aborted`` (upgrade-verify is built incrementally):
   same treatment: the poll loop tails ``apt-term.log`` alongside
   ``main.log`` (one exec per tick) and emits at most one throttled
   install-progress substep per tick, plus a heartbeat substep when
-  neither log produced anything for ~30 s.
+  neither log produced anything for ~30 s;
+* spec C (subject identity): the upgrade phase records a ``subject``
+  in the run state at delivery time — the local checkout's git
+  repo/commit/branch/dirty plus a deterministic payload digest (the
+  diff stored under ``subject/local.diff`` when the tree is dirty;
+  each attempt's delivery overwrites the earlier capture), or the
+  installed upgrader's package version + channel for
+  published/proposed (captured once at phase start, post-baseline —
+  the baseline ``full-upgrade`` may have upgraded it after
+  preconditions; best-effort, never fails the phase).
 
 On every phase transition the executor appends an ``events.jsonl`` line
 and atomically rewrites ``state.json`` (see :mod:`upgrade_verify.state`),
@@ -1427,12 +1436,53 @@ def _archive_attempt_logs(
     ctx.log(f"attempt {number} logs archived to logs/{prefix}/")
 
 
+def _capture_local_subject(ctx: PhaseContext, checkout: str,
+                           number: int) -> None:
+    """Record the local checkout's identity at the delivery moment
+    (spec C): git repo/commit/branch/dirty (best-effort — a non-git
+    checkout or a missing ``git`` binary records the digest only) plus
+    the payload digest, and the stored diff at
+    ``subject/local.diff`` when the tree is dirty. The capture never
+    fails the delivery: any failure logs and records what it got.
+    """
+    from . import upgrader
+
+    subject: dict[str, Any] = {"type": "local"}
+    try:
+        subject["digest"] = upgrader.payload_digest(checkout)
+    except (OSError, upgrader.SubjectError) as exc:
+        ctx.log(f"attempt {number}: could not digest the local subject "
+                f"(best-effort): {exc}")
+        subject["digest"] = None
+    identity = upgrader.git_identity(checkout)
+    if identity is not None:
+        subject.update(identity)
+        if identity["dirty"]:
+            diff = upgrader.git_diff(checkout)
+            if diff is not None:
+                ctx.store.write_file(state_module.SUBJECT_DIFF_RELATIVE,
+                                     diff)
+                subject["diff"] = state_module.SUBJECT_DIFF_RELATIVE
+    # Overwrites any earlier attempt's capture: the identity of the
+    # payload at the final delivery is what the run reports (spec C).
+    ctx.update_state(subject=subject)
+    if identity is None:
+        git_state = "not a git checkout"
+    else:
+        git_state = (f"git {identity['commit']} on {identity['branch']}, "
+                     + ("dirty" if identity["dirty"] else "clean"))
+    ctx.log(f"attempt {number}: subject identity recorded — {git_state}, "
+            f"payload sha256:{subject['digest']}")
+
+
 def _deliver_local_subject(
     ctx: PhaseContext, instance: Any, number: int
 ) -> None:
     """Tar the checkout on the host, push it, extract it to ``/subject``
     (proposal §2.5). Runs per attempt: a retry's snapshot restore also
-    reverts the previous delivery."""
+    reverts the previous delivery. Each delivery captures the
+    checkout's subject identity first (spec C: identity at the delivery
+    moment), overwriting the previous attempt's capture."""
     from . import lxd, upgrader
 
     local = ctx.manifest.upgrade.local
@@ -1441,6 +1491,7 @@ def _deliver_local_subject(
         tarball = upgrader.tar_local_subject(local.dir)
     except upgrader.SubjectError as exc:
         raise PhaseError(str(exc)) from exc
+    _capture_local_subject(ctx, local.dir, number)
     ctx.log(f"attempt {number}: pushing the local subject "
             f"({len(tarball)} bytes) into the container")
     try:
@@ -1610,13 +1661,63 @@ def _run_upgrade_attempt(
     return finish(OUTCOME_FAILED, error=poll.error)
 
 
+def _capture_published_subject(
+    ctx: PhaseContext, instance: Any, manifest: Manifest
+) -> None:
+    """Record the installed upgrader's package version + channel (spec C).
+
+    ``dpkg-query -W -f='${Version}' ubuntu-release-upgrader-core`` in
+    the container, once at upgrade-phase start — post-baseline,
+    pre-launch: the baseline's ``full-upgrade`` can upgrade the package
+    after preconditions, and what must be recorded is the version the
+    attempt actually runs. Best-effort: a failed query (the package
+    may not be installed in a minimal image) records ``version: null``
+    and never fails the phase.
+    """
+    from . import lxd
+
+    version: str | None = None
+    try:
+        result = lxd.run_command(instance, [
+            "dpkg-query", "-W", "-f=${Version}",
+            "ubuntu-release-upgrader-core",
+        ])
+    except Exception as exc:
+        ctx.log(f"upgrade phase: cannot determine the upgrader package "
+                f"version (best-effort): {exc}")
+    else:
+        if result.exit_code == 0:
+            version = result.stdout.strip() or None
+        if version is None:
+            detail = result.stderr.strip() or "no version reported"
+            ctx.log("upgrade phase: cannot determine the upgrader package "
+                    "version (best-effort): dpkg-query exited with code "
+                    f"{result.exit_code} ({detail})")
+    if manifest.upgrade.upgrader == "proposed":
+        channel = "proposed pocket"
+    else:
+        channel = "release pocket"
+    ctx.update_state(subject={
+        "type": manifest.upgrade.upgrader,
+        "channel": channel,
+        "version": version,
+    })
+    ctx.log(f"upgrade phase: subject identity recorded — "
+            f"do-release-upgrade {version or '?'} ({channel})")
+
+
 def _phase_upgrade(ctx: PhaseContext) -> None:
     """Run the subject, retrying from the pre-upgrade snapshot.
 
     Per attempt (bounded by ``timeouts.upgrade``): the no-op preflight
     (published/proposed), the local delivery (local), the detached
     runner and the poll loop; every attempt's logs are archived to
-    ``logs/attempt-N/`` before any snapshot restore. A ``-c`` no-op
+    ``logs/attempt-N/`` before any snapshot restore. The subject's
+    identity is recorded into the run state (spec C) — for
+    published/proposed once at phase start (the installed
+    ``do-release-upgrade`` package version + channel, post-baseline,
+    pre-launch), for local per delivery (git fields + payload digest,
+    the final attempt's capture prevailing). A ``-c`` no-op
     stops the whole run cleanly (verdict ``no_upgrade``); an exhausted
     retry budget fails the phase with the last attempt's error. An
     out-of-band stop (inc. "stop") ends the run cleanly with verdict
@@ -1656,6 +1757,17 @@ def _phase_upgrade(ctx: PhaseContext) -> None:
             f"{max_attempts} attempt(s) (retries: {manifest.retries}), "
             f"per-attempt timeout "
             f"{manifest_module.format_duration(per_attempt)}")
+
+    # -- subject identity, published/proposed (spec C): captured once,
+    #    at phase start (post-baseline, pre-launch — see the capture
+    #    helper). The guards mirror the attempt-loop head so a
+    #    cancelled/already-stopped phase records nothing and execs
+    #    nothing; the local subject's identity is captured per attempt
+    #    by its delivery instead.
+    if (not ctx.cancel_event.is_set()
+            and not _stop_requested(ctx)
+            and manifest.upgrade.upgrader != "local"):
+        _capture_published_subject(ctx, instance, manifest)
 
     last_error = "the upgrade failed"
     for number in range(1, max_attempts + 1):

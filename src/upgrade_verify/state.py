@@ -9,6 +9,8 @@ One run of the pipeline owns one directory (proposal §5):
 ├── result.json    # the verification result (proposal §5; inc. 7)
 ├── stop-requested # out-of-band stop marker (verb `stop`; inc. "stop")
 ├── states/        # collected container states: pre.json / post.json
+├── subject/       # subject-identity artifacts: local.diff — the dirty
+│                  # local checkout's git diff, written at delivery time
 └── logs/          # per-phase logs: baseline.log, flavour.log, packages.log,
                    # sources.before.txt / sources.after.txt, sources.log,
                    # hooks/<phase>.<n>.log, and — from increment 6 —
@@ -63,6 +65,13 @@ LOGS_DIR_NAME = "logs"
 #: Per-run collected-state directory (proposal §5 RunDir:
 #: ``states/{pre,post}.json`` — the compare phase's inputs).
 STATES_DIR_NAME = "states"
+#: Per-run subject-identity directory (the upgrade subject's identity
+#: artifacts; the dirty local checkout's stored git diff lives at
+#: ``subject/local.diff``).
+SUBJECT_DIR_NAME = "subject"
+#: The dirty local checkout's stored ``git diff``, relative to the run
+#: directory (written at delivery time via :meth:`RunStore.write_file`).
+SUBJECT_DIFF_RELATIVE = f"{SUBJECT_DIR_NAME}/local.diff"
 #: Per-run JSON result (written when the run finishes; proposal §5).
 RESULT_FILE_NAME = "result.json"
 #: Out-of-band stop-request marker (verb ``stop``; existence-only —
@@ -241,6 +250,11 @@ def states_dir(run_dir: str | Path) -> Path:
     return Path(run_dir) / STATES_DIR_NAME
 
 
+def subject_dir(run_dir: str | Path) -> Path:
+    """The run's ``subject/`` directory (identity artifacts)."""
+    return Path(run_dir) / SUBJECT_DIR_NAME
+
+
 def result_path(run_dir: str | Path) -> Path:
     """The run's ``result.json`` path (proposal §5)."""
     return Path(run_dir) / RESULT_FILE_NAME
@@ -403,6 +417,10 @@ class RunStore:
         return states_dir(self.run_dir)
 
     @property
+    def subject_path(self) -> Path:
+        return subject_dir(self.run_dir)
+
+    @property
     def result_path(self) -> Path:
         return result_path(self.run_dir)
 
@@ -443,6 +461,24 @@ class RunStore:
             path.parent.mkdir(parents=True, exist_ok=True)
             mode = "a" if append else "w"
             with path.open(mode, encoding="utf-8") as stream:
+                stream.write(text)
+        except OSError as exc:
+            raise StateError(f"cannot write {path}: {exc}") from exc
+        return path
+
+    def write_file(self, relative: str, text: str) -> Path:
+        """Write raw text to ``<run-dir>/<relative>`` (no ``logs/``
+        prefix, no JSON encoding).
+
+        Mirrors :meth:`write_log`'s parent-directory creation for
+        artifacts that live outside ``logs/`` — e.g. the local
+        subject's stored diff at ``subject/local.diff``; returns the
+        written path.
+        """
+        path = self.run_dir / relative
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("w", encoding="utf-8") as stream:
                 stream.write(text)
         except OSError as exc:
             raise StateError(f"cannot write {path}: {exc}") from exc

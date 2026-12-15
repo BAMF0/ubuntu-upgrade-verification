@@ -17,7 +17,15 @@ unit-testable:
 * :func:`tar_local_subject` — the local subject's delivery payload: a
   gzipped tar of the checkout's ``DistUpgrade/``, ``data/`` and
   ``do-release-upgrade`` members (proposal §2.5; the pipeline pushes
-  and extracts it to ``/subject``).
+  and extracts it to ``/subject``), enumerated by :func:`iter_payload`;
+* :func:`iter_payload` / :func:`payload_digest` — the payload's
+  member enumeration (shared by the tarball builder and the digest) and
+  its deterministic content digest (spec C: sha256 over the sorted
+  ``(arcname, sha256(content))`` pairs of the delivered members, tar
+  metadata excluded; symlinks hash their readlink target);
+* :func:`git_identity` / :func:`git_diff` — best-effort, read-only git
+  queries about the checkout (``None`` when it is not a git checkout or
+  the ``git`` binary is missing — the caller records the digest only).
 
 Container-side paths are constants here so the pipeline, the tests and
 the docs agree on them.
@@ -25,11 +33,16 @@ the docs agree on them.
 
 from __future__ import annotations
 
+import hashlib
 import io
+import os
 import re
 import shlex
+import subprocess
 import tarfile
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 from . import manifest as manifest_module
 from .manifest import Manifest, UpgraderCommand
@@ -148,12 +161,16 @@ def launch_argv(command: UpgraderCommand) -> list[str]:
     ]
 
 
-def tar_local_subject(checkout_dir: str | Path) -> bytes:
-    """Gzip-tar the local checkout's delivery members (§2.5).
+def iter_payload(checkout_dir: str | Path) -> Iterator[tuple[str, Path]]:
+    """Enumerate the delivery payload's members (spec C).
 
-    Only the members the upgrader needs ship into the container
-    (``DistUpgrade/``, ``data/``, ``do-release-upgrade`` — whatever
-    exists), keeping the tarball small and snapshot-safe. Raises
+    Yields ``(arcname, path)`` for every regular file and symlink under
+    the checkout's :data:`TARBALL_MEMBERS` (whichever exist), recursing
+    into directories with each level's entries sorted by name so the
+    enumeration is deterministic. Symlinks are members even when they
+    point at a directory (the tarball stores them as symlinks, never
+    dereferenced); directories and empty subtrees are not members —
+    extracting a file member recreates its parent directories. Raises
     :class:`SubjectError` for a missing checkout or one with none of
     the members.
     """
@@ -169,16 +186,162 @@ def tar_local_subject(checkout_dir: str | Path) -> bytes:
             f"local subject checkout '{checkout_dir}' contains none of "
             f"{', '.join(TARBALL_MEMBERS)}"
         )
+    for name in members:
+        yield from _iter_member(checkout, name)
+
+
+def _iter_member(checkout: Path, name: str) -> Iterator[tuple[str, Path]]:
+    """One member's ``(arcname, path)`` pairs — files and symlinks."""
+    path = checkout / name
+    if path.is_symlink() or path.is_file():
+        yield name, path
+        return
+    if not path.is_dir():
+        return  # sockets/FIFOs/devices carry no payload content
+    for child in sorted(path.iterdir(), key=lambda item: item.name):
+        yield from _iter_member(checkout, f"{name}/{child.name}")
+
+
+def payload_digest(checkout_dir: str | Path) -> str:
+    """A deterministic sha256 over the delivered payload's content.
+
+    The digest hashes the sorted ``(arcname, sha256(content))`` pairs
+    of exactly the members :func:`iter_payload` enumerates — the same
+    members :func:`tar_local_subject` packs: regular files hash their
+    bytes, symlinks their readlink target, and nothing else
+    contributes (tar metadata — uid/gid/mtime/mode — never enters it).
+    Two checkouts with identical content digest identically however
+    their metadata differs; a changed member changes the digest.
+    """
+    pairs = sorted((arcname, _member_sha256(path))
+                   for arcname, path in iter_payload(checkout_dir))
+    digest = hashlib.sha256()
+    for arcname, member_sha in pairs:
+        digest.update(arcname.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(member_sha.encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _member_sha256(path: Path) -> str:
+    """One member's content hash: file bytes, or the link target."""
+    member = hashlib.sha256()
+    if path.is_symlink():
+        member.update(os.readlink(path).encode("utf-8"))
+    else:
+        member.update(path.read_bytes())
+    return member.hexdigest()
+
+
+def tar_local_subject(checkout_dir: str | Path) -> bytes:
+    """Gzip-tar the local checkout's delivery members (§2.5).
+
+    Only the members the upgrader needs ship into the container
+    (``DistUpgrade/``, ``data/``, ``do-release-upgrade`` — whatever
+    exists), keeping the tarball small and snapshot-safe. The members
+    come from the same enumeration as the payload digest
+    (:func:`iter_payload`), each written as an explicit
+    :class:`tarfile.TarInfo` that carries only the payload-relevant
+    facts — the type, the size and the permission bits (the executable
+    bit must survive extraction) — and never uid/gid/mtime. Raises
+    :class:`SubjectError` for a missing checkout or one with none of
+    the members.
+    """
     buffer = io.BytesIO()
     try:
         with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
-            for name in members:
-                tar.add(checkout / name, arcname=name)
+            for arcname, path in iter_payload(checkout_dir):
+                info = _tar_info(arcname, path)
+                if path.is_symlink():
+                    tar.addfile(info)
+                else:
+                    with path.open("rb") as stream:
+                        tar.addfile(info, stream)
     except (OSError, tarfile.TarError) as exc:
         raise SubjectError(
             f"cannot pack the local subject checkout '{checkout_dir}': {exc}"
         ) from exc
     return buffer.getvalue()
+
+
+def _tar_info(arcname: str, path: Path) -> tarfile.TarInfo:
+    """A metadata-free TarInfo for one payload member.
+
+    The executable bit is the one mode fact that must survive
+    extraction (``do-release-upgrade`` stays runnable); uid/gid/mtime
+    stay at the :class:`tarfile.TarInfo` defaults, so the tarball —
+    like the digest — describes content, not the checkout's ownership
+    or timestamps.
+    """
+    info = tarfile.TarInfo(arcname)
+    if path.is_symlink():
+        info.type = tarfile.SYMTYPE
+        info.linkname = os.readlink(path)
+        return info
+    stat = path.stat()
+    info.size = stat.st_size
+    info.mode = stat.st_mode & 0o7777
+    return info
+
+
+def git_identity(
+    checkout_dir: str | Path,
+    *,
+    run: Callable[..., Any] = subprocess.run,
+) -> dict[str, Any] | None:
+    """The checkout's git identity, best-effort (spec C).
+
+    ``{repo, commit, branch, dirty}`` from read-only queries (``remote
+    get-url origin``, ``rev-parse HEAD``, ``rev-parse --abbrev-ref
+    HEAD``, ``status --porcelain`` — dirty when it reports anything).
+    ``repo`` is ``None`` when the checkout has no ``origin`` remote.
+    Returns ``None`` — the caller then records the payload digest only
+    — when the directory is not a git checkout (no resolvable HEAD) or
+    the ``git`` binary is unavailable; no query failure raises.
+    """
+    checkout = Path(checkout_dir)
+
+    def query(*argv: str) -> str | None:
+        try:
+            result = run(["git", "-C", str(checkout), *argv],
+                         capture_output=True, text=True, check=False)
+        except OSError:
+            return None
+        if result.returncode != 0:
+            return None
+        return result.stdout.strip()
+
+    commit = query("rev-parse", "HEAD")
+    if commit is None:
+        return None
+    return {
+        "repo": query("remote", "get-url", "origin"),
+        "commit": commit,
+        "branch": query("rev-parse", "--abbrev-ref", "HEAD"),
+        "dirty": bool(query("status", "--porcelain")),
+    }
+
+
+def git_diff(
+    checkout_dir: str | Path,
+    *,
+    run: Callable[..., Any] = subprocess.run,
+) -> str | None:
+    """The checkout's ``git diff``, or ``None`` on any failure.
+
+    The diff records the tracked modifications; untracked files are in
+    the payload digest but not in the diff (spec C accepts the
+    asymmetry — the digest is authoritative, the diff a convenience).
+    """
+    try:
+        result = run(["git", "-C", str(Path(checkout_dir)), "diff"],
+                     capture_output=True, text=True, check=False)
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout
 
 
 def subject_command(manifest: Manifest) -> UpgraderCommand:

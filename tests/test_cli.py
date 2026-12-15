@@ -1325,6 +1325,9 @@ class TestRunVerb:
                     fake_lxd.FakeExecResult(0, ""),          # marker gone
                     # pre-upgrade snapshot: state collection
                     fake_lxd.FakeExecResult(0, pre_state),
+                    # upgrade: subject-identity version query (spec C),
+                    # captured once at phase start, before the preflight
+                    fake_lxd.FakeExecResult(0, "1:24.04.10\n"),
                     # upgrade attempt
                     preflight,                               # -c preflight
                     fake_lxd.FakeExecResult(0, ""),          # rm markers

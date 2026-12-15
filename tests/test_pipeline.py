@@ -20,6 +20,7 @@ from upgrade_verify import lxd
 from upgrade_verify import manifest as manifest_module
 from upgrade_verify import pipeline, sources as sources_module
 from upgrade_verify import state as state_module
+from upgrade_verify import upgrader
 from upgrade_verify.manifest import PackagesBlock, SourcesBlock
 from tests import fake_lxd
 from tests.conftest import (
@@ -1891,6 +1892,7 @@ class TestUpgradePhaseSuccess:
                     "2026-12-11 09:00:01,401 DEBUG Upgrading from noble "
                     "to resolute\n")
         instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, "1:24.04.10\n"),   # dpkg-query
             fake_lxd.FakeExecResult(0, "New release '26.04' available.\n"),
             fake_lxd.FakeExecResult(0, ""),                      # rm
             fake_lxd.FakeExecResult(0, ""),                      # launch
@@ -1918,11 +1920,17 @@ class TestUpgradePhaseSuccess:
             "duration": upgrade["attempts"][0]["duration"],
             "logs": "logs/attempt-1",
         }]
-        # the no-op preflight really ran first
-        assert list(instance.execute_calls[0][0]) == \
+        # the subject identity: the installed upgrader's version +
+        # channel, captured once at phase start (spec C)
+        assert ctx.state["subject"] == {
+            "type": "published", "channel": "release pocket",
+            "version": "1:24.04.10",
+        }
+        # the no-op preflight really ran first (after the capture)
+        assert list(instance.execute_calls[1][0]) == \
             ["do-release-upgrade", "-c"]
         # the runner was launched detached (one exec that returns at once)
-        launch_argv = instance.execute_calls[2][0]
+        launch_argv = instance.execute_calls[3][0]
         assert launch_argv[0] == "sh" and launch_argv[1] == "-c"
         assert "nohup" in launch_argv[2] and launch_argv[2].endswith("&")
         # per-attempt logs archived for the FINAL attempt too
@@ -1946,6 +1954,7 @@ class TestUpgradePhaseSuccess:
 
     def test_nonzero_exit_code_fails_the_attempt(self, tmp_path: Path):
         instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, "1:24.04.10\n"),   # dpkg-query
             fake_lxd.FakeExecResult(0, ""),                      # -c
             fake_lxd.FakeExecResult(0, ""),                      # rm
             fake_lxd.FakeExecResult(0, ""),                      # launch
@@ -1991,8 +2000,8 @@ class TestUpgradePhaseSuccess:
         import io as _io
         import tarfile as _tarfile
         with _tarfile.open(fileobj=_io.BytesIO(tarball), mode="r:gz") as tar:
-            assert "DistUpgrade" in tar.getnames()
-            assert "data" in tar.getnames()
+            assert "DistUpgrade/dist-upgrade.py" in tar.getnames()
+            assert "data/DistUpgrade.cfg" in tar.getnames()
         extract_argv = instance.execute_calls[0][0]
         assert extract_argv[0] == "sh" and extract_argv[1] == "-c"
         assert "tar -xzf /subject/uv-subject.tar.gz -C /subject" \
@@ -2000,6 +2009,12 @@ class TestUpgradePhaseSuccess:
         # no runtime no-op preflight for the local subject
         assert all("do-release-upgrade" not in " ".join(call[0])
                    for call in instance.execute_calls)
+        # the subject identity: digest only — the fixture checkout is
+        # not a git repository (spec C: best-effort, non-fatal)
+        subject = ctx.state["subject"]
+        assert subject == {"type": "local",
+                           "digest": upgrader.payload_digest(local_subject)}
+        assert not (store.run_dir / "subject").exists()
         upgrade = ctx.state["upgrade"]
         assert upgrade["argv"] == [
             "python3", "/subject/DistUpgrade/dist-upgrade.py",
@@ -2035,6 +2050,7 @@ class TestUpgradePollLoopPaths:
         """An env whose subject is already launched; ``extra_exec``
         scripts the poll's exec results (rc reads, tails, markers)."""
         instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, "1:24.04.10\n"),   # dpkg-query
             fake_lxd.FakeExecResult(0, ""),                      # -c
             fake_lxd.FakeExecResult(0, ""),                      # rm
             fake_lxd.FakeExecResult(0, ""),                      # launch
@@ -2184,16 +2200,20 @@ class TestUpgradeStop:
 
     @staticmethod
     def _planting_run_command(store, monkeypatch):
-        """Wrap ``lxd.run_command`` so the first container exec also
-        drops the stop marker — simulating `stop` from another
-        terminal while the poll loop is between ticks."""
+        """Wrap ``lxd.run_command`` so the first attempt-scoped container
+        exec also drops the stop marker — simulating `stop` from another
+        terminal while the poll loop is between ticks. The
+        subject-identity dpkg-query runs before the attempt loop; the
+        marker must land INSIDE attempt 1 (a marker planted at the
+        capture would be observed at the loop head, before any
+        attempt)."""
         from upgrade_verify import lxd
 
         original = lxd.run_command
         planted = {"done": False}
 
         def run_command(instance, argv, **kwargs):
-            if not planted["done"]:
+            if not planted["done"] and argv[0] != "dpkg-query":
                 planted["done"] = True
                 state_module.request_stop(store.run_dir)
             return original(instance, argv, **kwargs)
@@ -2220,6 +2240,7 @@ class TestUpgradeStop:
         self, tmp_path: Path, monkeypatch
     ):
         instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, "1:24.04.10\n"),   # dpkg-query
             fake_lxd.FakeExecResult(0, ""),                      # -c
             fake_lxd.FakeExecResult(0, ""),                      # rm
             fake_lxd.FakeExecResult(0, ""),                      # launch
@@ -2260,6 +2281,7 @@ class TestUpgradeStop:
             "  upgrade: 30s\n"
         )
         instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, "1:24.04.10\n"),   # dpkg-query
             # attempt 1: subject exits 3
             fake_lxd.FakeExecResult(0, ""),                      # -c
             fake_lxd.FakeExecResult(0, ""),                      # rm
@@ -2313,6 +2335,7 @@ class TestUpgradeRetry:
             "  upgrade: 30s\n"
         )
         instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, "1:24.04.10\n"),   # dpkg-query
             # attempt 1: subject exits 3
             fake_lxd.FakeExecResult(0, ""),                      # -c
             fake_lxd.FakeExecResult(0, ""),                      # rm
@@ -2385,7 +2408,10 @@ class TestUpgradeRetry:
             fake_lxd.FakeExecResult(0, "0\n---\n"),              # tail
             fake_lxd.FakeExecResult(0, ""),                      # dpkg glob
         ]
-        instance_kwargs = {"exec_results": failing + failing}
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, "1:24.04.10\n"),   # dpkg-query (once per phase)
+            *failing, *failing,
+        ]}
         ctx, store, instance, m = upgrade_env(
             tmp_path, manifest_yaml, instance_kwargs=instance_kwargs)
         instance.snapshot_names.append("pre-upgrade")
@@ -2416,7 +2442,10 @@ class TestUpgradeRetry:
             fake_lxd.FakeExecResult(0, "0\n---\n"),              # tail
             fake_lxd.FakeExecResult(0, ""),                      # dpkg glob
         ]
-        instance_kwargs = {"exec_results": failing + failing}
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, "1:24.04.10\n"),   # dpkg-query (once per phase)
+            *failing, *failing,
+        ]}
         ctx, store, instance, m = upgrade_env(
             tmp_path, manifest_yaml, instance_kwargs=instance_kwargs)
         # no pre-upgrade snapshot exists (phase 7 never ran)
@@ -2430,6 +2459,7 @@ class TestUpgradeNoOpDetection:
         self, tmp_path: Path
     ):
         instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, "1:24.04.10\n"),   # dpkg-query
             fake_lxd.FakeExecResult(
                 1, "No new release found.\n"),                   # -c
         ]}
@@ -2448,6 +2478,11 @@ class TestUpgradeNoOpDetection:
         assert ctx.state["verdict_reason"] == \
             "do-release-upgrade -c reported no new release: " \
             "No new release found."
+        # the subject identity was still captured at phase start
+        assert ctx.state["subject"] == {
+            "type": "published", "channel": "release pocket",
+            "version": "1:24.04.10",
+        }
         # the subject was never launched
         assert all("nohup" not in " ".join(call[0])
                    for call in instance.execute_calls)
@@ -2468,7 +2503,8 @@ class TestUpgradeNoOpDetection:
             "  upgrade: 0s\n"
         )
         instance_kwargs = {"exec_results": [
-            fake_lxd.FakeExecResult(1, "No new release found.\n"),
+            fake_lxd.FakeExecResult(0, "1:23.10.1\n"),     # dpkg-query
+            fake_lxd.FakeExecResult(1, "No new release found.\n"),  # -c
         ]}
         ctx, store, instance, m = upgrade_env(
             tmp_path, manifest_yaml, instance_kwargs=instance_kwargs)
@@ -2477,7 +2513,7 @@ class TestUpgradeNoOpDetection:
             run=pipeline._BEHAVIOURS["upgrade"])]
         assert pipeline.Pipeline(ctx, specs).execute() == \
             pipeline.VERDICT_NO_UPGRADE
-        assert list(instance.execute_calls[0][0]) == \
+        assert list(instance.execute_calls[1][0]) == \
             ["do-release-upgrade", "-c", "-d"]
 
     def test_proposed_preflight_mirrors_the_p_channel(self, tmp_path: Path):
@@ -2490,7 +2526,8 @@ class TestUpgradeNoOpDetection:
             "  upgrade: 0s\n"
         )
         instance_kwargs = {"exec_results": [
-            fake_lxd.FakeExecResult(1, "No new release found.\n"),
+            fake_lxd.FakeExecResult(0, "1:24.04.10\n"),   # dpkg-query
+            fake_lxd.FakeExecResult(1, "No new release found.\n"),  # -c
         ]}
         ctx, store, instance, m = upgrade_env(
             tmp_path, manifest_yaml, instance_kwargs=instance_kwargs)
@@ -2499,12 +2536,18 @@ class TestUpgradeNoOpDetection:
             run=pipeline._BEHAVIOURS["upgrade"])]
         assert pipeline.Pipeline(ctx, specs).execute() == \
             pipeline.VERDICT_NO_UPGRADE
-        assert list(instance.execute_calls[0][0]) == \
+        assert list(instance.execute_calls[1][0]) == \
             ["do-release-upgrade", "-c", "-p"]
+        # the proposed channel is the subject's identity channel
+        assert ctx.state["subject"] == {
+            "type": "proposed", "channel": "proposed pocket",
+            "version": "1:24.04.10",
+        }
 
     def test_preflight_failure_is_not_a_no_op(self, tmp_path: Path):
         instance_kwargs = {"exec_results": [
-            fake_lxd.FakeExecResult(2, "something is broken\n"),
+            fake_lxd.FakeExecResult(0, "1:24.04.10\n"),   # dpkg-query
+            fake_lxd.FakeExecResult(2, "something is broken\n"),  # -c
         ]}
         ctx, store, instance, m = upgrade_env(tmp_path,
                                               instance_kwargs=instance_kwargs)
@@ -2515,6 +2558,197 @@ class TestUpgradeNoOpDetection:
             pipeline.VERDICT_FAIL
         assert "preflight failed with exit code 2" \
             in ctx.state["phases"][0]["error"]
+
+
+class TestSubjectIdentity:
+    """Feature C: the upgrade subject's identity is captured at run
+    time — published/proposed once at phase start (dpkg-query,
+    best-effort), local per delivery (git fields + payload digest, the
+    diff stored under ``subject/`` when the tree is dirty)."""
+
+    @staticmethod
+    def _local_manifest(checkout: Path) -> str:
+        return ('image: "ubuntu:24.04"\n'
+                "upgrade:\n"
+                "  upgrader: local\n"
+                f"  local:\n    dir: {checkout}\n")
+
+    LOCAL_SUCCESS_EXEC = [
+        fake_lxd.FakeExecResult(0, ""),                      # extract
+        fake_lxd.FakeExecResult(0, ""),                      # rm
+        fake_lxd.FakeExecResult(0, ""),                      # launch
+        fake_lxd.FakeExecResult(0, "uv-rc:0\n"),             # rc read
+        fake_lxd.FakeExecResult(0, "0\n---\n"),              # tail
+        fake_lxd.FakeExecResult(0, ""),                      # dpkg glob
+    ]
+
+    def test_dirty_local_delivery_records_identity_and_stores_the_diff(
+        self, tmp_path: Path, git_subject: Path
+    ):
+        """The dirty acceptance case: one tracked modification plus one
+        untracked file — the digest covers both (both are packed), the
+        stored diff only the tracked one (spec C's accepted asymmetry:
+        the digest is authoritative, the diff a convenience)."""
+        (git_subject / "DistUpgrade" / "dist-upgrade.py").write_text(
+            "#!/usr/bin/env python3\n# modified mid-branch\n",
+            encoding="utf-8")
+        (git_subject / "DistUpgrade" / "untracked.py").write_text(
+            "never committed\n", encoding="utf-8")
+        ctx, store, instance, m = upgrade_env(
+            tmp_path, self._local_manifest(git_subject),
+            instance_kwargs={"exec_results": list(self.LOCAL_SUCCESS_EXEC)})
+        pipeline._BEHAVIOURS["upgrade"](ctx)
+
+        subject = ctx.state["subject"]
+        assert subject["type"] == "local"
+        assert subject["repo"] == \
+            "https://git.example.invalid/ubuntu-release-upgrader.git"
+        assert subject["commit"]
+        assert subject["branch"] == "uv-tests"
+        assert subject["dirty"] is True
+        assert subject["digest"] == upgrader.payload_digest(git_subject)
+        # the untracked file IS in the digest (it ships in the tarball)
+        (git_subject / "DistUpgrade" / "untracked.py").unlink()
+        assert upgrader.payload_digest(git_subject) != subject["digest"]
+        # the diff landed in the run dir and only has the tracked change
+        diff_path = store.run_dir / state_module.SUBJECT_DIFF_RELATIVE
+        diff = diff_path.read_text(encoding="utf-8")
+        assert "+# modified mid-branch" in diff
+        assert "untracked.py" not in diff
+        # the state names the stored artifact (like an attempt's logs)
+        assert subject["diff"] == state_module.SUBJECT_DIFF_RELATIVE
+
+    def test_clean_local_delivery_marks_clean(self, tmp_path: Path,
+                                              git_subject: Path):
+        ctx, store, instance, m = upgrade_env(
+            tmp_path, self._local_manifest(git_subject),
+            instance_kwargs={"exec_results": list(self.LOCAL_SUCCESS_EXEC)})
+        pipeline._BEHAVIOURS["upgrade"](ctx)
+
+        subject = ctx.state["subject"]
+        assert subject["dirty"] is False
+        assert "diff" not in subject
+        # a clean tree stores no diff artifact at all
+        assert not (store.run_dir / state_module.SUBJECT_DIFF_RELATIVE).exists()
+        assert not (store.run_dir / "subject").exists()
+
+    def test_a_retrys_delivery_overwrites_the_earlier_capture(
+        self, tmp_path: Path, git_subject: Path, monkeypatch
+    ):
+        """B2: each delivery overwrites the subject state, so the FINAL
+        attempt's identity prevails — attempt 1 delivers a clean tree,
+        the checkout is dirtied between attempts, and the recorded
+        identity is attempt 2's (dirty, with the new diff)."""
+        manifest_yaml = self._local_manifest(git_subject) + (
+            "retries: 1\n"
+            "timeouts:\n"
+            "  upgrade: 30s\n"
+        )
+        instance_kwargs = {"exec_results": [
+            # attempt 1: subject exits 9
+            *self.LOCAL_SUCCESS_EXEC[:3],
+            fake_lxd.FakeExecResult(0, "uv-rc:9\n"),             # rc read
+            fake_lxd.FakeExecResult(0, "0\n---\n"),              # tail
+            fake_lxd.FakeExecResult(0, ""),                      # dpkg glob
+            # attempt 2: subject exits 0
+            *self.LOCAL_SUCCESS_EXEC,
+        ]}
+        ctx, store, instance, m = upgrade_env(
+            tmp_path, manifest_yaml, instance_kwargs=instance_kwargs)
+        instance.snapshot_names.append("pre-upgrade")
+
+        original_restore = lxd.restore_snapshot
+
+        def dirtying_restore(instance_arg, name, **kwargs):
+            # the checkout changes between the two deliveries
+            (git_subject / "DistUpgrade" / "dist-upgrade.py").write_text(
+                "#!/usr/bin/env python3\n# dirtied between attempts\n",
+                encoding="utf-8")
+            return original_restore(instance_arg, name, **kwargs)
+
+        monkeypatch.setattr(lxd, "restore_snapshot", dirtying_restore)
+        pipeline._BEHAVIOURS["upgrade"](ctx)
+
+        subject = ctx.state["subject"]
+        assert subject["dirty"] is True  # attempt 2's capture stands
+        diff = (store.run_dir / state_module.SUBJECT_DIFF_RELATIVE
+                ).read_text(encoding="utf-8")
+        assert "+# dirtied between attempts" in diff
+
+    def test_missing_git_binary_records_digest_only(
+        self, tmp_path: Path, local_subject: Path, monkeypatch
+    ):
+        """A missing git binary degrades to digest-only — the delivery
+        and the run proceed (spec C: best-effort, non-fatal)."""
+        def no_git(*args, **kwargs):
+            raise FileNotFoundError("git: not found")
+
+        real_identity = upgrader.git_identity
+        monkeypatch.setattr(
+            upgrader, "git_identity",
+            lambda checkout: real_identity(checkout, run=no_git))
+        ctx, store, instance, m = upgrade_env(
+            tmp_path, self._local_manifest(local_subject),
+            instance_kwargs={"exec_results": list(self.LOCAL_SUCCESS_EXEC)})
+        pipeline._BEHAVIOURS["upgrade"](ctx)
+
+        assert ctx.state["subject"] == {
+            "type": "local",
+            "digest": upgrader.payload_digest(local_subject),
+        }
+
+    def test_failed_dpkg_query_records_a_null_version(
+        self, tmp_path: Path
+    ):
+        """do-release-upgrade's package may be absent from a minimal
+        image: version null, phase never fails (the no-op preflight
+        still ends the run cleanly with verdict no_upgrade)."""
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(                    # dpkg-query
+                1, "", "dpkg-query: no packages found"),
+            fake_lxd.FakeExecResult(1, "No new release found.\n"),  # -c
+        ]}
+        ctx, store, instance, m = upgrade_env(
+            tmp_path, instance_kwargs=instance_kwargs)
+        specs = [pipeline.PhaseSpec(
+            id="upgrade", title="upgrade", timeout=None,
+            run=pipeline._BEHAVIOURS["upgrade"])]
+        assert pipeline.Pipeline(ctx, specs).execute() == \
+            pipeline.VERDICT_NO_UPGRADE
+        assert ctx.state["subject"] == {
+            "type": "published", "channel": "release pocket",
+            "version": None,
+        }
+        # the best-effort failure was journalled
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert any("cannot determine the upgrader package version" in msg
+                   for msg in messages)
+
+    def test_a_broken_exec_during_the_capture_records_a_null_version(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """Even a raising exec (dead container API mid-query) records
+        the null version and lets the phase run its course."""
+        original = lxd.run_command
+
+        def exploding(instance, argv, **kwargs):
+            if argv[0] == "dpkg-query":
+                raise RuntimeError("container exec broke")
+            return original(instance, argv, **kwargs)
+
+        monkeypatch.setattr(lxd, "run_command", exploding)
+        ctx, store, instance, m = upgrade_env(tmp_path, instance_kwargs={
+            "exec_results": [
+                fake_lxd.FakeExecResult(1, "No new release found.\n"),  # -c
+            ]})
+        specs = [pipeline.PhaseSpec(
+            id="upgrade", title="upgrade", timeout=None,
+            run=pipeline._BEHAVIOURS["upgrade"])]
+        assert pipeline.Pipeline(ctx, specs).execute() == \
+            pipeline.VERDICT_NO_UPGRADE
+        assert ctx.state["subject"]["version"] is None
+        assert ctx.state["subject"]["channel"] == "release pocket"
 
 
 class TestAptTermTail:

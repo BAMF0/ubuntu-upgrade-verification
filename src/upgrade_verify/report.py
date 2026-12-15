@@ -13,7 +13,10 @@ Schema (``schema_version`` 1): run identity and timestamps, the
 environment metadata (LXD version, project/pool, the architecture
 actually used, the image string), ``base``/``target`` (release,
 codename), the ``upgrader`` command record, the ``upgrades`` attempt
-count, the individually reported ``checks`` and ``assertions``, the
+count, the ``subject`` identity (spec C: the local checkout's git
+repo/commit/branch/dirty + payload digest, or the installed upgrader's
+version + channel — ``null`` for runs that never reached the upgrade
+phase), the individually reported ``checks`` and ``assertions``, the
 ``verdict``, ``errors``, the ``snapshots`` and the ``artifacts`` paths.
 (A stopped run's ``verdict_reason`` explains the stop under ``errors``
 as a run-level entry — ``phase: null``, since a clean stop has no
@@ -111,6 +114,11 @@ def build_result(state: dict[str, Any], run_dir: str | Path | None = None) -> di
             "attempts": upgrade.get("attempts_used"),
             "retried": upgrade.get("retried"),
         },
+        # Spec C: the tested subject's identity, captured at
+        # delivery/launch time. None when the run never got there
+        # (an early phase failure) — kept verbatim so result.json is
+        # self-contained for the report renderer.
+        "subject": state.get("subject"),
         "checks": state.get("checks") or [],
         "assertions": state.get("assertions") or [],
         "verdict": state.get("verdict"),

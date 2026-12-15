@@ -113,6 +113,9 @@ class TestBuildResult:
             "exit_code": 0,
         }
         assert result["upgrades"] == {"attempts": 1, "retried": False}
+        # the subject identity passes through verbatim (spec C); a
+        # run that never reached the upgrade phase carries null
+        assert result["subject"] is None
         assert result["verdict"] == "pass"
         assert result["errors"] == []
         assert result["snapshots"]["pre"]["name"] == "pre-upgrade"
@@ -151,6 +154,31 @@ class TestBuildResult:
             "phase": "upgrade",
             "error": "the upgrade attempt failed: subject exited 1",
         }]
+
+    def test_subject_passes_through_verbatim(self, run_dir, tmp_path):
+        """The captured identity makes result.json self-contained for
+        the report renderer (spec C req 8 renders it from the result)."""
+        state = complete_state(tmp_path)
+        state["subject"] = {
+            "type": "local",
+            "repo": "https://git.example.invalid/uru.git",
+            "commit": "9f2c6a1d4e5b6c7d8a9b0c1d2e3f4a5b6c7d8e9f",
+            "branch": "fix/foo",
+            "dirty": True,
+            "digest": "0123456789abcdef0123456789abcdef"
+                      "0123456789abcdef0123456789abcdef",
+            "diff": "subject/local.diff",
+        }
+        result = report.build_result(state, run_dir)
+        assert result["subject"] == state["subject"]
+
+    def test_published_subject_passes_through_verbatim(self, run_dir,
+                                                       tmp_path):
+        state = complete_state(tmp_path)
+        state["subject"] = {"type": "proposed", "channel": "proposed pocket",
+                            "version": "1:24.04.10"}
+        result = report.build_result(state, run_dir)
+        assert result["subject"] == state["subject"]
 
     def test_verdict_reason_lands_in_errors(self, run_dir, tmp_path):
         state = complete_state(tmp_path, verdict="no_upgrade")

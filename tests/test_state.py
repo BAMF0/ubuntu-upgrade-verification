@@ -291,6 +291,7 @@ class TestRunStore:
         assert store.events_path == run_dir / "events.jsonl"
         assert store.logs_path == run_dir / "logs"
         assert store.states_path == run_dir / "states"
+        assert store.subject_path == run_dir / "subject"
         assert store.result_path == run_dir / "result.json"
         store.write_state({"run_id": "x"})
         assert store.read_state() == {"run_id": "x"}
@@ -311,6 +312,21 @@ class TestRunStore:
         store.write_json("states/pre.json", {"a": 3})
         assert json.loads(path.read_text(encoding="utf-8")) == {"a": 3}
         assert not list(run_dir.glob("*.tmp"))
+
+    def test_write_file_writes_raw_text_outside_logs(self, tmp_path: Path):
+        """The stored local diff lands at ``subject/local.diff`` — raw
+        text, no JSON encoding, parents created (spec C, B1)."""
+        _, run_dir = state.new_run_dir(tmp_path, "noble", "local")
+        store = state.RunStore(run_dir)
+        path = store.write_file(state.SUBJECT_DIFF_RELATIVE,
+                                "--- a\n+++ b\n@@\n-x\n+y\n")
+        assert path == run_dir / "subject" / "local.diff"
+        assert path.parent == state.subject_dir(run_dir)
+        assert path.read_text(encoding="utf-8") == \
+            "--- a\n+++ b\n@@\n-x\n+y\n"
+        # writing again replaces the earlier capture
+        store.write_file(state.SUBJECT_DIFF_RELATIVE, "second\n")
+        assert path.read_text(encoding="utf-8") == "second\n"
 
 
 class TestStopMarker:

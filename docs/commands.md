@@ -396,8 +396,10 @@ between the kind and the timestamp, e.g.
   `snapshots.pre`/`snapshots.post` (name + creation time — the `restore`
   references); the upgrade phase records `upgrade` (argv/cwd/env,
   no-op-detection mode, `attempts_used`, `retried`, `exit_code`, one entry
-  per attempt); the health probe records `health_probe`; the checks phase
-  records `checks`/`assertions` (one entry each with status and detail).
+  per attempt) and `subject` (the tested subject's identity — see the
+  `subject/` bullet below); the health probe records `health_probe`; the
+  checks phase records `checks`/`assertions` (one entry each with status
+  and detail).
 - **`events.jsonl`** — append-only event log: `phase` transitions, `log`
   progress lines, `substep` lines for the upgrade's sub-steps (parsed from
   the upgrader's `main.log`), and the final `run` event carrying the
@@ -411,7 +413,8 @@ between the kind and the timestamp, e.g.
   timestamps, environment metadata
   (LXD version, project/pool/instance, architecture, image
   string/server/alias), `base`/`target` (release + codename), the
-  `upgrader` command record, `upgrades` (attempts, retried), the
+  `upgrader` command record, the `subject` identity (passed through from
+  `state.json`), `upgrades` (attempts, retried), the
   individually reported `checks` and `assertions`, `verdict`, `errors`,
   `snapshots` and `artifacts` paths. Each `errors` entry names the
   phase it belongs to, except a clean-stop reason (`stopped`,
@@ -428,6 +431,16 @@ between the kind and the timestamp, e.g.
   file, the dpkg package set with status abbreviations, the `Essential:
   yes` and the explicitly-installed packages) — the checks' and
   `compare`'s input.
+- **`subject/`** — the tested subject's identity artifacts, recorded at
+  delivery/launch time so a finished run is reproducible. For
+  `upgrader: local`, `subject/local.diff` stores the checkout's `git
+  diff` when the tree is dirty (alongside the identity in `state.json`:
+  the git repo/commit/branch/dirty flag plus a deterministic sha256
+  content digest of the delivered payload — best-effort, so a non-git
+  checkout or a missing `git` records the digest only; capture never
+  fails the run). For `published`/`proposed` there is no file here — the
+  identity is the installed `do-release-upgrade` package version +
+  channel, recorded in `state.json`'s `subject` field.
 - **`logs/`** — captured command output per phase: `baseline.log`
   (apt update + full-upgrade), `flavour.log`, `packages.log`,
   `sources.log` (PPA additions), `sources.before.txt` /

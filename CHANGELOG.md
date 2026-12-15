@@ -51,6 +51,14 @@ with [SemVer](https://semver.org/spec/v2.0.0.html).
   digit and continues with letters, digits, `.`, `_` or `-`; anything
   else is rejected at manifest load with a path-precise error — the
   value is not sanitized.
+- **Added** — every run records the identity of the upgrade subject it
+  tested: for `published`/`proposed`, the installed `do-release-upgrade`
+  package version + channel; for `local`, the checkout's git repo URL,
+  commit, branch and dirty flag (when it is a git repository) plus a
+  deterministic sha256 content digest of the delivered payload. A dirty
+  checkout's `git diff` is stored as `subject/local.diff` in the run
+  directory, so the exact tested tree is reconstructible. Capture is
+  best-effort and read-only; it never fails the run.
 
 ## 1.0.0 — 2026-12-11
 

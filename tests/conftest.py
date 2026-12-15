@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -122,6 +123,38 @@ def local_subject(tmp_path: Path) -> Path:
     )
     shutil.copy(FIXTURES / "DistUpgrade.cfg", checkout / "data" / "DistUpgrade.cfg")
     return checkout
+
+
+def run_git(cwd: Path, *argv: str) -> None:
+    """Run one git command in a fixture directory.
+
+    The identity-capture fixtures need a real repository; git writes
+    only inside the fixture's ``tmp_path`` (local config, no global
+    state is touched). Signing is disabled for the fixture's commits —
+    the host's ``commit.gpgsign`` global may point at a key this
+    environment lacks.
+    """
+    subprocess.run(["git", "-C", str(cwd), "-c", "commit.gpgsign=false",
+                    *argv], check=True, capture_output=True, text=True)
+
+
+@pytest.fixture
+def git_subject(local_subject: Path) -> Path:
+    """The local-subject checkout as a clean git repository.
+
+    One commit on a fixed branch with an ``origin`` remote pointing at
+    a placeholder URL — the identity capture only ever reads the URL;
+    nothing fetches it. Tests dirty the tree themselves (tracked
+    modification, untracked file) when they need a dirty checkout.
+    """
+    run_git(local_subject, "init", "-q", "-b", "uv-tests")
+    run_git(local_subject, "config", "user.email", "uv-tests@invalid")
+    run_git(local_subject, "config", "user.name", "upgrade-verify tests")
+    run_git(local_subject, "add", "-A")
+    run_git(local_subject, "commit", "-qm", "local subject under test")
+    run_git(local_subject, "remote", "add", "origin",
+            "https://git.example.invalid/ubuntu-release-upgrader.git")
+    return local_subject
 
 
 @pytest.fixture
