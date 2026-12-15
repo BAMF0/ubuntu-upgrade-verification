@@ -9,7 +9,9 @@ early (a failed phase, ``no_upgrade``) still yields a coherent — if
 emptier — result: the checks list is empty and the failed phase's error
 appears under ``errors``.
 
-Schema (``schema_version`` 1): run identity and timestamps, the
+Schema (``schema_version`` 1): run identity and timestamps, the tool
+version (``upgrade_verify.__version__``), the run's own CLI
+invocation (passed through from ``state.json``; spec A req 12), the
 environment metadata (LXD version, project/pool, the architecture
 actually used, the image string), ``base``/``target`` (release,
 codename), the ``upgrader`` command record, the ``upgrades`` attempt
@@ -30,6 +32,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from . import __version__ as TOOL_VERSION
 from . import checks as checks_module
 from . import compare, state as state_module
 
@@ -80,7 +83,13 @@ def build_result(state: dict[str, Any], run_dir: str | Path | None = None) -> di
             errors.insert(0, {"phase": None, "error": reason})
     return {
         "schema_version": RESULT_SCHEMA_VERSION,
+        # The tool version that produced this result (spec A req 7:
+        # the report's Run line renders it).
+        "tool_version": TOOL_VERSION,
         "run_id": state.get("run_id"),
+        # The run's own CLI invocation (spec A req 12): kept verbatim
+        # so result.json is self-contained for the report renderer.
+        "invocation": state.get("invocation"),
         "started_at": state.get("started_at"),
         "finished_at": state.get("finished_at"),
         "environment": {

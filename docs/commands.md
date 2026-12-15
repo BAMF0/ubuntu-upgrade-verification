@@ -386,7 +386,9 @@ between the kind and the timestamp, e.g.
 `noble-lts-ubuntu-server-2026-12-11T09-42-11`) containing:
 
 - **`state.json`** — run id, the running process's `pid` (written in
-  the very first state write — `stop`'s stale-run check), manifest
+  the very first state write — `stop`'s stale-run check), the run's own
+  CLI invocation (`upgrade-verify` plus every flag and value as given,
+  global flags before or after the verb included), manifest
   path/sha256, project/pool/instance,
   start/finish times, per-phase
   `{id, status, started_at, finished_at, duration, error}` and the
@@ -408,9 +410,16 @@ between the kind and the timestamp, e.g.
   optional `"progress": true` key: they repeat and each supersedes the
   last, so the live checklist rewrites them as one in-place line and a
   full render keeps only the last one.
+- **`manifest.yaml`** — the run's archived copy of its manifest file,
+  written at run start from the exact bytes hashed into `state.json`'s
+  `manifest.sha256` — before the first state write, so even an
+  early-aborted run has it. CLI overrides (`--project`, `--arg`,
+  `--pool`) are not part of it; they live in the resolved plan, not in
+  the file.
 - **`result.json`** — the verification result (written whenever the run
-  finishes — a `stopped` run included): `schema_version`, run id,
-  timestamps, environment metadata
+  finishes — a `stopped` run included): `schema_version`, the tool
+  version, run id, timestamps, the run's CLI invocation (passed through
+  from `state.json`), environment metadata
   (LXD version, project/pool/instance, architecture, image
   string/server/alias), `base`/`target` (release + codename), the
   `upgrader` command record, the `subject` identity (passed through from

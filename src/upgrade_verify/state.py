@@ -6,6 +6,8 @@ One run of the pipeline owns one directory (proposal §5):
 <testing-dir>/runs/<base>-<kind>[-<flavor>]-<YYYY-MM-DDTHH-MM-SS>/
 ├── state.json     # the run's source of truth, atomically replaced
 ├── events.jsonl   # append-only event log, one JSON object per line
+├── manifest.yaml  # the run's archived copy of its manifest file,
+│                  # written at run start before the first state write
 ├── result.json    # the verification result (proposal §5; inc. 7)
 ├── stop-requested # out-of-band stop marker (verb `stop`; inc. "stop")
 ├── states/        # collected container states: pre.json / post.json
@@ -21,8 +23,9 @@ One run of the pipeline owns one directory (proposal §5):
                    # snapshot restore)
 ```
 
-``state.json`` records the run id, manifest path/hash, start/finish
-times, the current phase, every phase's
+``state.json`` records the run id, the run's own CLI invocation (the
+normalized argv — the report's Reproduce section renders it), manifest
+path/hash, start/finish times, the current phase, every phase's
 ``{id, status, started_at, finished_at, duration, error}`` and the
 verdict. Every mutation goes through :func:`write_state`, which writes a
 temporary file and renames it into place, so a concurrent reader
@@ -74,6 +77,11 @@ SUBJECT_DIR_NAME = "subject"
 SUBJECT_DIFF_RELATIVE = f"{SUBJECT_DIR_NAME}/local.diff"
 #: Per-run JSON result (written when the run finishes; proposal §5).
 RESULT_FILE_NAME = "result.json"
+#: The run's archived copy of its manifest file (spec A req 13): the
+#: file as loaded, written at run start BEFORE the first state write,
+#: so even an early-aborted run keeps it and the recorded
+#: ``manifest.sha256`` describes this copy verbatim.
+MANIFEST_ARCHIVE_NAME = "manifest.yaml"
 #: Out-of-band stop-request marker (verb ``stop``; existence-only —
 #: the pipeline never parses it, it only checks that it is there).
 STOP_MARKER_NAME = "stop-requested"
@@ -260,6 +268,11 @@ def result_path(run_dir: str | Path) -> Path:
     return Path(run_dir) / RESULT_FILE_NAME
 
 
+def manifest_archive_path(run_dir: str | Path) -> Path:
+    """The run's archived manifest copy (spec A req 13)."""
+    return Path(run_dir) / MANIFEST_ARCHIVE_NAME
+
+
 def write_state(run_dir: str | Path, state: dict[str, Any]) -> None:
     """Atomically persist ``state`` as the run's ``state.json``.
 
@@ -423,6 +436,10 @@ class RunStore:
     @property
     def result_path(self) -> Path:
         return result_path(self.run_dir)
+
+    @property
+    def manifest_archive_path(self) -> Path:
+        return manifest_archive_path(self.run_dir)
 
     def write_state(self, state: dict[str, Any]) -> None:
         write_state(self.run_dir, state)

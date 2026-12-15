@@ -106,6 +106,11 @@ EXIT_FAIL = 1
 #: Exit code: tool or usage error.
 EXIT_ERROR = 2
 
+#: The tool's command name — the program element a recorded invocation
+#: is normalised to, so the record reads the same however the tool was
+#: actually invoked (console script, interpreter path, ``python -m``).
+TOOL_COMMAND = "upgrade-verify"
+
 
 def _verbose_line(args: argparse.Namespace, line: str) -> None:
     """Write one ``--verbose`` diagnostic — to stderr, never stdout.
@@ -588,18 +593,23 @@ def _cmd_init(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _cmd_run(args: argparse.Namespace) -> int:
+def _cmd_run(args: argparse.Namespace, invocation: list[str]) -> int:
     """Execute the pipeline for real (proposal §5).
 
     Bootstrap (connect, resolve the pool, ensure the project, verify
     snapshot capability) happens before the run directory is created —
     failures there are tool errors (exit 2, nothing recorded). The run
     directory, ``state.json`` and ``events.jsonl`` then track the
-    pipeline live. With increment 7 every phase is implemented: a run
-    that reaches the verdict phase gets its checks+assertions recorded
-    and exits 0 (``pass``) or 1 (``fail``); ``result.json`` and the
-    human-readable summary are written from the completed run state —
-    uniformly, so an early phase failure, the upgrade phase's
+    pipeline live. The manifest's own bytes — read once, hashed into
+    ``state.manifest.sha256`` — are archived as ``manifest.yaml``
+    before the first state write, so even an early-aborted run keeps
+    the copy (spec A req 13); the initial state also records the
+    run's CLI invocation (spec A req 12), so the report's Reproduce
+    section is exact. With increment 7 every phase is implemented: a
+    run that reaches the verdict phase gets its checks+assertions
+    recorded and exits 0 (``pass``) or 1 (``fail``); ``result.json``
+    and the human-readable summary are written from the completed run
+    state — uniformly, so an early phase failure, the upgrade phase's
     ``no_upgrade`` clean stop or the "stop" increment's ``stopped``
     verdict still produce both (the no-op keeps exiting 0:
     environmental, not a failure). Ctrl-C during the pipeline (inc.
@@ -619,11 +629,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
     from . import state as run_state
 
     try:
-        manifest_sha = hashlib.sha256(loaded.path.read_bytes()).hexdigest()
+        # Read once, used twice: hashed into the run state and written
+        # to the run dir's manifest archive — so the recorded
+        # manifest.sha256 describes the archived copy verbatim.
+        manifest_bytes = loaded.path.read_bytes()
     except OSError as exc:
-        print(f"upgrade-verify: cannot hash manifest {loaded.path}: {exc}",
+        print(f"upgrade-verify: cannot read manifest {loaded.path}: {exc}",
               file=sys.stderr)
         return EXIT_ERROR
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
     plan = manifest.resolve_plan(
         loaded, project=args.project, extra_args=args.arg
     )
@@ -674,6 +688,18 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"upgrade-verify: {exc}", file=sys.stderr)
         return EXIT_ERROR
 
+    # Manifest archive (spec A req 13): written before the first state
+    # write, so even an early-aborted run keeps the copy. CLI overrides
+    # (--project/--arg/--pool) live in the resolved plan, not in the
+    # file — the archive is the manifest as loaded.
+    archive_path = run_state.manifest_archive_path(run_dir)
+    try:
+        archive_path.write_bytes(manifest_bytes)
+    except OSError as exc:
+        print(f"upgrade-verify: cannot write the manifest archive "
+              f"{archive_path}: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
     specs = pipeline.phase_specs(resolved_manifest)
     # --quiet: no live checklist — the pipeline then gets on_event=None
     # (its default) and streams nothing.
@@ -685,6 +711,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         # first state write so any readable state.json carries it —
         # `stop` checks it to detect a stale (dead-pid) run.
         "pid": os.getpid(),
+        # The run's own CLI invocation (spec A req 12): the exact argv
+        # — every flag and value, global flags before or after the verb
+        # included — with the program name normalised to
+        # `upgrade-verify`, so the report's Reproduce section renders
+        # the exact command.
+        "invocation": invocation,
         "manifest": {"path": str(loaded.path), "sha256": manifest_sha},
         "image": resolved_manifest.image,
         "image_server": plan.image.server,
@@ -1583,7 +1615,25 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     return EXIT_PASS
 
 
-def dispatch(args: argparse.Namespace) -> int:
+def _recorded_invocation(argv: Sequence[str] | None) -> list[str]:
+    """The tool's own invocation as a stable argv record (spec A req
+    12: recorded in ``state.json`` at run start, rendered by the
+    report's Reproduce section).
+
+    Every flag and value is preserved verbatim — global flags before
+    or after the verb included; only the program name is normalised to
+    :data:`TOOL_COMMAND`, so the record reads the same however the
+    tool was invoked (console script, interpreter path,
+    ``python -m``). ``argv is None`` means the real process
+    invocation, whose own program name (``sys.argv[0]``) is dropped
+    the same way.
+    """
+    parts = sys.argv[1:] if argv is None else list(argv)
+    return [TOOL_COMMAND, *(str(part) for part in parts)]
+
+
+def dispatch(args: argparse.Namespace,
+             invocation: list[str] | None = None) -> int:
     """Execute a parsed verb; return the process exit code.
 
     Increment 8: every verb is implemented — ``run`` (full pipeline,
@@ -1596,7 +1646,9 @@ def dispatch(args: argparse.Namespace) -> int:
     ``init`` (an interactive or flag-driven upgrade-test.yaml
     generator; pylxd-free).
     ``--quiet`` and ``--verbose`` are mutually exclusive — checked
-    here, after parsing and before any verb runs.
+    here, after parsing and before any verb runs. ``invocation`` is
+    the recorded argv :func:`main` received (computed from the real
+    process's when absent) — only ``run`` records it.
     """
     if args.quiet and args.verbose:
         print(
@@ -1604,10 +1656,12 @@ def dispatch(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return EXIT_ERROR
+    if invocation is None:
+        invocation = _recorded_invocation(None)
     if args.verb == "run":
         if args.dry_run:
             return _run_dry_run(args)
-        return _cmd_run(args)
+        return _cmd_run(args, invocation)
     if args.verb == "init":
         return _cmd_init(args)
     if args.verb == "status":
@@ -1632,7 +1686,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = parser.parse_args(argv)
     except SystemExit as exc:  # --help exits 0; usage errors exit 2.
         return exc.code if isinstance(exc.code, int) else EXIT_PASS
-    return dispatch(args)
+    return dispatch(args, invocation=_recorded_invocation(argv))
 
 
 if __name__ == "__main__":  # pragma: no cover

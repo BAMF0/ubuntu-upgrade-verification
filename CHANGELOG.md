@@ -59,6 +59,13 @@ with [SemVer](https://semver.org/spec/v2.0.0.html).
   checkout's `git diff` is stored as `subject/local.diff` in the run
   directory, so the exact tested tree is reconstructible. Capture is
   best-effort and read-only; it never fails the run.
+- **Added** — runs keep better provenance records: the manifest is
+  archived verbatim as `manifest.yaml` in the run directory at run
+  start (from the exact bytes hashed into `state.json`, before the
+  first state write, so even an early-aborted run has it), `result.json`
+  gains the tool version, and `state.json` records the run's own CLI
+  invocation — every flag and value as given, global flags before or
+  after the verb included.
 
 ## 1.0.0 — 2026-12-11
 

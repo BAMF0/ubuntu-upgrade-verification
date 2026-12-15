@@ -293,6 +293,7 @@ class TestRunStore:
         assert store.states_path == run_dir / "states"
         assert store.subject_path == run_dir / "subject"
         assert store.result_path == run_dir / "result.json"
+        assert store.manifest_archive_path == run_dir / "manifest.yaml"
         store.write_state({"run_id": "x"})
         assert store.read_state() == {"run_id": "x"}
         store.append_event({"type": "log", "msg": "m"})

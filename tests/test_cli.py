@@ -1,5 +1,6 @@
 """Tests for CLI parsing: verbs, flags, exit codes, run and status (no real LXD)."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -1498,6 +1499,81 @@ class TestRunVerb:
         status_out = capsys.readouterr().out
         assert f"== upgrade-verify summary — run {run_dir.name} ==" \
             in status_out
+
+    def test_run_archives_the_manifest_and_records_the_invocation(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        """Spec A reqs 12-13: the run dir holds the manifest's exact
+        bytes (state.json's manifest.sha256 describes that copy), and
+        the state records the run's CLI invocation verbatim — every
+        flag and value, a global flag before the verb included. The
+        result carries the tool version and the same invocation, so it
+        is self-contained for the report renderer."""
+        manifest_dir = tmp_path / "testing"
+        manifest_dir.mkdir()
+        manifest_path = write_manifest(manifest_dir, MINIMAL_MANIFEST_YAML)
+
+        tool = self._tool_client()
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        argv = ["--quiet", "run", "--dir", str(manifest_dir)]
+        assert cli.main(argv) == cli.EXIT_PASS
+        capsys.readouterr()
+
+        run_dir = sorted((manifest_dir / "runs").iterdir())[0]
+        # the archive: the manifest file's exact bytes, and the sha
+        # the state records describes them
+        archive = run_dir / "manifest.yaml"
+        assert archive.read_bytes() == manifest_path.read_bytes()
+        state = json.loads((run_dir / "state.json").read_text())
+        assert state["manifest"]["sha256"] == \
+            hashlib.sha256(archive.read_bytes()).hexdigest()
+        # the invocation: the exact argv, program name normalised
+        assert state["invocation"] == ["upgrade-verify", *argv]
+        # result.json: tool version + the invocation passed through
+        result = json.loads((run_dir / "result.json").read_text())
+        assert result["tool_version"] == __version__
+        assert result["invocation"] == state["invocation"]
+
+    def test_run_early_failure_still_archives_the_manifest(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        """The archive is written before the first state write, so a
+        run whose FIRST phase fails still leaves manifest.yaml (its
+        sha matches), a coherent result.json and the recorded
+        invocation (spec A req 13, the early-aborted edge case)."""
+        manifest_dir = tmp_path / "testing"
+        manifest_dir.mkdir()
+        manifest_path = write_manifest(manifest_dir, MINIMAL_MANIFEST_YAML)
+
+        # provision fails: the very first exec (the os-release read)
+        # exits non-zero
+        tool = fake_lxd.FakeClient(
+            project="uv-tests",
+            create_instance_kwargs={"exec_results": [
+                fake_lxd.FakeExecResult(1, ""),
+            ]},
+        )
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["run", "--dir", str(manifest_dir)]) == \
+            cli.EXIT_FAIL
+        capsys.readouterr()
+
+        run_dir = sorted((manifest_dir / "runs").iterdir())[0]
+        archive = run_dir / "manifest.yaml"
+        assert archive.read_bytes() == manifest_path.read_bytes()
+        state = json.loads((run_dir / "state.json").read_text())
+        assert state["manifest"]["sha256"] == \
+            hashlib.sha256(archive.read_bytes()).hexdigest()
+        assert state["invocation"] == \
+            ["upgrade-verify", "run", "--dir", str(manifest_dir)]
+        # a finished-but-failed run still gets a coherent result
+        result = json.loads((run_dir / "result.json").read_text())
+        assert result["verdict"] == "fail"
+        assert result["tool_version"] == __version__
+        assert result["invocation"] == state["invocation"]
+        assert result["checks"] == []
 
     def test_run_failing_checks_yield_verdict_fail_exit_one(
         self, tmp_path, capsys, monkeypatch

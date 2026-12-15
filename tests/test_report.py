@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from upgrade_verify import __version__
 from upgrade_verify import compare, report
 from upgrade_verify import state as state_module
 
@@ -94,6 +95,8 @@ class TestBuildResult:
         result = report.build_result(state, run_dir)
 
         assert result["schema_version"] == report.RESULT_SCHEMA_VERSION
+        # the tool version that produced this run (spec A req 7)
+        assert result["tool_version"] == __version__
         assert result["run_id"] == "noble-lts-2026-12-11T09-00-00"
         assert result["started_at"] == state["started_at"]
         assert result["finished_at"] == state["finished_at"]
@@ -116,6 +119,8 @@ class TestBuildResult:
         # the subject identity passes through verbatim (spec C); a
         # run that never reached the upgrade phase carries null
         assert result["subject"] is None
+        # the invocation is likewise absent for a state without one
+        assert result["invocation"] is None
         assert result["verdict"] == "pass"
         assert result["errors"] == []
         assert result["snapshots"]["pre"]["name"] == "pre-upgrade"
@@ -179,6 +184,16 @@ class TestBuildResult:
                             "version": "1:24.04.10"}
         result = report.build_result(state, run_dir)
         assert result["subject"] == state["subject"]
+
+    def test_invocation_passes_through_verbatim(self, run_dir, tmp_path):
+        """The run's own CLI invocation (spec A req 12) reaches
+        result.json unchanged, so the report renderer needs no other
+        input to render the exact command."""
+        state = complete_state(tmp_path)
+        state["invocation"] = ["upgrade-verify", "--quiet", "run",
+                               "--dir", "/x/testing"]
+        result = report.build_result(state, run_dir)
+        assert result["invocation"] == state["invocation"]
 
     def test_verdict_reason_lands_in_errors(self, run_dir, tmp_path):
         state = complete_state(tmp_path, verdict="no_upgrade")
