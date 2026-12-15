@@ -115,7 +115,7 @@ recorded), then provisions the instance and walks the phases, streaming a
 live checklist:
 
 ```
-[▶]  1/16  provision container (image: ubuntu:24.04)  running 2.1s
+[▶]  1/16  provision container (image: ubuntu:24.04)  running 2.1s / 30m
   · creating container 'uv-…' from 'ubuntu:24.04' on pool 'workshop'
         - retrieving image: 40%
         - retrieving image: 80%
@@ -163,6 +163,21 @@ render the same lines nested under their phases from the recorded
 events, and the captured logs (`logs/flavour.log`,
 `logs/baseline.log`) always hold the
 full output: the progress lines are narration, not the record.
+
+**The running phase's budget.** The line of the phase currently
+executing shows `elapsed / budget` — e.g. `running 3m12s / 4h` — so the
+operator can see how close the phase is to its timeout. The budget is
+the phase's real one: `timeouts.upgrade` per attempt for the upgrade
+phase and `timeouts.probe` for the health probe (the deadlines their
+poll loops enforce — the executor's wrapper timeout is only a safety
+net above them), the pipeline table's timeout for every other phase,
+and none for the flavour phase, whose line shows the elapsed time
+alone. Every phase's budget is recorded in `state.json` at run start,
+so [`status`](#status)/`status --watch` render the same figure from
+the state file alone. In the streamed checklist the line is printed
+once, when the phase begins, and is not re-printed on every event —
+`status --watch` (1 s refresh) is the live view — and a finished phase
+shows only its duration.
 
 **Ctrl-C** ends the run cleanly with verdict `stopped` (exit 1) — the
 same outcome as requesting a stop from another terminal with
@@ -286,7 +301,9 @@ upgrade-verify status [--watch] [--json] [RUN]
 `status` renders a run's checklist (phases, timings, errors, verdict) from
 its `state.json`/`events.jsonl` — including the recorded sub-steps nested
 under their phases (the upgrader's progress markers and the
-provision/baseline download-progress lines); a finished run with a
+provision/baseline download-progress lines) and the running phase's
+`elapsed / budget` figure (from the per-phase budgets recorded at run
+start); a finished run with a
 `result.json` also
 gets the human-readable summary appended (the same block `run` prints at
 the end). A run that ended with a carried verdict — `stopped` (the
@@ -513,7 +530,11 @@ between the kind and the timestamp, e.g.
   global flags before or after the verb included), manifest
   path/sha256, project/pool/instance,
   start/finish times, per-phase
-  `{id, status, started_at, finished_at, duration, error}` and the
+  `{id, status, started_at, finished_at, duration, error, budget}` —
+  `budget` being the phase's real timeout budget in seconds, recorded
+  at run start so `status` renders the running phase's
+  `elapsed / budget` without the manifest (`null` for the
+  timeout-less flavour phase) — and the
   verdict; atomically replaced on every transition. The provision phase
   records the base image fingerprint LXD resolved (`base_image_fingerprint`)
   and, for runs with a flavour, the seeded-image cache lookup outcome

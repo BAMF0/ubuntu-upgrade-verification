@@ -20,6 +20,18 @@ they repeat and each one supersedes the last. The live checklist
 rewrites a single line in place (TTY only), and the full render keeps
 only the last one — otherwise a long upgrade's every ``Get:``/
 ``Unpacking`` line would overrun the checklist.
+
+The running phase's line also carries its timeout budget (spec G):
+``running elapsed / budget`` — e.g. ``running 3m12s / 4h`` — the budget
+being the phase's REAL one (for ``upgrade``/``health_probe`` the
+poll-loop deadline their own loop enforces, not the executor's
+safety-net timeout). The run records one budget per phase in
+``state.json`` at start, so the full render works from the state file
+alone; the live checklist holds the same values through the phase
+specs. Only the running phase shows a budget: finished phases keep
+their plain duration, a phase without one (``flavour``) shows the
+elapsed time alone, and a run recorded before the field existed
+renders unchanged.
 """
 
 from __future__ import annotations
@@ -32,6 +44,7 @@ from collections.abc import Iterable, Sequence
 from typing import Any
 
 from . import state as state_module
+from .manifest import format_duration
 from .pipeline import (
     PHASE_DONE,
     PHASE_FAILED,
@@ -83,7 +96,17 @@ def _elapsed(started_at: str | None, now: datetime.datetime) -> str | None:
 
 
 def _status_word(phase: dict[str, Any], *, now: datetime.datetime) -> str:
-    """Right-hand column: status word plus its timing."""
+    """Right-hand column: status word plus its timing.
+
+    A running phase that carries a ``budget`` (spec G: recorded per
+    phase in ``state.json`` at run start) renders
+    ``running elapsed / budget`` — e.g. ``running 3m12s / 4h`` — the
+    budget being the phase's real one, so the operator can see how
+    close the phase is to its timeout. Every other status keeps the
+    plain timing; a running phase without a budget (the flavour
+    phase, or a run recorded before the field existed) shows the
+    elapsed time alone.
+    """
     status = phase.get("status") or PHASE_PENDING
     if status == PHASE_DONE:
         return f"done {fmt_seconds(phase.get('duration'))}"
@@ -92,6 +115,9 @@ def _status_word(phase: dict[str, Any], *, now: datetime.datetime) -> str:
     if status == PHASE_RUNNING:
         elapsed = _elapsed(phase.get("started_at"), now)
         timing = fmt_seconds(elapsed) if elapsed is not None else "…"
+        budget = phase.get("budget")
+        if budget is not None:
+            timing = f"{timing} / {format_duration(int(budget))}"
         return f"running {timing}"
     if status == PHASE_SKIPPED:
         return "skipped"
@@ -101,7 +127,8 @@ def _status_word(phase: dict[str, Any], *, now: datetime.datetime) -> str:
 def phase_line(
     index: int, total: int, phase: dict[str, Any], *, now: datetime.datetime | None = None
 ) -> str:
-    """One checklist line: mark, index, title, status word and timing."""
+    """One checklist line: mark, index, title, status word and timing
+    (a running phase with a recorded budget appends ``/ budget``)."""
     now = now or state_module.utc_now()
     status = phase.get("status") or PHASE_PENDING
     mark = MARKS.get(status, " ")
@@ -236,6 +263,12 @@ class LiveChecklist:
             for position, spec in enumerate(specs, start=1)
         }
         self._total = len(specs)
+        # The phases' real budgets (spec G), from the same specs the
+        # executor records in state.json at run start — the running
+        # phase's streamed line renders `elapsed / budget` from these.
+        self._budgets: dict[str, int | None] = {
+            spec.id: spec.budget for spec in specs
+        }
         # Whether an in-place progress line is open (written without a
         # trailing newline; TTY only — non-terminal output never sets it).
         self._progress_open = False
@@ -294,6 +327,10 @@ class LiveChecklist:
             for key in ("duration", "error", "started_at"):
                 if key in event:
                     phase[key] = event[key]
+            # The running line's `elapsed / budget` (spec G): only the
+            # running status renders the budget, so carrying it on every
+            # phase event changes nothing else.
+            phase["budget"] = self._budgets.get(str(event.get("phase")))
             print(phase_line(position, self._total, phase), flush=True)
             error = event.get("error")
             if error:

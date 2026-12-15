@@ -26,7 +26,11 @@ One run of the pipeline owns one directory (proposal §5):
 ``state.json`` records the run id, the run's own CLI invocation (the
 normalized argv — the report's Reproduce section renders it), manifest
 path/hash, start/finish times, the current phase, every phase's
-``{id, status, started_at, finished_at, duration, error}`` and the
+``{id, status, started_at, finished_at, duration, error, budget}`` —
+``budget`` being the phase's real timeout budget in seconds (spec G),
+recorded at run start so ``status``/``status --watch`` can render the
+running phase's ``elapsed / budget`` from the state file alone;
+``None`` when the phase has no budget (the flavour phase) — and the
 verdict. Phases add their own records through the same file: the
 flavour seed and its cache outcome (spec F: ``base_image_fingerprint``
 from provision, ``flavour_cache`` hit/miss + publish), the sources

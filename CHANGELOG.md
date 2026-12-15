@@ -98,6 +98,14 @@ with [SemVer](https://semver.org/spec/v2.0.0.html).
   install; the cache turns the repeat into a copy-on-write clone). The
   hit or miss is recorded under `flavour_cache`; `clean --cache` is
   the explicit opt-in that removes the cached images.
+- **Added** — the checklist line of the phase currently running shows
+  `elapsed / budget` (e.g. `running 3m12s / 4h`), the budget being the
+  phase's real timeout: `timeouts.upgrade` per attempt for the upgrade
+  phase, `timeouts.probe` for the health probe, the pipeline default
+  for every other phase and none for the flavour phase, whose line
+  shows the elapsed time alone. Every phase's budget is recorded in
+  `state.json` at run start, so `status`/`status --watch` render the
+  same figure; a finished phase still shows only its duration.
 
 ## 1.0.0 — 2026-12-11
 

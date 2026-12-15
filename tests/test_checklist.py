@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import io
 import os
+import re
 import sys
 
 import pytest
@@ -127,6 +128,110 @@ class TestRender:
         assert "▶" in text
         assert "running 30.0s" in text
         assert "verdict: — (run in progress)" in text
+
+    def test_running_phase_shows_elapsed_over_budget(self):
+        """Spec G: the running phase's line renders ``elapsed / budget``
+        — e.g. ``running 3m12s / 4h`` — from the budget the run
+        recorded in its state."""
+        now = utc_now()
+        state = {
+            "run_id": "r",
+            "phases": [
+                phase("running", id="upgrade",
+                      title="upgrade (attempts: 1)",
+                      started_at=(now
+                                  - datetime.timedelta(seconds=192)
+                                  ).isoformat(),
+                      budget=4 * 60 * 60),
+            ],
+            "verdict": None,
+        }
+        text = checklist.render(state, now=now)
+        assert "running 3m12s / 4h" in text
+
+    @pytest.mark.parametrize(
+        "budget, expected",
+        [
+            (60, "1m"),
+            (300, "5m"),
+            (600, "10m"),
+            (1800, "30m"),
+            (14400, "4h"),
+        ],
+    )
+    def test_budget_renders_compact(self, budget, expected):
+        """The budget half of the figure is the compact duration string
+        (``4h``, ``30m`` — :func:`upgrade_verify.manifest.format_duration`),
+        not the zero-padded elapsed format."""
+        now = utc_now()
+        line = checklist.phase_line(
+            1, 1, phase("running", started_at=now.isoformat(),
+                        budget=budget),
+            now=now,
+        )
+        assert line.endswith(f"/ {expected}")
+
+    def test_running_phase_without_a_budget_shows_elapsed_only(self):
+        """A phase with no budget (the flavour phase) keeps the plain
+        elapsed figure — no ``/ budget`` tail."""
+        now = utc_now()
+        state = {
+            "run_id": "r",
+            "phases": [
+                phase("running", id="flavour",
+                      title="flavour seed (ubuntu-desktop)",
+                      started_at=(now
+                                  - datetime.timedelta(seconds=45)
+                                  ).isoformat(),
+                      budget=None),
+            ],
+            "verdict": None,
+        }
+        text = checklist.render(state, now=now)
+        assert "running 45.0s" in text
+        assert " / " not in text
+
+    def test_finished_phases_never_show_the_budget(self):
+        """state.json records a budget for every phase, but only the
+        running line renders it — finished and skipped phases render
+        exactly as before."""
+        state = {
+            "run_id": "r",
+            "started_at": "2026-12-11T09:45:13+00:00",
+            "phases": [
+                phase("done", duration=9.8, budget=30 * 60),
+                phase("failed", id="baseline",
+                      title="baseline (apt update && apt full-upgrade)",
+                      duration=0.1, budget=30 * 60),
+                phase("skipped", id="preconditions",
+                      title="preconditions (sources, packages)",
+                      budget=10 * 60),
+            ],
+            "verdict": "fail",
+        }
+        text = checklist.render(state)
+        assert "done 9.8s" in text
+        assert "failed 0.1s" in text
+        assert "skipped" in text
+        assert " / " not in text
+
+    def test_pre_change_state_without_budgets_renders_unchanged(self):
+        """A run recorded before spec G (phases without a ``budget``
+        key) renders gracefully — no budget, no crash."""
+        now = utc_now()
+        state = {
+            "run_id": "r",
+            "phases": [
+                phase("running", started_at=(now
+                                              - datetime.timedelta(seconds=30)
+                                              ).isoformat()),
+            ],
+            "verdict": None,
+        }
+        assert "budget" not in state["phases"][0]
+        text = checklist.render(state, now=now)
+        assert "running 30.0s" in text
+        assert " / " not in text
 
     def test_substep_events_render_under_their_phase(self):
         events = [
@@ -267,6 +372,46 @@ class TestLiveChecklist:
         assert lines[3].startswith("      └")
         assert "not implemented yet" in lines[3]
         assert len(lines) == 4  # unknown phase ids are ignored
+
+    def test_running_lines_carry_the_phase_budget(self, capsys):
+        """Spec G: the live checklist renders ``elapsed / budget`` on
+        the running line — the budget coming from the phase specs, the
+        elapsed from the event's ``started_at``."""
+        specs = [
+            pipeline.PhaseSpec("provision", "provision container", 60,
+                               run=lambda ctx: None, budget=30 * 60),
+            pipeline.PhaseSpec("flavour", "flavour seed", None,
+                               budget=None),
+        ]
+        live = checklist.LiveChecklist(specs)
+        started_at = (utc_now()
+                      - datetime.timedelta(seconds=3)).isoformat()
+        live({"type": "phase", "phase": "provision", "status": "running",
+              "started_at": started_at})
+        live({"type": "phase", "phase": "flavour", "status": "running",
+              "started_at": started_at})
+        out = capsys.readouterr().out
+        assert re.search(r"\[▶\]  1/2  provision container"
+                         r"\s+running \S+ / 30m", out)
+        # a phase without a budget (the flavour phase) shows the
+        # elapsed figure alone
+        assert re.search(r"\[▶\]  2/2  flavour seed"
+                         r"\s+running \S+\n", out)
+        assert out.count(" / ") == 1
+
+    def test_done_lines_do_not_carry_the_budget(self, capsys):
+        """The budget is only for the running line: a spec with a
+        budget renders its completion exactly as before."""
+        specs = [
+            pipeline.PhaseSpec("provision", "provision container", 60,
+                               run=lambda ctx: None, budget=30 * 60),
+        ]
+        live = checklist.LiveChecklist(specs)
+        live({"type": "phase", "phase": "provision", "status": "done",
+              "duration": 9.8})
+        out = capsys.readouterr().out
+        assert out.strip().endswith("done 9.8s")
+        assert " / " not in out
 
     def test_log_events_stream_as_bullet_lines(self, capsys):
         live = checklist.LiveChecklist(self.specs())

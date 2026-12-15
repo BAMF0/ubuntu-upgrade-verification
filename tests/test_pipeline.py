@@ -128,6 +128,36 @@ class TestPhaseSpecs:
         assert by_id["pre_upgrade_assertions"].timeout == 10 * 60
         assert by_id["verdict"].timeout == 60
 
+    def test_budgets_are_the_real_per_phase_budgets(self, tmp_path: Path):
+        """Spec G: ``PhaseSpec.budget`` is the phase's REAL budget — the
+        poll-loop deadline for the two safety-net phases (not the
+        executor's wrapper timeout), the plain phase timeout otherwise,
+        and ``None`` for the timeout-less flavour phase."""
+        m = load_manifest(tmp_path)
+        by_id = {s.id: s for s in pipeline.phase_specs(m)}
+        assert by_id["upgrade"].budget == m.timeouts.upgrade
+        assert by_id["health_probe"].budget == m.timeouts.probe
+        assert by_id["baseline"].budget == m.timeouts.baseline
+        assert by_id["hooks_after_provision"].budget == m.timeouts.hook
+        assert by_id["provision"].budget == by_id["provision"].timeout
+        assert by_id["verdict"].budget == by_id["verdict"].timeout
+        # the flavour phase deliberately has NO budget (spec F)
+        assert by_id["flavour"].budget is None
+
+    def test_the_upgrade_budget_stays_per_attempt_with_retries(
+        self, tmp_path: Path
+    ):
+        """The upgrade phase's displayed budget is the per-attempt poll
+        deadline even with retries configured — the executor-level
+        timeout remains the attempts × budget + overhead safety net."""
+        m = load_manifest(tmp_path, VALID_MANIFEST_YAML + "retries: 2\n")
+        by_id = {s.id: s for s in pipeline.phase_specs(m)}
+        assert by_id["upgrade"].timeout == (
+            3 * m.timeouts.upgrade
+            + manifest_module.UPGRADE_PHASE_OVERHEAD
+        )
+        assert by_id["upgrade"].budget == m.timeouts.upgrade
+
     def test_all_sixteen_phases_have_behaviours(self, tmp_path: Path):
         """Increment 7 completes the pipeline (spec E added the
         pre-upgrade assertions phase, spec F the flavour phase): every
@@ -198,6 +228,42 @@ class TestExecutorOrdering:
             ("phase", "running"), ("phase", "done"), ("run", "finished"),
         ]
         assert events[-1]["verdict"] == pipeline.VERDICT_PASS
+
+    def test_running_events_carry_started_at(self, tmp_path: Path):
+        """Spec G: the begin event carries the phase's ``started_at``,
+        so the live checklist renders the running line's elapsed figure
+        (not the ``…`` placeholder)."""
+        specs = [spec("one", run=lambda ctx: None)]
+        store = make_store(tmp_path)
+        ctx = make_context(store)
+        pipeline.Pipeline(ctx, specs).execute()
+        begin = next(e for e in store.read_events()
+                     if e.get("status") == pipeline.PHASE_RUNNING)
+        assert begin["started_at"] == ctx.state["phases"][0]["started_at"]
+        assert state_module.parse_ts(begin["started_at"])
+
+    def test_state_records_the_per_phase_budgets_at_run_start(
+        self, tmp_path: Path
+    ):
+        """Spec G: the Pipeline constructor seeds every phase's real
+        budget into the state dict, so the run's very first state write
+        carries them — `status`/`status --watch` (different processes)
+        render the running phase's `elapsed / budget` from state.json
+        alone, with no manifest read."""
+        m = load_manifest(tmp_path)
+        specs = pipeline.phase_specs(m)
+        store = make_store(tmp_path)
+        ctx = make_context(store, manifest=m)
+        pipeline.Pipeline(ctx, specs)
+        store.write_state(ctx.state)  # the run's very first state write
+        budgets = {p["id"]: p["budget"]
+                   for p in store.read_state()["phases"]}
+        assert len(budgets) == 16
+        # the real budgets — not the executor's safety-net timeouts
+        assert budgets["upgrade"] == m.timeouts.upgrade
+        assert budgets["health_probe"] == m.timeouts.probe
+        assert budgets["baseline"] == m.timeouts.baseline
+        assert budgets["flavour"] is None
 
     def test_durations_are_recorded(self, tmp_path: Path):
         specs = [spec("one", run=lambda ctx: time.sleep(0.05))]

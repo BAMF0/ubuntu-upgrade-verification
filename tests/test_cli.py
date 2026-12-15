@@ -1160,6 +1160,65 @@ class TestStatusVerb:
         assert "skipped" in out
         assert "pool: workshop" in out
 
+    def test_running_phase_renders_its_budget_from_the_state_alone(
+        self, tmp_path, capsys
+    ):
+        """Spec G: `status` renders `elapsed / budget` for the running
+        phase from state.json alone — the per-phase budgets a run
+        records at start; no manifest exists for this run at all."""
+        from upgrade_verify import state as run_state
+
+        run_dir = tmp_path / "runs" / "noble-lts-2026-12-11T09-45-00"
+        run_dir.mkdir(parents=True)
+        state = {
+            "schema_version": 1,
+            "run_id": run_dir.name,
+            "image": "ubuntu:24.04",
+            "project": "uv-fabricated",
+            "pool": "workshop",
+            "instance": "uv-fabricated01",
+            "started_at": "2026-12-11T09:45:13+00:00",
+            "finished_at": None,
+            "current_phase": "upgrade",
+            "phases": [
+                {"id": "provision",
+                 "title": "provision container (image: ubuntu:24.04)",
+                 "status": "done",
+                 "started_at": "2026-12-11T09:45:13+00:00",
+                 "finished_at": "2026-12-11T09:45:20+00:00",
+                 "duration": 7.0, "error": None, "budget": 30 * 60},
+                {"id": "upgrade", "title": "upgrade (attempts: 1)",
+                 "status": "running",
+                 "started_at": "2026-12-11T09:45:20+00:00",
+                 "finished_at": None, "duration": None, "error": None,
+                 "budget": 4 * 60 * 60},
+                {"id": "health_probe", "title": "health probe",
+                 "status": "pending", "started_at": None,
+                 "finished_at": None, "duration": None, "error": None,
+                 "budget": 5 * 60},
+            ],
+            "verdict": None,
+        }
+        run_state.write_state(run_dir, state)
+        assert cli.main(["status", "--dir", str(tmp_path)]) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        # the running phase shows its real (4h) budget — elapsed being
+        # however far it is now — and only the running line does
+        assert re.search(r"upgrade \(attempts: 1\)\s+running \S+ / 4h", out)
+        assert "done 7.0s" in out
+        assert "[ ]  3/3  health probe" in out  # pending: no budget shown
+        assert out.count(" / ") == 1
+
+    def test_pre_change_state_renders_without_a_budget(self, tmp_path, capsys):
+        """fabricate_run writes phases without a ``budget`` key — a run
+        recorded before spec G renders exactly as before."""
+        fabricate_run(tmp_path, "noble-lts-2026-12-11T09-45-00",
+                      finished=False)
+        assert cli.main(["status", "--dir", str(tmp_path)]) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert " / " not in out
+        assert "run in progress" in out
+
     def test_unknown_run_reference_exits_two(self, tmp_path, capsys):
         fabricate_run(tmp_path, "noble-lts-2026-12-11T09-45-00")
         assert cli.main(["status", "--dir", str(tmp_path), "nope"]) == \

@@ -1439,6 +1439,34 @@ def planned_phases(manifest: Manifest) -> list[str]:
     return [phase.title for phase in phase_definitions(manifest)]
 
 
+def phase_budgets(manifest: Manifest) -> dict[str, int | None]:
+    """The REAL per-phase timeout budgets (spec G), in seconds.
+
+    One entry per phase id: the figure a running phase's checklist line
+    renders as ``elapsed / budget`` and that ``state.json`` records at
+    run start, so ``status``/``status --watch`` — a different process —
+    can render it without the manifest. For most phases this equals the
+    :class:`PhaseDef` timeout; the two poll-loop phases differ, because
+    their ``PhaseDef`` timeout is only the executor's safety net above
+    the deadline their own loop enforces:
+
+    * ``upgrade`` — ``timeouts.upgrade`` per attempt (the poll loop's
+      deadline), not the attempts × budget + overhead safety net;
+    * ``health_probe`` — ``timeouts.probe`` (the probe loop's
+      deadline), not ``timeouts.probe`` + overhead.
+
+    ``flavour`` has no budget (``None`` — spec F: progress plus manual
+    interruption is the liveness mechanism), so its line shows the
+    elapsed time alone.
+    """
+    budgets = {
+        phase.id: phase.timeout for phase in phase_definitions(manifest)
+    }
+    budgets["upgrade"] = manifest.timeouts.upgrade
+    budgets["health_probe"] = manifest.timeouts.probe
+    return budgets
+
+
 def resolve_plan(
     loaded: LoadedManifest,
     *,

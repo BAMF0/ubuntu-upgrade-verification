@@ -93,7 +93,16 @@ with verdict ``aborted`` (upgrade-verify is built incrementally):
   a cache hit means the instance was already created FROM the cached
   image and the phase only records the flavour state the checks
   need. A publish failure is non-fatal (the run proceeds; the cache
-  is simply not populated).
+  is simply not populated);
+* spec G (phase timeout display): the running phase's checklist line
+  renders ``elapsed / budget`` — the phase's REAL budget
+  (:attr:`PhaseSpec.budget`, from
+  :func:`upgrade_verify.manifest.phase_budgets`), recorded per phase in
+  ``state.json`` at run start (so ``status``/``status --watch`` render
+  it from the state file alone, with no manifest read) and carried to
+  the live checklist through the phase specs. The ``phase`` running
+  event also carries ``started_at``, so the streamed line shows the
+  elapsed figure.
 
 On every phase transition the executor appends an ``events.jsonl`` line
 and atomically rewrites ``state.json`` (see :mod:`upgrade_verify.state`),
@@ -203,6 +212,14 @@ class PhaseSpec:
     #: Seconds; ``None`` disables the per-phase timeout.
     timeout: int | None
     run: Callable[["PhaseContext"], None] | None = None
+    #: The phase's REAL budget in seconds (spec G): the figure the
+    #: running phase's checklist line renders as ``elapsed / budget``
+    #: and the executor records in ``state.json`` at run start. Equals
+    #: ``timeout`` everywhere except the two poll-loop phases
+    #: (``upgrade``/``health_probe`` — see
+    #: :func:`upgrade_verify.manifest.phase_budgets`); ``None`` for a
+    #: phase with no budget (``flavour``).
+    budget: int | None = None
 
 
 @dataclass
@@ -2456,12 +2473,14 @@ _BEHAVIOURS: dict[str, Callable[[PhaseContext], None]] = {
 
 def phase_specs(manifest: Manifest) -> list[PhaseSpec]:
     """The pipeline's plan data with behaviour attached (data-driven)."""
+    budgets = manifest_module.phase_budgets(manifest)
     return [
         PhaseSpec(
             id=phase.id,
             title=phase.title,
             timeout=phase.timeout,
             run=_BEHAVIOURS.get(phase.id),
+            budget=budgets[phase.id],
         )
         for phase in manifest_module.phase_definitions(manifest)
     ]
@@ -2534,6 +2553,12 @@ class Pipeline:
                 "finished_at": None,
                 "duration": None,
                 "error": None,
+                # The phase's real budget in seconds (spec G), recorded
+                # at run start — the run's very first state write — so
+                # `status`/`status --watch` can render the running
+                # phase's `elapsed / budget` without the manifest.
+                # ``None`` = no budget (the flavour phase).
+                "budget": spec.budget,
             }
             for spec in self.specs
         ]
@@ -2573,6 +2598,10 @@ class Pipeline:
             "phase": spec.id,
             "status": PHASE_RUNNING,
             "msg": spec.title,
+            # The start time the live checklist renders the running
+            # line's elapsed figure from (spec G); without it the
+            # elapsed column stays the bare `…` placeholder.
+            "started_at": entry["started_at"],
         })
 
     def _complete(
