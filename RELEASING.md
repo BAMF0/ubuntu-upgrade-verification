@@ -28,6 +28,12 @@ The bump follows the Conventional Commits the repository already writes:
 3. Commit as `chore(release): X.Y.Z`.
 4. Tag the commit with a signed tag: `git tag -s vX.Y.Z -m "X.Y.Z"`.
 5. Push with `git push --follow-tags` (pushes the branch and the tag).
+6. Build the sdist and wheel: `uv build` (writes both into `dist/`).
+7. Publish the release on GitHub: create a GitHub Release for the `vX.Y.Z`
+   tag with the changelog entry for `X.Y.Z` as the release notes and the
+   `dist/` sdist and wheel attached as its artifacts (with the GitHub CLI:
+   `gh release create vX.Y.Z dist/*`, pasting the changelog entry into the
+   notes editor).
 
 Commits are GPG-signed (`commit.gpgsign` is enabled), and the release tag is
 signed with the same key, so the signing key must be unlocked before step 3 —
@@ -39,8 +45,8 @@ error otherwise.
 A version that shipped without a tag can be tagged afterwards:
 
 ```
-git tag -s v1.0.0 <commit> -m "1.0.0" && git push origin v1.0.0
+git tag -s vX.Y.Z <commit> -m "X.Y.Z" && git push origin vX.Y.Z
 ```
 
-The 1.0.0 changelog entry documents which commit that is (the release commit
-from 2026-12-11); `git log` around that date finds it.
+The changelog entry for that version names its release date; `git log` around
+that date finds the commit that shipped.
