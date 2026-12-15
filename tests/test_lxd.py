@@ -1168,3 +1168,159 @@ class TestServerVersion:
         assert lxd.server_version(client) == fake_lxd.SERVER_VERSION
         assert lxd.probe_cache_key(client, "workshop") == \
             f"{fake_lxd.SERVER_VERSION}|workshop"
+
+
+# ---------------------------------------------------------------------------
+# Seeded-image cache (spec F)
+# ---------------------------------------------------------------------------
+
+
+class TestSeedCacheAlias:
+    def test_the_alias_encodes_the_whole_cache_key(self):
+        fp = "12a0de07e1683f41b169af0612897eae462efdeb84322281e91724c97e32fe0d"
+        assert lxd.seed_cache_alias("kubuntu", fp) == \
+            f"uv-seed-container-kubuntu-{fp}"
+        # the instance type keeps container and VM images apart
+        assert lxd.seed_cache_alias("kubuntu", fp, vm=True) == \
+            f"uv-seed-vm-kubuntu-{fp}"
+        # the flavour id lands verbatim (validated path-safe upstream)
+        assert lxd.seed_cache_alias("my.seed_v1", "a" * 64).startswith(
+            "uv-seed-container-my.seed_v1-")
+
+    def test_the_fingerprint_is_the_invalidation_key(self):
+        """A base-image update changes the fingerprint, hence the alias:
+        the old cache entry stops matching (spec F)."""
+        old = lxd.seed_cache_alias("kubuntu", "0" * 64)
+        new = lxd.seed_cache_alias("kubuntu", "1" * 64)
+        assert old != new
+
+
+class TestInstanceImageFingerprint:
+    def test_read_from_volatile_base_image(self):
+        fp = "12a0de07e1683f41b169af0612897eae462efdeb84322281e91724c97e32fe0d"
+        instance = fake_lxd.FakeInstance("c1")
+        instance.config["volatile.base_image"] = fp
+        assert lxd.instance_image_fingerprint(instance) == fp
+
+    def test_missing_config_yields_none(self):
+        assert lxd.instance_image_fingerprint(fake_lxd.FakeInstance("c1")) \
+            is None
+        instance = fake_lxd.FakeInstance("c1")
+        instance.config["volatile.base_image"] = ""
+        assert lxd.instance_image_fingerprint(instance) is None
+
+
+class TestGetImageByAlias:
+    def test_present_alias_returns_the_image(self):
+        client = make_tool_client()
+        image = client.add_image("a" * 64, aliases=[
+            {"name": "uv-seed-container-kubuntu-" + "b" * 64,
+             "description": "", "target": "a" * 64}])
+        found = lxd.get_image_by_alias(
+            client, "uv-seed-container-kubuntu-" + "b" * 64)
+        assert found is image
+
+    def test_missing_alias_is_a_miss_not_an_error(self):
+        client = make_tool_client()
+        assert lxd.get_image_by_alias(client, "uv-seed-absent") is None
+
+
+class TestSeedCacheImages:
+    def test_only_prefixed_images_match(self):
+        client = make_tool_client()
+        seeded = client.add_image("a" * 64, aliases=[
+            {"name": "uv-seed-container-kubuntu-" + "a" * 64,
+             "description": "", "target": "a" * 64}])
+        client.add_image("b" * 64, aliases=[
+            {"name": "my-own-image", "description": "", "target": "b" * 64}])
+        client.add_image("c" * 64)     # no aliases at all
+        assert lxd.seed_cache_images(client) == [seeded]
+
+    def test_an_empty_store_yields_no_images(self):
+        assert lxd.seed_cache_images(make_tool_client()) == []
+
+
+class TestDeleteImage:
+    def test_delete_removes_the_image_and_its_aliases(self):
+        client = make_tool_client()
+        image = client.add_image("a" * 64, aliases=[
+            {"name": "uv-seed-container-kubuntu-" + "a" * 64,
+             "description": "", "target": "a" * 64}])
+        lxd.delete_image(image)
+        assert image.deleted
+        assert client.images_map == {}
+        assert lxd.get_image_by_alias(
+            client, "uv-seed-container-kubuntu-" + "a" * 64) is None
+
+    def test_api_failures_wrap_into_lxd_error(self):
+        client = make_tool_client()
+        image = client.add_image("a" * 64)
+
+        def failing_delete(wait=False):
+            raise fake_lxd.api_error("storage is busy")
+
+        image.delete = failing_delete
+        with pytest.raises(lxd.LxdError) as excinfo:
+            lxd.delete_image(image)
+        assert "cannot delete image" in str(excinfo.value)
+
+
+class TestPublishInstanceAsImage:
+    def _alias(self, fingerprint):
+        return f"uv-seed-container-kubuntu-{fingerprint}"
+
+    def test_publish_stops_adds_the_alias_and_restarts(self):
+        client = make_tool_client()
+        instance = client.add_instance("c1", status="Running")
+        image = lxd.publish_instance_as_image(
+            instance, self._alias("a" * 64))
+        # a running instance is stopped for the publish (LXD refuses
+        # it otherwise) and brought back afterwards
+        assert ("stop", 30, True, True) in instance.calls
+        assert ("publish", False, True) in instance.calls
+        assert ("start", 30, True, True) in instance.calls
+        assert instance._status == "Running"
+        # the image carries the cache alias and is registered
+        assert image.aliases[0]["name"] == self._alias("a" * 64)
+        assert image.aliases[0]["description"] == lxd.SEED_CACHE_DESCRIPTION
+        assert client.images_map[image.fingerprint] is image
+        assert lxd.get_image_by_alias(client, self._alias("a" * 64)) \
+            is image
+
+    def test_a_stopped_instance_is_published_as_found(self):
+        client = make_tool_client()
+        instance = client.add_instance("c1", status="Stopped")
+        lxd.publish_instance_as_image(instance, self._alias("a" * 64))
+        assert ("stop", 30, True, True) not in instance.calls
+        assert ("start", 30, True, True) not in instance.calls
+        assert instance._status == "Stopped"
+
+    def test_a_publish_failure_still_restarts_the_instance(self):
+        """Non-fatal by contract: the caller logs and continues, but the
+        instance must never be left stopped."""
+        client = make_tool_client()
+        instance = client.add_instance("c1", status="Running")
+
+        def failing_publish(*args, **kwargs):
+            raise fake_lxd.api_error("The image already exists")
+
+        instance.publish = failing_publish
+        with pytest.raises(lxd.LxdError) as excinfo:
+            lxd.publish_instance_as_image(instance, self._alias("a" * 64))
+        assert "cannot publish instance 'c1'" in str(excinfo.value)
+        assert ("stop", 30, True, True) in instance.calls
+        assert ("start", 30, True, True) in instance.calls
+        assert instance._status == "Running"
+
+    def test_a_running_vm_waits_for_its_agent_again(self):
+        client = make_tool_client()
+        instance = client.add_instance(
+            "vm1", status="Running", instance_type="virtual-machine")
+        lxd.publish_instance_as_image(
+            instance, self._alias("a" * 64))
+        # the restart is the VM-aware one: publish, start, then the
+        # agent probe exec
+        assert ("publish", False, True) in instance.calls
+        assert ("start", 30, True, True) in instance.calls
+        assert instance.execute_calls          # the agent probe ran
+        assert instance._status == "Running"

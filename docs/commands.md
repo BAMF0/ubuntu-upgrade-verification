@@ -115,25 +115,26 @@ recorded), then provisions the instance and walks the phases, streaming a
 live checklist:
 
 ```
-[▶]  1/15  provision container (image: ubuntu:24.04)  running 2.1s
+[▶]  1/16  provision container (image: ubuntu:24.04)  running 2.1s
   · creating container 'uv-…' from 'ubuntu:24.04' on pool 'workshop'
         - retrieving image: 40%
         - retrieving image: 80%
         - retrieving image: 100%
-[✓]  1/15  provision container (image: ubuntu:24.04)  done 1m08s
-[✓]  2/15  after_provision hooks (1 command)  done 0.4s
-[✓]  4/15  baseline (apt update && apt full-upgrade)  done 2m05s
+[✓]  1/16  provision container (image: ubuntu:24.04)  done 1m08s
+[✓]  2/16  flavour seed (ubuntu-desktop)  done 12m08s
+[✓]  3/16  after_provision hooks (1 command)  done 0.4s
+[✓]  5/16  baseline (apt update && apt full-upgrade)  done 2m05s
         - Need to get 45.7 MB of archives.
         - Fetched 45.7 MB in 4s (11.4 MB/s)
         - Unpacking libc6 (2.39-0ubuntu8) ...
         - Setting up libc6 (2.39-0ubuntu8) ...
-[✓]  9/15  upgrade (attempts: 1)  done 3m12s
+[✓] 10/16  upgrade (attempts: 1)  done 3m12s
         - release-upgrader started
         - upgrading from noble to resolute
         - rewriting apt sources
         - installing upgrades (commit returned True)
         - upgrade process exited with code 0
-[✓] 15/15  verdict (result.json + summary)  done 0.1s
+[✓] 16/16  verdict (result.json + summary)  done 0.1s
 
 == upgrade-verify summary — run noble-lts-2026-12-11T09-42-11 ==
 verdict: pass
@@ -143,19 +144,24 @@ When the pipeline finishes, `run` prints the human-readable summary and
 writes `result.json` — uniformly, so an early phase failure or the
 `no_upgrade` clean stop still produce both.
 
-**Progress during the long waits.** The two formerly dark windows report
+**Progress during the long waits.** The three formerly dark windows report
 movement as nested sub-step lines: the provision phase follows the
 create's image download (`retrieving image: N%`, emitted on ≥10%
 steps — the percents are drained from LXD's events stream, with the
-operation poll as a fallback), and the baseline streams noteworthy apt
+operation poll as a fallback), and the flavour and baseline phases
+stream noteworthy apt
 lines (`Need to get`,
 `Get:`, `Fetched`, `Unpacking`, `Setting up`) as they happen, plus at
-most one other line per ~30 s as a heartbeat. The percent lines are
+most one other line per ~30 s as a heartbeat — a throttle on the
+lines that *arrive*, not a timer: an apt command producing no output
+at all (a stalled fetch) shows nothing and needs Ctrl-C to interrupt.
+The percent lines are
 best-effort — an already-cached image downloads nothing, so provision
 may still stay silent while it fetches; see
 [troubleshooting.md](troubleshooting.md). `status`/`status --watch`
 render the same lines nested under their phases from the recorded
-events, and the captured logs (`logs/baseline.log`) always hold the
+events, and the captured logs (`logs/flavour.log`,
+`logs/baseline.log`) always hold the
 full output: the progress lines are narration, not the record.
 
 **Ctrl-C** ends the run cleanly with verdict `stopped` (exit 1) — the
@@ -171,27 +177,29 @@ the detached in-guest upgrade subject may keep running.
 ### The pipeline
 
 The phase order is fixed. Timeouts come from the manifest's `timeouts` block
-where it covers the phase, else from the fixed internal default:
+where it covers the phase, else from the fixed internal default; the
+flavour phase deliberately has **no timeout** (see below):
 
 | # | Phase | Timeout |
 |---|---|---|
-| 1 | `provision` (includes the image download) | 30m (fixed) |
-| 2 | `after_provision` hooks | `timeouts.hook` (10m) |
-| 3 | `preconditions` (flavour seed, sources, packages) | 10m (fixed) |
-| 4 | `baseline` (apt update && apt full-upgrade) | `timeouts.baseline` (30m) |
-| 5 | `reboot emulation` (instance stop/start) | 5m (fixed) |
-| 6 | `after_baseline` hooks | `timeouts.hook` (10m) |
-| 7 | `snapshot pre-upgrade` (+ pre-state collection) | 10m (fixed) |
-| 8 | `pre-upgrade assertions` (evaluates `assertions.pre_upgrade`) | 10m (fixed) |
-| 9 | `upgrade` (attempts: `1 + retries`) | `timeouts.upgrade` (4h) per attempt |
-| 10 | `snapshot post-upgrade` | 10m (fixed) |
-| 11 | `after_upgrade` hooks | `timeouts.hook` (10m) |
-| 12 | `reboot emulation` (instance stop/start) | 5m (fixed) |
-| 13 | `health probe` | `timeouts.probe` (5m) |
-| 14 | `checks + assertions` | 10m (fixed) |
-| 15 | `verdict` (result.json + summary) | 60s (fixed) |
+| 1 | `provision` (includes the image download + the seeded-image cache lookup) | 30m (fixed) |
+| 2 | `flavour seed` (installs the flavour's seed; no timeout) | none |
+| 3 | `after_provision` hooks | `timeouts.hook` (10m) |
+| 4 | `preconditions` (sources, packages) | 10m (fixed) |
+| 5 | `baseline` (apt update && apt full-upgrade) | `timeouts.baseline` (30m) |
+| 6 | `reboot emulation` (instance stop/start) | 5m (fixed) |
+| 7 | `after_baseline` hooks | `timeouts.hook` (10m) |
+| 8 | `snapshot pre-upgrade` (+ pre-state collection) | 10m (fixed) |
+| 9 | `pre-upgrade assertions` (evaluates `assertions.pre_upgrade`) | 10m (fixed) |
+| 10 | `upgrade` (attempts: `1 + retries`) | `timeouts.upgrade` (4h) per attempt |
+| 11 | `snapshot post-upgrade` | 10m (fixed) |
+| 12 | `after_upgrade` hooks | `timeouts.hook` (10m) |
+| 13 | `reboot emulation` (instance stop/start) | 5m (fixed) |
+| 14 | `health probe` | `timeouts.probe` (5m) |
+| 15 | `checks + assertions` | 10m (fixed) |
+| 16 | `verdict` (result.json + summary) | 60s (fixed) |
 
-A failing `pre_upgrade` assertion ends the run at phase 8 with verdict
+A failing `pre_upgrade` assertion ends the run at phase 9 with verdict
 `fail` before the upgrade — the container, the snapshots and all
 artifacts are kept (see
 [verification.md](verification.md#the-pre-upgrade-checkpoint)).
@@ -200,6 +208,50 @@ The baseline and its reboot emulation exist because `do-release-upgrade`
 refuses to start when upgradable packages are pending or
 `libc6`/`linux-base`/`linux-image-*` await a reboot — the full-upgrade clears
 the first guard, the tmpfs wipe of `/run` clears the second.
+
+### The flavour phase and its image cache
+
+With a `flavor` set, phase 2 (immediately after `provision`) installs
+the flavour's seed metapackage inside the instance — **unattended**,
+so large seeds (`ubuntu-desktop`) install cleanly without a prompt
+blocking anything:
+
+- `DEBIAN_FRONTEND=noninteractive` (debconf never prompts);
+- a preseed of the desktop seeds' classic askers (`console-setup`,
+  `keyboard-configuration`) piped through `debconf-set-selections` —
+  best-effort, it pins the answers rather than relying on the
+  frontend's silent defaults;
+- `apt-get -y -o Dpkg::Options::=--force-confdef
+  -o Dpkg::Options::=--force-confold install <seed>`, so a changed
+  conffile can never stop dpkg with a prompt.
+
+The apt output streams as the same nested progress lines the baseline
+uses (`logs/flavour.log` holds the full capture), and the phase has
+**no timeout** by design: a large seed installs for as long as it
+needs, the progress lines prove it is moving, and Ctrl-C / `stop`
+interrupt it. `stop` lands on the next streamed output chunk — the
+checkpoint inside the install's streaming path, which kills the apt
+command in the container instead of waiting for it — or between the
+phase's steps; an install that produces no output at all (a
+completely stalled fetch) is still interrupted by Ctrl-C. The
+remaining phases never begin, and nothing is published to the cache.
+
+The phase is the caching unit: after a successful install the
+instance is published as a local LXD image — the *seeded-image cache*
+— keyed by `(base image fingerprint, flavour, instance type)` (see
+[instances.md](instances.md#the-seeded-image-cache)). The image is
+captured after the seed install and before any hook or other phase
+touched the instance, so the `after_provision` hooks apply exactly
+once in both the cache-miss and the cache-hit run. A later run with
+the same pair provisions its instance **from the cached image** (the
+lookup happens in `provision`, which is also where LXD resolves the
+manifest image's fingerprint) and the flavour phase reduces to a
+no-op that only records the flavour state; the run's
+`state.json`/`result.json` record the hit or miss under
+`flavour_cache`. A base-image update resolves to a new fingerprint, so
+the cache misses and the seed installs again. A publish failure is
+non-fatal — the run proceeds without populating the cache. No
+flavour: the phase is a no-op and nothing is cached.
 
 ### The upgrade phase
 
@@ -320,8 +372,10 @@ the testing directory can read what was tested and how to reproduce it:
   upgrader type, architecture), a **Run** line (run id, start timestamp,
   tool version, duration) and — when the run captured one — a **Subject**
   line (the tested subject's identity);
-- a **Setup** section listing what the manifest prepared — flavour,
-  packages, hooks, and the **effective** apt sources read back from the
+- a **Setup** section listing what the manifest prepared — flavour
+  (with its seeded-image cache provenance: served from the cache, or
+  installed — and published back), packages, hooks, and the
+  **effective** apt sources read back from the
   instance (from `state.json`'s `sources.effective` record, not the
   manifest's request) — with each category appearing only when the
   manifest sets it; a default-only manifest renders no Setup section;
@@ -365,7 +419,10 @@ to use from a second terminal while `run` is executing, like
 `status --watch`. The pipeline observes the
 marker at its checkpoints (the phase-loop head, the upgrade poll-tick
 head, the upgrade attempt-loop head *before* any retry snapshot
-restore, and the health-probe loop head) and the run ends cleanly with
+restore, the health-probe loop head, and inside the no-timeout flavour
+phase — between its steps and on every streamed output chunk, where
+the raise kills the apt command in the container instead of waiting
+for the install to finish) and the run ends cleanly with
 verdict `stopped` (exit 1): the container, both snapshots and every
 artifact are kept, and `status`/`compare`/`restore`/`clean` compose with
 a stopped run as with any finished one.
@@ -400,6 +457,7 @@ a stopped run as with any finished one.
 upgrade-verify clean [RUN]
 upgrade-verify clean --all
 upgrade-verify clean --force
+upgrade-verify clean --cache
 upgrade-verify clean --dry-run
 ```
 
@@ -422,6 +480,15 @@ the recorded evidence stays inspectable with `status`/`compare` afterwards.
   (like `lxc project delete -f`) that removes the project and everything
   in it in one step, skipping the per-instance deletion. Cannot be combined
   with a `RUN` argument.
+- **`--cache`** — additionally removes the tool's cached seeded images
+  (every local image whose alias carries the tool's `uv-seed-` prefix;
+  the flavour phase publishes them — see
+  [instances.md](instances.md#the-seeded-image-cache)). Composable with
+  `RUN`, `--all` and `--force`. **Plain `clean` — run-scoped, `--all`,
+  `--force` — always keeps them**: the images live in the LXD image store
+  the tool project shares, not in the project itself, so they survive
+  project teardown, and the point of the cache is to outlive individual
+  runs and projects. `--cache` is the explicit opt-in.
 - **`--dry-run`** — lists what would be removed (instances with their
   status and snapshots, and whether the project would be deleted or kept)
   and changes nothing.
@@ -447,9 +514,14 @@ between the kind and the timestamp, e.g.
   path/sha256, project/pool/instance,
   start/finish times, per-phase
   `{id, status, started_at, finished_at, duration, error}` and the
-  verdict; atomically replaced on every transition. The preconditions phase
-  records the flavour seed and the sources record (requested changes +
-  effective pocket/component set); the snapshot phases record
+  verdict; atomically replaced on every transition. The provision phase
+  records the base image fingerprint LXD resolved (`base_image_fingerprint`)
+  and, for runs with a flavour, the seeded-image cache lookup outcome
+  (`flavour_cache`: hit/miss, the cache alias, the cached image's
+  fingerprint); the flavour phase adds `published` to it and records the
+  flavour seed; the preconditions phase records the sources record
+  (requested changes + effective pocket/component set); the snapshot
+  phases record
   `snapshots.pre`/`snapshots.post` (name + creation time — the `restore`
   references); the upgrade phase records `upgrade` (argv/cwd/env,
   no-op-detection mode, `attempts_used`, `retried`, `exit_code`, one entry
@@ -480,7 +552,9 @@ between the kind and the timestamp, e.g.
   (LXD version, project/pool/instance, architecture, image
   string/server/alias), `base`/`target` (release + codename), the
   `upgrader` command record, the `subject` identity (passed through from
-  `state.json`), `upgrades` (attempts, retried), the
+  `state.json`), `flavour_cache` (whether the flavour seed was served
+  from the seeded-image cache or installed — and published back; `null`
+  when no flavour is configured), `upgrades` (attempts, retried), the
   individually reported `checks` and `assertions` (both checkpoints'
   entries in evaluation order, ids prefixed `pre_upgrade.`/
   `post_upgrade.`), `verdict`, `errors`,
@@ -512,7 +586,9 @@ between the kind and the timestamp, e.g.
   identity is the installed `do-release-upgrade` package version +
   channel, recorded in `state.json`'s `subject` field.
 - **`logs/`** — captured command output per phase: `baseline.log`
-  (apt update + full-upgrade), `flavour.log`, `packages.log`,
+  (apt update + full-upgrade), `flavour.log` (the flavour phase's
+  debconf preseed and seed install; absent when a seeded-image cache
+  hit skipped the install), `packages.log`,
   `sources.log` (PPA additions), `sources.before.txt` /
   `sources.after.txt` (snapshots of the deb822 sources file around the
   change), `reboot.log`, one `hooks/<phase>.<n>.log` per hook command, and

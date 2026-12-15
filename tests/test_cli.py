@@ -794,6 +794,247 @@ class TestCleanVerb:
             cli.EXIT_ERROR
         assert "records no LXD project" in capsys.readouterr().err
 
+    # -- --cache: the seeded-image cache (spec F) --------------------------
+
+    def _seeded_image(self, tool, alias, fingerprint=None):
+        """Register a cached seeded image in the fake's image store
+        (distinct fingerprints per alias — the store is keyed by
+        fingerprint, so two aliases must not share one)."""
+        fingerprint = fingerprint or (
+            "d" * 60 + alias[-4:].replace("-", "0"))
+        return tool.add_image(fingerprint, aliases=[
+            {"name": alias, "description": "cache",
+             "target": fingerprint}])
+
+    def test_plain_run_scoped_clean_keeps_the_cache(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        """Spec F acceptance: plain clean (run-scoped) preserves the
+        cached seeded images."""
+        from upgrade_verify import lxd
+
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        self._cleanable_run(testing_dir)
+        self._run_container(tool)
+        seeded = self._seeded_image(
+            tool, lxd.seed_cache_alias("ubuntu-desktop", "a" * 64))
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["clean", "--dir", str(testing_dir)]) == \
+            cli.EXIT_PASS
+        # the run's container went; the seeded image stayed
+        assert tool.instances_map == {}
+        assert tool.images_map[seeded.fingerprint] is seeded
+        out = capsys.readouterr().out
+        assert "seeded image" not in out
+
+    def test_plain_all_clean_keeps_the_cache(
+        self, tmp_path, manifest_dir, capsys, monkeypatch
+    ):
+        """Spec F acceptance: --all (and --force) preserve the cache —
+        the images live in the shared image store, not the project."""
+        from upgrade_verify import lxd
+
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        seeded = self._seeded_image(
+            tool, lxd.seed_cache_alias("kubuntu", "b" * 64))
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(
+            ["clean", "--all", "--force", "--dir", str(manifest_dir)]
+        ) == cli.EXIT_PASS
+        assert tool.images_map[seeded.fingerprint] is seeded
+
+    def test_clean_cache_removes_only_the_seeded_images(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        """``clean --cache`` removes every image carrying the tool's
+        alias prefix — and nothing else in the store."""
+        from upgrade_verify import lxd
+
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        self._cleanable_run(testing_dir)
+        self._run_container(tool)
+        seeded_a = self._seeded_image(
+            tool, lxd.seed_cache_alias("ubuntu-desktop", "a" * 64))
+        seeded_b = self._seeded_image(
+            tool, lxd.seed_cache_alias("kubuntu", "b" * 64, vm=True))
+        foreign = tool.add_image("e" * 64, aliases=[
+            {"name": "my-own-image", "description": "",
+             "target": "e" * 64}])
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["clean", "--cache", "--dir", str(testing_dir)]
+                        ) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "cached seeded images to remove (2):" in out
+        assert seeded_a.fingerprint[:16] in out
+        assert seeded_b.fingerprint[:16] in out
+        assert "2 cached seeded image(s) removed" in out
+        # both cache entries gone; the foreign image untouched
+        assert tool.images_map == {foreign.fingerprint: foreign}
+        # the run's container went too (the scope work still ran)
+        assert tool.instances_map == {}
+
+    def test_clean_all_cache_removes_the_project_and_the_cache(
+        self, tmp_path, manifest_dir, capsys, monkeypatch
+    ):
+        from upgrade_verify import lxd
+
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        seeded = self._seeded_image(
+            tool, lxd.seed_cache_alias("ubuntu-desktop", "a" * 64))
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(
+            ["clean", "--all", "--cache", "--dir", str(manifest_dir)]
+        ) == cli.EXIT_PASS
+        assert tool.images_map == {}
+        assert "uv-tests" not in tool.projects.projects
+
+    def test_clean_cache_works_when_the_project_is_already_gone(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        """The seeded images outlive the tool project (they live in the
+        shared store) — --cache must still remove them."""
+        from upgrade_verify import lxd
+
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        self._cleanable_run(testing_dir)
+        seeded = self._seeded_image(
+            tool, lxd.seed_cache_alias("ubuntu-desktop", "a" * 64))
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["clean", "--cache", "--dir", str(testing_dir)]
+                        ) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "project is absent" in out
+        assert tool.images_map == {}
+        assert seeded.deleted
+
+    def test_clean_cache_dry_run_lists_without_removing(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        from upgrade_verify import lxd
+
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        self._cleanable_run(testing_dir)
+        self._run_container(tool)
+        seeded = self._seeded_image(
+            tool, lxd.seed_cache_alias("ubuntu-desktop", "a" * 64))
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(
+            ["clean", "--cache", "--dry-run", "--dir", str(testing_dir)]
+        ) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "cached seeded images that would be removed (1):" in out
+        assert "dry run — nothing is removed." in out
+        assert not seeded.deleted
+        assert tool.images_map[seeded.fingerprint] is seeded
+        assert tool.instances_map          # the container stayed too
+
+    def test_clean_cache_without_any_cache_is_an_idempotent_pass(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        self._cleanable_run(testing_dir)
+        self._run_container(tool)
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(["clean", "--cache", "--dir", str(testing_dir)]
+                        ) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "cached seeded images to remove (0):" in out
+        assert "(none)" in out
+
+    def test_clean_cache_with_run_argument_still_cleans_the_run(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        """--cache composes with an explicit RUN: both the run's
+        container and the cache images go."""
+        from upgrade_verify import lxd
+
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        tool = fake_lxd.FakeClient(project="uv-tests")
+        tool.add_project("uv-tests")
+        self._cleanable_run(testing_dir)
+        container = self._run_container(tool)
+        seeded = self._seeded_image(
+            tool, lxd.seed_cache_alias("ubuntu-desktop", "a" * 64))
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                           fake_lxd.host_client())
+        assert cli.main(
+            ["clean", "noble-lts-2026-12-11T09-45-00", "--cache",
+             "--dir", str(testing_dir)]
+        ) == cli.EXIT_PASS
+        assert ("delete", True) in container.calls
+        assert tool.images_map == {}
+        assert seeded.deleted
+
+    def test_clean_cache_without_any_runs_removes_the_images(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        """Review M1: --cache is orthogonal to the run scope — with
+        zero run directories it still removes the seeded images and
+        exits 0 (no run's recorded project is needed). The seeded
+        images live in the shared image store, so the project-less
+        client sees them: in the fake that is the HOST client (the
+        tool client has no run to resolve its project from, and the
+        two fakes model the two project views of one global store)."""
+        from upgrade_verify import lxd
+
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()          # no runs/ directory at all
+        host = fake_lxd.host_client()
+        seeded = self._seeded_image(
+            host, lxd.seed_cache_alias("kubuntu", "b" * 64, vm=True))
+        self._fake_connect(monkeypatch, tmp_path,
+                           fake_lxd.FakeClient(project="uv-tests"), host)
+        assert cli.main(["clean", "--cache", "--dir", str(testing_dir)]
+                        ) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "cached seeded images to remove (1):" in out
+        assert "1 cached seeded image(s) removed" in out
+        assert seeded.deleted
+        assert host.images_map == {}
+
+    def test_clean_cache_without_any_runs_dry_run_lists_only(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        from upgrade_verify import lxd
+
+        testing_dir = tmp_path / "testing"
+        testing_dir.mkdir()
+        host = fake_lxd.host_client()
+        seeded = self._seeded_image(
+            host, lxd.seed_cache_alias("ubuntu-desktop", "a" * 64))
+        self._fake_connect(monkeypatch, tmp_path,
+                           fake_lxd.FakeClient(project="uv-tests"), host)
+        assert cli.main(
+            ["clean", "--cache", "--dry-run", "--dir", str(testing_dir)]
+        ) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "cached seeded images that would be removed (1):" in out
+        assert not seeded.deleted
+
     # -- --quiet: the destructive clean goes silent; results stay ---------
 
     def test_clean_all_quiet_removes_everything_in_silence(
@@ -857,7 +1098,7 @@ def fabricate_run(testing_dir: Path, name: str, *, finished=True) -> Path:
          "status": "failed", "started_at": "2026-12-11T09:45:20+00:00",
          "finished_at": "2026-12-11T09:45:20+00:00", "duration": 0.0,
          "error": "phase not implemented yet — arrives with a later increment"},
-        {"id": "preconditions", "title": "preconditions (flavour seed, sources, packages)",
+        {"id": "preconditions", "title": "preconditions (sources, packages)",
          "status": "skipped", "started_at": None, "finished_at": None,
          "duration": None, "error": None},
     ]
@@ -1239,6 +1480,12 @@ class TestRunVerb:
     verdict is ``fail`` and the exit code is 1.
     """
 
+    #: A base-image fingerprint for flavoured runs: the fake instance
+    #: records it as LXD's ``volatile.base_image``, so the seeded-image
+    #: cache has a key and the flavour phase publishes into the fake's
+    #: image store.
+    BASE_FP = "12a0de07e1683f41b169af0612897eae462efdeb84322281e91724c97e32fe0d"
+
     #: The fake upgrader's main.log: sub-step markers plus the
     #: ``Upgrading from noble to resolute`` line the release check
     #: reads the intended target from.
@@ -1281,7 +1528,9 @@ class TestRunVerb:
         from upgrade_verify.pipeline import flavour_seed
 
         flavour_execs = [
-            # preconditions: the flavour seed install
+            # the flavour phase: debconf preseed, apt-get update,
+            # apt-get install (spec F: its own phase, preconditions)
+            fake_lxd.FakeExecResult(0, ""),          # preseed
             fake_lxd.FakeExecResult(0, ""),          # apt-get update
             fake_lxd.FakeExecResult(0, ""),          # apt-get install
         ] if flavor else []
@@ -1299,9 +1548,18 @@ class TestRunVerb:
             if no_upgrade
             else fake_lxd.FakeExecResult(0, "New release '26.04' available.\n")
         )
+        # a flavoured run records the resolved base image (LXD's
+        # volatile.base_image) so the cache lookup has a key and the
+        # flavour phase publishes the seeded image into the fake's
+        # image store
+        flavour_config = (
+            {"config": {"volatile.base_image": self.BASE_FP}}
+            if flavor else {}
+        )
         return fake_lxd.FakeClient(
             project="uv-tests",
             create_instance_kwargs={
+                **flavour_config,
                 "stored_files": {
                     "/var/log/dist-upgrade/main.log":
                         main_log.encode("utf-8"),
@@ -1312,8 +1570,8 @@ class TestRunVerb:
                     # provision
                     fake_lxd.FakeExecResult(0, "noble\n"),   # os-release
                     fake_lxd.FakeExecResult(0, "amd64\n"),   # arch
-                    # preconditions: flavour seed (a flavored manifest
-                    # installs the seed before the sources work)
+                    # the flavour phase (a flavored manifest installs
+                    # the seed before preconditions applies sources)
                     *flavour_execs,
                     # preconditions (no requests: two reads)
                     fake_lxd.FakeExecResult(0, fixture),     # sources
@@ -1365,13 +1623,13 @@ class TestRunVerb:
 
         captured = capsys.readouterr()
         out = captured.out
-        # the streamed checklist walked all fifteen phases
+        # the streamed checklist walked all sixteen phases
         assert "starting run noble-lts-" in out
-        assert "[✓]  8/15  pre-upgrade assertions (0 entries)" in out
-        assert "[✓]  9/15  upgrade (attempts: 1)" in out
-        assert "[✓] 13/15  health probe" in out
-        assert "[✓] 14/15  checks + assertions" in out
-        assert "[✓] 15/15  verdict (result.json + summary)" in out
+        assert "[✓]  9/16  pre-upgrade assertions (0 entries)" in out
+        assert "[✓] 10/16  upgrade (attempts: 1)" in out
+        assert "[✓] 14/16  health probe" in out
+        assert "[✓] 15/16  checks + assertions" in out
+        assert "[✓] 16/16  verdict (result.json + summary)" in out
         # the human-readable summary (run's default output)
         assert "== upgrade-verify summary — run noble-lts-" in out
         assert "verdict: pass" in out
@@ -1394,7 +1652,7 @@ class TestRunVerb:
         assert (run_dir / "states" / "pre.json").is_file()
         assert (run_dir / "states" / "post.json").is_file()
 
-        # coherent state: all fifteen phases done, verdict pass
+        # coherent state: all sixteen phases done, verdict pass
         state = json.loads((run_dir / "state.json").read_text())
         assert state["verdict"] == "pass"
         assert state["finished_at"]
@@ -1406,7 +1664,7 @@ class TestRunVerb:
         assert state["arch"] == "amd64"
         assert state["lxd_version"] == fake_lxd.SERVER_VERSION
         statuses = {p["id"]: p["status"] for p in state["phases"]}
-        assert len(statuses) == 15
+        assert len(statuses) == 16
         assert set(statuses.values()) == {"done"}
         # the checks phase recorded every check individually
         assert [c["id"] for c in state["checks"]] == [
@@ -1491,7 +1749,8 @@ class TestRunVerb:
         assert f"run directory: {run_dir}" in out
         state = json.loads((run_dir / "state.json").read_text())
         assert state["run_id"] == run_dir.name
-        # the flavour phase ran inside preconditions (the seed install)
+        # the flavour phase ran (its own phase — spec F: the seed
+        # install no longer happens inside preconditions)
         assert state["flavor"] == "ubuntu-server"
         assert state["flavor_seed"] == "ubuntu-server"
 
@@ -1776,7 +2035,7 @@ class TestRunVerb:
 
         out = capsys.readouterr().out
         # no live checklist, no banner, no lifecycle lines
-        assert "[✓] 13/15  health probe" not in out
+        assert "[✓] 14/16  health probe" not in out
         assert "[▶]" not in out
         assert "starting run" not in out
         assert "run dir:" not in out
@@ -1818,7 +2077,7 @@ class TestRunVerb:
         assert "no LXD resources were touched" not in captured.err
         # the default stdout output is all still there
         assert "starting run noble-lts-" in captured.out
-        assert "[✓] 13/15  health probe" in captured.out
+        assert "[✓] 14/16  health probe" in captured.out
         assert "verdict: pass" in captured.out
 
     def test_run_quiet_still_prints_the_no_upgrade_result(

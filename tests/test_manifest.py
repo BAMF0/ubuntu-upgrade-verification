@@ -1262,9 +1262,15 @@ class TestPlanResolution:
     def test_phases_are_the_fixed_pipeline(self, tmp_path):
         loaded = load_text(tmp_path, VALID_MANIFEST_YAML)
         phases = mf.resolve_plan(loaded).phases
-        assert len(phases) == 15
+        assert len(phases) == 16
         assert phases[0] == "provision container (image: ubuntu:24.04)"
-        assert phases[1] == "after_provision hooks (1 command)"
+        # the flavour seed phase (spec F) sits between provision and
+        # the provision hooks — the seeded image it publishes must be
+        # captured before any hook touches the instance — and before
+        # preconditions, which keeps only the sources and packages steps
+        assert phases[1] == "flavour seed (ubuntu-desktop)"
+        assert phases[2] == "after_provision hooks (1 command)"
+        assert phases[3] == "preconditions (sources, packages)"
         assert "snapshot pre-upgrade" in phases
         assert phases.index("snapshot pre-upgrade") < phases.index(
             "pre-upgrade assertions (2 entries)"
@@ -1276,6 +1282,22 @@ class TestPlanResolution:
         )
         assert phases.index("health probe") < phases.index("checks + assertions")
         assert phases[-1] == "verdict (result.json + summary)"
+
+    def test_no_flavour_titles_the_phase_as_a_no_op(self, tmp_path):
+        text = VALID_MANIFEST_YAML.replace("flavor: ubuntu-desktop\n", "")
+        loaded = load_text(tmp_path, text)
+        phases = mf.resolve_plan(loaded).phases
+        assert phases[1] == "flavour seed (none)"
+
+    def test_the_flavour_phase_has_no_timeout(self, tmp_path):
+        """Spec F decision: the flavour phase runs without a budget —
+        progress plus manual interruption is the liveness mechanism."""
+        loaded = load_text(tmp_path, VALID_MANIFEST_YAML)
+        by_id = {phase.id: phase for phase in mf.phase_definitions(
+            loaded.manifest)}
+        assert by_id["flavour"].timeout is None
+        # the manifest's timeouts block does not grow a flavour key
+        assert "flavour" not in vars(loaded.manifest.timeouts)
 
 
 class TestFormatPlan:

@@ -9,6 +9,7 @@ is exercised for real.
 
 from __future__ import annotations
 
+import hashlib
 import socket
 from types import SimpleNamespace
 from typing import Any
@@ -176,6 +177,64 @@ class FakeFiles:
         return self.stored[filepath]
 
 
+class FakeImage:
+    """A local image record (the pylxd ``Image`` surface the wrapper
+    uses: ``fingerprint``, ``aliases``, ``add_alias``, ``delete``).
+
+    ``add_alias`` mirrors pylxd: the alias lands in ``.aliases`` (and
+    with it in the manager's alias lookups); ``delete`` removes the
+    image from its client's store — aliases go with the image.
+    """
+
+    def __init__(self, fingerprint: str, client: "FakeClient | None" = None,
+                 *, aliases: list[dict[str, Any]] | None = None,
+                 instance_type: str = "container"):
+        self.fingerprint = fingerprint
+        self.client = client
+        self.aliases = [dict(alias) for alias in (aliases or [])]
+        self.type = instance_type
+        self.deleted = False
+
+    def add_alias(self, name: str, description: str) -> None:
+        self.aliases.append({
+            "name": name, "description": description,
+            "target": self.fingerprint,
+        })
+
+    def delete(self, wait: bool = False) -> None:
+        self.deleted = True
+        if self.client is not None:
+            self.client.images_map.pop(self.fingerprint, None)
+
+
+class FakeImageManager:
+    """``client.images``: local-image lookups (the seeded-image cache).
+
+    ``get_by_alias`` raises pylxd's ``NotFound`` for a missing alias —
+    the wrapper turns that into a cache miss. ``get`` accepts
+    fingerprint prefixes, like LXD.
+    """
+
+    def __init__(self, client: "FakeClient"):
+        self.client = client
+
+    def all(self) -> list[FakeImage]:
+        return list(self.client.images_map.values())
+
+    def get(self, fingerprint: str) -> FakeImage:
+        matches = [image for fp, image in self.client.images_map.items()
+                   if fp.startswith(fingerprint)]
+        if len(matches) != 1:
+            raise not_found("image not found")
+        return matches[0]
+
+    def get_by_alias(self, alias: str) -> FakeImage:
+        for image in self.client.images_map.values():
+            if any(str(a.get("name")) == alias for a in image.aliases):
+                return image
+        raise not_found("image alias not found")
+
+
 class FakeSnapshotManager:
     """Mimics pylxd: ``all()`` returns names mangled with ?project=…."""
 
@@ -231,11 +290,16 @@ class FakeInstance:
         stored_files: dict[str, bytes] | None = None,
         restore_errors: list[str] | None = None,
         stdout_chunks: list[bytes | str] | None = None,
+        config: dict[str, str] | None = None,
     ):
         self.name = name
         self.client = client
         self.calls: list[tuple[Any, ...]] = []
         self._status = status
+        #: Mirrors the API's ``instance.config`` — notably
+        #: ``volatile.base_image`` (the fingerprint of the image the
+        #: instance was created from; the wrapper's cache key input).
+        self.config: dict[str, str] = dict(config or {})
         #: Mirrors the API's ``instance.type`` ("container"/
         #: "virtual-machine") — the wrapper's type detection reads it.
         self.type = instance_type
@@ -271,6 +335,10 @@ class FakeInstance:
         #: (``decode``, ``stdout_handler``, …) — lets tests assert e.g.
         #: that the streamed path asks pylxd for raw bytes.
         self.execute_options: list[dict[str, Any]] = []
+        #: ``publish()`` counter: each publish yields a distinct
+        #: fingerprint (the fake has no content hashing), recorded in
+        #: the client's image store like LXD's publish operation does.
+        self.publish_calls = 0
 
     # -- pylxd Instance surface ------------------------------------------
 
@@ -303,6 +371,31 @@ class FakeInstance:
         if self.restore_errors:
             raise api_error(self.restore_errors.pop(0))
         self.calls.append(("restore", snapshot_name, wait))
+
+    def publish(self, public: bool = False, wait: bool = False,
+                compression_algorithm: str | None = None
+                ) -> "FakeImage | None":
+        """Mimic pylxd's ``Instance.publish``: refuses a RUNNING
+        instance (LXD's "Instance is running"), creates a local image
+        from the instance — registered in the client's image store —
+        and returns it with ``wait=True``. Each publish yields a new
+        fingerprint (the fake has no content hashing, so the
+        unmodified-republish "image already exists" failure of real
+        LXD cannot occur here — the wrapper treats publish failures as
+        best-effort either way).
+        """
+        self.publish_calls += 1
+        self.calls.append(("publish", public, wait))
+        if self._status == "Running":
+            raise api_error("Instance is running")
+        fingerprint = hashlib.sha256(
+            f"{self.name}:{self.type}:{self.publish_calls}".encode()
+        ).hexdigest()
+        image = FakeImage(fingerprint, self.client,
+                          instance_type=self.type)
+        if self.client is not None:
+            self.client.images_map[image.fingerprint] = image
+        return image if wait else None
 
     def execute(self, commands: Any, environment: Any = None,
                 **kwargs: Any) -> FakeExecResult:
@@ -380,7 +473,16 @@ class FakeInstanceManager:
         kwargs = dict(self.client.create_instance_kwargs)
         if config.get("type"):
             kwargs["instance_type"] = config["type"]
-        return FakeInstance(config["name"], self.client, **kwargs)
+        instance = FakeInstance(config["name"], self.client, **kwargs)
+        # LXD records the image the instance was created from as
+        # ``volatile.base_image`` — for a local-image source the
+        # fingerprint is the source's own; a remote (simplestreams)
+        # alias is resolved server-side, so tests pre-seed it through
+        # ``create_instance_kwargs["config"]``.
+        source = config.get("source") or {}
+        if source.get("fingerprint"):
+            instance.config["volatile.base_image"] = source["fingerprint"]
+        return instance
 
     def create(self, config: dict[str, Any], wait: bool = False,
                target: str | None = None) -> FakeInstance:
@@ -588,10 +690,16 @@ class FakeClient:
             "environment": {"server_version": SERVER_VERSION},
         }
         self.instances_map: dict[str, FakeInstance] = {}
+        #: The client's local image store (the global store when the
+        #: project has features.images=false — the seeded-image cache
+        #: lands here). Images register through ``publish()`` or are
+        #: pre-seeded by tests.
+        self.images_map: dict[str, FakeImage] = {}
         #: Applied to instances created via the manager (see
         #: FakeInstanceManager.create) — e.g. {"stdout": "noble\n"}.
         self.create_instance_kwargs = dict(create_instance_kwargs or {})
         self.instances = FakeInstanceManager(self)
+        self.images = FakeImageManager(self)
         self.profiles = FakeProfileManager(
             self,
             {"default": FakeProfile("default", default_profile_devices)},
@@ -633,6 +741,11 @@ class FakeClient:
         instance = FakeInstance(name, self, **kwargs)
         self.instances_map[name] = instance
         return instance
+
+    def add_image(self, fingerprint: str, **kwargs: Any) -> FakeImage:
+        image = FakeImage(fingerprint, self, **kwargs)
+        self.images_map[image.fingerprint] = image
+        return image
 
     def default_profile(self) -> FakeProfile:
         return self.profiles.get("default")

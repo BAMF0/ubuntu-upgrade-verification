@@ -66,9 +66,52 @@ default `upgrade-verifications`). On first use the tool creates it with
 `features.images=false` (shared global image cache),
 `features.networks=false` (host `lxdbr0`) and `features.profiles=true`,
 then configures the project's otherwise-empty `default` profile: `root`
-disk on the resolved storage pool and `eth0` on the host bridge used by the
-default project's default profile. The project's description records that
+disk on the resolved storage pool and `eth0` on the host bridge used by
+the default project's default profile. The project's description records that
 `upgrade-verify clean` removes it. No other project is ever touched.
+
+## The seeded-image cache
+
+A run with a `flavor` set publishes its flavour phase's result as a
+**local LXD image** — the seeded instance, with the seed metapackage
+installed and nothing else: the flavour phase runs immediately after
+`provision`, so the image is captured before any hook or later phase
+touched the instance. Later runs with the same `(base image, flavour)`
+pair provision straight from that image and skip the seed install,
+and because the cached image predates the hooks too, they apply
+exactly once in both the cache-miss and the cache-hit run (a
+`ubuntu-desktop` seed is a
+30+ minute apt install; the cache turns the repeat into a
+copy-on-write clone). Details:
+
+- **The cache key** is `(base image fingerprint, flavour, instance
+  type)`, encoded in the image's alias:
+  `uv-seed-<container|vm>-<flavor>-<fingerprint>`. The base image's
+  **fingerprint** — what LXD actually resolved the manifest image alias
+  to, recorded per run in `state.json` — is the invalidation key: a
+  base-image update (a newer daily image, a point release) resolves
+  to a new fingerprint, so the alias misses and the seed installs
+  again. Container and VM images are cached separately.
+- **The lookup happens in `provision`**: LXD resolves a remote image
+  alias only as part of a create, so the instance is created from the
+  base image first, its fingerprint read, and — on a cache hit — the
+  never-started instance is immediately replaced by one created from
+  the cached image (same name, same type and devices). The flavour
+  phase then only records the flavour state; `state.json`'s
+  `flavour_cache` records the hit or miss.
+- **Publishing** stops the instance first (LXD refuses to publish a
+  running instance, and a consistent image needs a quiescent rootfs)
+  and restarts it afterwards — VMs included, with the usual agent
+  wait. A publish failure is non-fatal: the run proceeds, the cache
+  is simply not populated for that pair.
+- **Where the images live.** The tool project shares the global image
+  store (`features.images=false`, the same reason remote images cache
+  across projects), so the seeded images — published through the
+  tool project's client — land in that shared store and **survive a
+  tool-project teardown**. They are the tool's by alias prefix
+  (`uv-seed-…`): plain `clean` — run-scoped, `--all`, `--force` —
+  always keeps them, and `clean --cache` is the explicit opt-in that
+  deletes them. Deleting an image deletes its aliases with it.
 
 ## The snapshot-capability probe
 

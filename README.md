@@ -9,7 +9,7 @@ You describe the verification in a small YAML manifest: the image to start
 from, the upgrader to run (the published `do-release-upgrade`, one from
 `-proposed`, or a local `ubuntu-release-upgrader` checkout), the apt sources,
 packages and flavour to precondition, and what the resulting system must look
-like. The tool provisions a throwaway instance, walks a fixed 15-phase
+like. The tool provisions a throwaway instance, walks a fixed 16-phase
 pipeline around the upgrade, streams a live checklist, and finishes with a
 verdict, a JSON result, and pre/post snapshots you can restore and diff.
 
@@ -21,10 +21,12 @@ verdict, a JSON result, and pre/post snapshots you can restore and diff.
   without touching LXD.
 - **Three upgrade subjects** — `published`, `proposed` and `local` (a checkout
   tarred and pushed into the instance as `/subject`).
-- **A fixed, observable pipeline** — preconditions, baseline, reboot
-  emulation, snapshots, the upgrade itself, a health probe and the checks,
-  with per-phase timeouts and upgrade retries from the pre-upgrade snapshot.
-  Every transition is persisted, so any process can follow a run live.
+- **A fixed, observable pipeline** — the flavour seed (installed unattended,
+  cached as a local image per `(base image, flavour)` pair), preconditions,
+  baseline, reboot emulation, snapshots, the upgrade itself, a health probe
+  and the checks, with per-phase timeouts and upgrade retries from the
+  pre-upgrade snapshot. Every transition is persisted, so any process can
+  follow a run live.
 - **Real verification** — eight fixed checks (release changed, sources
   rewritten, dpkg clean, reboots, health, upgrade log, assertions, flavour
   seed) plus declarative package/service/command assertions, each reported
@@ -104,10 +106,10 @@ snapshots it, runs `do-release-upgrade` (non-interactive), snapshots the
 result, and checks it — streaming a checklist like:
 
 ```
-[✓]  1/15  provision container (image: ubuntu:24.04)  done 9.8s
-[✓]  3/15  preconditions (flavour seed, sources, packages)  done 4.2s
-[✓]  9/15  upgrade (attempts: 1)  done 3m12s
-[✓] 14/15  checks + assertions  done 4.1s
+[✓]  1/16  provision container (image: ubuntu:24.04)  done 9.8s
+[✓]  4/16  preconditions (sources, packages)  done 4.2s
+[✓] 10/16  upgrade (attempts: 1)  done 3m12s
+[✓] 15/16  checks + assertions  done 4.1s
 
 == upgrade-verify summary — run noble-lts-2026-12-11T09-42-11 ==
 verdict: pass
@@ -135,7 +137,8 @@ that is: `upgrade-verify run --pool <name>` (or persist it — see
 | `upgrade-verify compare [--json] [RUN]` | Diff a run's collected pre/post states. |
 | `upgrade-verify report [--output FILE] [RUN]` | Render a finished run as a self-contained Markdown report (verdict, setup, checks, assertions, reproduce command) — stdout or a file. |
 | `upgrade-verify clean [RUN]` | Remove a run's instance (and the project once empty). |
-| `upgrade-verify clean --all` / `--force` / `--dry-run` | Whole-project teardown / raw force-delete / list only. |
+| `upgrade-verify clean --all` / `--force` / `--dry-run` | Whole-project teardown / raw force-delete / list only — the cached seeded images always stay. |
+| `upgrade-verify clean --cache` | Also remove the tool's cached seeded images (combine with `RUN`/`--all`/`--force`). |
 
 All verbs accept the global flags `--dir DIR` (testing directory, default:
 current directory), `--manifest PATH` (default: `DIR/upgrade-test.yaml`) and

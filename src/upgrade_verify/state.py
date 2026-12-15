@@ -27,7 +27,11 @@ One run of the pipeline owns one directory (proposal §5):
 normalized argv — the report's Reproduce section renders it), manifest
 path/hash, start/finish times, the current phase, every phase's
 ``{id, status, started_at, finished_at, duration, error}`` and the
-verdict. Every mutation goes through :func:`write_state`, which writes a
+verdict. Phases add their own records through the same file: the
+flavour seed and its cache outcome (spec F: ``base_image_fingerprint``
+from provision, ``flavour_cache`` hit/miss + publish), the sources
+record, the snapshots, the upgrade record and the subject identity.
+Every mutation goes through :func:`write_state`, which writes a
 temporary file and renames it into place, so a concurrent reader
 (:verb:`status --watch` from another process) never sees a torn file.
 

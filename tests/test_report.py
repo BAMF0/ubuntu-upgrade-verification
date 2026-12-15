@@ -575,6 +575,78 @@ class TestFormatReport:
         assert ("- hooks: after_provision → `echo provisioned`; "
                 "after_upgrade → `echo upgraded`") in text
 
+    def test_setup_flavour_bullet_carries_the_cache_provenance(
+        self, run_dir, tmp_path
+    ):
+        """Spec F req 8: the Setup section's flavour bullet reports the
+        RECORDED outcome — served from the seeded-image cache, installed
+        (and published back), installed without publishing, or not
+        installed at all (a run that failed, was stopped mid-install or
+        ended before the flavour phase; the flavour phase records its
+        flavour state only once the seed is in place)."""
+        (run_dir / "manifest.yaml").write_text(
+            RICH_MANIFEST_YAML, encoding="utf-8")
+
+        def flavour_line(state):
+            text = self.render(tmp_path, run_dir, state)
+            return next(part for part in text.splitlines()
+                        if part.startswith("- flavour:"))
+
+        # cache hit: the flavour phase skipped the install
+        state = self.reportable_state(tmp_path, run_dir)
+        state["flavour_cache"] = {
+            "hit": True, "alias": "uv-seed-container-ubuntu-desktop-" + "a" * 64,
+            "fingerprint": "a" * 64, "published": False,
+        }
+        assert flavour_line(state) == (
+            "- flavour: `ubuntu-desktop` — seed served from the "
+            "seeded-image cache (install skipped)"
+        )
+
+        # cache miss that installed and published: the caching unit ran
+        # in full — the flavour state is the recorded-outcome key
+        state = self.reportable_state(tmp_path, run_dir)
+        state["flavor"] = "ubuntu-desktop"
+        state["flavor_seed"] = "ubuntu-desktop"
+        state["flavour_cache"] = {
+            "hit": False, "alias": "uv-seed-container-ubuntu-desktop-" + "a" * 64,
+            "fingerprint": "a" * 64, "published": True,
+        }
+        assert flavour_line(state) == (
+            "- flavour: `ubuntu-desktop` — seed installed; seeded image "
+            "published to the cache"
+        )
+
+        # cache miss that installed but published nothing (a failed,
+        # best-effort publish)
+        state = self.reportable_state(tmp_path, run_dir)
+        state["flavor"] = "ubuntu-desktop"
+        state["flavor_seed"] = "ubuntu-desktop"
+        state["flavour_cache"] = {
+            "hit": False, "alias": "uv-seed-container-ubuntu-desktop-" + "a" * 64,
+            "fingerprint": None, "published": False,
+        }
+        assert flavour_line(state) == \
+            "- flavour: `ubuntu-desktop` — seed installed"
+
+        # a run that ended before the seed was in place (failed or
+        # stopped during the flavour install, or earlier): NOT
+        # "installed"
+        state = self.reportable_state(tmp_path, run_dir)
+        state["flavour_cache"] = {
+            "hit": False, "alias": "uv-seed-container-ubuntu-desktop-" + "a" * 64,
+            "fingerprint": None, "published": False,
+        }
+        assert flavour_line(state) == (
+            "- flavour: `ubuntu-desktop` — seed not installed (the run "
+            "ended before the flavour phase finished)"
+        )
+
+        # no cache record at all (the run ended before provision's
+        # lookup): the plain bullet
+        state = self.reportable_state(tmp_path, run_dir)
+        assert flavour_line(state) == "- flavour: `ubuntu-desktop`"
+
     def test_default_only_manifest_omits_the_setup_section(
         self, run_dir, tmp_path
     ):

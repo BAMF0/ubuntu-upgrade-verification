@@ -29,7 +29,10 @@ codename), the ``upgrader`` command record, the ``upgrades`` attempt
 count, the ``subject`` identity (spec C: the local checkout's git
 repo/commit/branch/dirty + payload digest, or the installed upgrader's
 version + channel — ``null`` for runs that never reached the upgrade
-phase), the individually reported ``checks`` and ``assertions`` (the
+phase), the ``flavour_cache`` record (spec F: whether the flavour seed
+was served from the seeded-image cache or installed — and published
+back; ``null`` when no flavour is configured), the individually
+reported ``checks`` and ``assertions`` (the
 two checkpoints' entries in evaluation order, ids prefixed
 ``pre_upgrade.``/``post_upgrade.`` — spec E), the
 ``verdict``, ``errors``, the ``snapshots`` and the ``artifacts`` paths.
@@ -145,6 +148,10 @@ def build_result(state: dict[str, Any], run_dir: str | Path | None = None) -> di
         # (an early phase failure) — kept verbatim so result.json is
         # self-contained for the report renderer.
         "subject": state.get("subject"),
+        # Spec F: whether the flavour seed was served from the
+        # seeded-image cache, installed (and published back), or never
+        # reached — None when the manifest sets no flavour.
+        "flavour_cache": state.get("flavour_cache"),
         "checks": state.get("checks") or [],
         # Spec E: the assertion entries of both checkpoints, in
         # evaluation order (pre-upgrade first) — the ids carry their
@@ -368,12 +375,41 @@ def _setup_bullets(
     recorded in the run state (read back from the instance), not the
     manifest's request; the request only stands in when the run ended
     before preconditions could read the set back.
+
+    The flavour bullet carries its cache provenance (spec F req 8):
+    served from the seeded-image cache, or installed — and whether the
+    run published a seeded image back. The wording keys on the
+    RECORDED outcome, not on the cache record alone: the flavour phase
+    records its `flavor`/`flavor_seed` state only once the seed is
+    actually in place (a cache hit, or a completed install), so a run
+    that failed, was stopped mid-install or ended before the flavour
+    phase reports the seed as not installed — the Failures section
+    names the phase error where there is one.
     """
     bullets: list[str] = []
 
     flavor = manifest_doc.get("flavor")
     if isinstance(flavor, str) and flavor:
-        bullets.append(f"- flavour: `{flavor}`")
+        cache = run_state.get("flavour_cache") or {}
+        if cache.get("hit"):
+            bullets.append(
+                f"- flavour: `{flavor}` — seed served from the "
+                "seeded-image cache (install skipped)")
+        elif run_state.get("flavor"):
+            # the flavour phase records this only after the seed is in
+            # place — anything else means the install never finished
+            if cache.get("published"):
+                bullets.append(
+                    f"- flavour: `{flavor}` — seed installed; seeded "
+                    "image published to the cache")
+            else:
+                bullets.append(f"- flavour: `{flavor}` — seed installed")
+        elif cache:
+            bullets.append(
+                f"- flavour: `{flavor}` — seed not installed (the run "
+                "ended before the flavour phase finished)")
+        else:
+            bullets.append(f"- flavour: `{flavor}`")
 
     packages = manifest_doc.get("packages")
     if isinstance(packages, dict):

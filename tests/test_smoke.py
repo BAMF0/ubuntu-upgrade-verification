@@ -25,7 +25,7 @@ script ``tests/real_upgrade_smoke.py`` (not collected by pytest).
   probe, whole-project ``clean --all``.
 * ``test_run_provisions_and_status_watches`` (increment 4): a real
   ``run`` provisions an ubuntu:24.04 container, streams the checklist,
-  and — with increment 7 in place — completes all fifteen phases with
+  and — with increment 7 in place — completes all sixteen phases with
   verdict ``pass``; separate ``status`` / ``status --watch``
   invocations render the run from its state.json/events.jsonl — the
   watch runs concurrently with the run process.
@@ -58,6 +58,13 @@ script ``tests/real_upgrade_smoke.py`` (not collected by pytest).
   ``clean`` default removes the run's container and the now-empty
   project — idempotently on a second call, and with a clear error from
   ``restore`` once the container is gone.
+* ``test_flavour_seed_caches_and_clean_cache_removes`` (spec F): the
+  flavour phase installs a tiny seed unattended (debconf preseed +
+  dpkg conf options, captured to ``logs/flavour.log``) and publishes
+  the seeded container as a local image keyed by (base fingerprint,
+  flavour); a second run provisions from that image and skips the
+  install; plain ``clean`` keeps the image, ``clean --cache`` removes
+  it.
 """
 
 from __future__ import annotations
@@ -389,7 +396,7 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
     ``run`` (subprocess) provisions a real ubuntu:24.04 container in a
     unique temp project on the zfs pool, streams the live checklist
     through the stub-upgrade upgrade phase, and — increment 7 in place
-    — completes all fifteen phases with verdict ``pass``. While it is
+    — completes all sixteen phases with verdict ``pass``. While it is
     still running, a SECOND process runs ``status --watch`` and
     follows it live; afterwards a separate ``status`` renders the
     recorded state plus the summary. The container is removed with the
@@ -434,15 +441,15 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         assert "running" in watch_out
         assert "verdict: pass" in watch_out
 
-        # -- the run finished: all fifteen phases done, verdict pass --
+        # -- the run finished: all sixteen phases done, verdict pass --
         run_rc = run_proc.wait(timeout=1500)
         run_out, run_err = run_proc.communicate()
         assert run_rc == cli.EXIT_PASS, run_err
-        assert "[✓]  1/15  provision container (image: ubuntu:24.04)" \
+        assert "[✓]  1/16  provision container (image: ubuntu:24.04)" \
             in run_out
-        assert "[✓] 13/15  health probe" in run_out
-        assert "[✓] 14/15  checks + assertions" in run_out
-        assert "[✓] 15/15  verdict (result.json + summary)" in run_out
+        assert "[✓] 14/16  health probe" in run_out
+        assert "[✓] 15/16  checks + assertions" in run_out
+        assert "[✓] 16/16  verdict (result.json + summary)" in run_out
         assert "        - upgrade process exited with code 0" in run_out
         # the human-readable summary
         assert "== upgrade-verify summary — run noble-lts-" in run_out
@@ -465,7 +472,7 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         assert state["health_probe"]["status"] == "pass"
         statuses = {p["id"]: p["status"] for p in state["phases"]}
         assert set(statuses.values()) == {"done"}
-        assert len(statuses) == 15
+        assert len(statuses) == 16
         # the checks phase recorded all eight checks, all passing
         assert len(state["checks"]) == 8
         assert all(c["status"] == "pass" for c in state["checks"])
@@ -505,7 +512,7 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         assert events[-1]["verdict"] == "pass"
         phase_events = [e for e in events if e["type"] == "phase"]
         assert [e["status"] for e in phase_events] == \
-            ["running", "done"] * 15
+            ["running", "done"] * 16
 
         # -- the container really exists and runs in the temp project ---
         instances = lxd.project_instances(tool_client)
@@ -525,7 +532,7 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         )
         assert status.returncode == 0, status.stderr
         assert "noble-lts-" in status.stdout
-        assert "[✓]  1/15  provision container (image: ubuntu:24.04)" \
+        assert "[✓]  1/16  provision container (image: ubuntu:24.04)" \
             in status.stdout
         assert "verdict: pass" in status.stdout
         assert "== upgrade-verify summary — run noble-lts-" in status.stdout
@@ -587,26 +594,27 @@ def test_run_preconditions_baseline_and_reboot(tmp_path, monkeypatch):
             capture_output=True, text=True, timeout=1500,
         )
         assert run.returncode == cli.EXIT_PASS, run.stderr
-        # all fifteen phases completed on the live checklist
-        assert "[✓]  1/15  provision container (image: ubuntu:24.04)" \
+        # all sixteen phases completed on the live checklist
+        assert "[✓]  1/16  provision container (image: ubuntu:24.04)" \
             in run.stdout
-        assert "[✓]  2/15  after_provision hooks (1 command)" in run.stdout
-        assert "[✓]  3/15  preconditions (flavour seed, sources, " \
-            "packages)" in run.stdout
-        assert "[✓]  4/15  baseline (apt update && apt full-upgrade)" \
+        assert "[✓]  2/16  flavour seed (none)" in run.stdout
+        assert "[✓]  3/16  after_provision hooks (1 command)" in run.stdout
+        assert "[✓]  4/16  preconditions (sources, packages)" \
             in run.stdout
-        assert "[✓]  5/15  reboot emulation (container stop/start)" \
+        assert "[✓]  5/16  baseline (apt update && apt full-upgrade)" \
             in run.stdout
-        assert "[✓]  6/15  after_baseline hooks (1 command)" in run.stdout
-        assert "[✓]  7/15  snapshot pre-upgrade" in run.stdout
-        assert "[✓]  9/15  upgrade (attempts: 1)" in run.stdout
-        assert "[✓]  10/15  snapshot post-upgrade" in run.stdout
-        assert "[✓] 11/15  after_upgrade hooks (1 command)" in run.stdout
-        assert "[✓] 12/15  reboot emulation (container stop/start)" \
+        assert "[✓]  6/16  reboot emulation (container stop/start)" \
             in run.stdout
-        assert "[✓] 13/15  health probe" in run.stdout
-        assert "[✓] 14/15  checks + assertions" in run.stdout
-        assert "[✓] 15/15  verdict (result.json + summary)" in run.stdout
+        assert "[✓]  7/16  after_baseline hooks (1 command)" in run.stdout
+        assert "[✓]  8/16  snapshot pre-upgrade" in run.stdout
+        assert "[✓] 10/16  upgrade (attempts: 1)" in run.stdout
+        assert "[✓] 11/16  snapshot post-upgrade" in run.stdout
+        assert "[✓] 12/16  after_upgrade hooks (1 command)" in run.stdout
+        assert "[✓] 13/16  reboot emulation (container stop/start)" \
+            in run.stdout
+        assert "[✓] 14/16  health probe" in run.stdout
+        assert "[✓] 15/16  checks + assertions" in run.stdout
+        assert "[✓] 16/16  verdict (result.json + summary)" in run.stdout
         assert "base codename: noble" in run.stdout
         assert "verdict: pass" in run.stdout
 
@@ -632,7 +640,7 @@ def test_run_preconditions_baseline_and_reboot(tmp_path, monkeypatch):
         ]
         statuses = {p["id"]: p["status"] for p in state["phases"]}
         assert set(statuses.values()) == {"done"}
-        assert len(statuses) == 15
+        assert len(statuses) == 16
         # the health probe recorded its result; the checks all passed
         assert state["health_probe"]["status"] == "pass"
         assert {c["status"] for c in state["checks"]} == {"pass"}
@@ -859,7 +867,7 @@ def test_run_upgrade_timeout_retry_and_snapshots(tmp_path, monkeypatch):
         assert state["snapshots"]["post"]["name"] == "post-upgrade"
         statuses = {p["id"]: p["status"] for p in state["phases"]}
         assert set(statuses.values()) == {"done"}
-        assert len(statuses) == 15
+        assert len(statuses) == 16
         # the retry succeeded and the checks ran against attempt 2's
         # result: everything enabled passed
         assert {c["status"] for c in state["checks"]} == {"pass"}
@@ -992,8 +1000,8 @@ def test_run_failing_variant_and_compare(tmp_path, monkeypatch):
                 "installed after the upgrade") in run.stdout
         assert "[✗] assertions_pass — 1 of 2 declarative assertion(s) " \
             "failed" in run.stdout
-        assert "[✓] 14/15  checks + assertions" in run.stdout
-        assert "[✓] 15/15  verdict (result.json + summary)" in run.stdout
+        assert "[✓] 15/16  checks + assertions" in run.stdout
+        assert "[✓] 16/16  verdict (result.json + summary)" in run.stdout
 
         run_dir = sorted(p for p in (testing_dir / "runs").iterdir())[0]
         state = json.loads((run_dir / "state.json").read_text())
@@ -1198,3 +1206,148 @@ def test_restore_and_clean(tmp_path, monkeypatch):
 
     after = sorted(p.name for p in host_client.projects.all())
     assert after == before, "host must be left exactly as found"
+
+
+@pytest.mark.smoke
+def test_flavour_seed_caches_and_clean_cache_removes(tmp_path, monkeypatch):
+    """Spec F end-to-end against real LXD: the flavour phase's seeded
+    image cache.
+
+    A tiny custom flavour (``flavor: sl`` — the unknown-id override
+    path installs the ``sl`` seed verbatim) plus a preconditions
+    package that cannot exist, so each run is FAST: the run installs
+    the seed, publishes the seeded container as a local image, then
+    fails at preconditions (exit 1 — a finished fail run, artifacts
+    kept). The second run then:
+
+    * looks the cache up in provision (keyed by the base image's
+      fingerprint) and creates its container FROM the cached seeded
+      image — proven by the container's ``volatile.base_image``
+      matching the published image's fingerprint;
+    * skips the seed install in the flavour phase (no ``flavour.log``
+      at all) while still recording the flavour state the checks need.
+
+    Afterwards ``clean`` (run-scoped) removes the run's container but
+    PRESERVES the cached image — it lives in the shared image store,
+    not the project — and ``clean --cache`` removes it explicitly.
+    """
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv(config.POOL_ENV_VAR, POOL)
+    project = _smoke_project()
+
+    testing_dir = tmp_path / "testing"
+    testing_dir.mkdir()
+    manifest_lines = [
+        f"lxd:\n  project: {project}\n",
+        'image: "ubuntu:24.04"\n',
+        "upgrade:\n  kind: lts\n  upgrader: published\n",
+        "flavor: sl\n",
+        # a package that cannot exist: the run fails at preconditions,
+        # AFTER the flavour phase installed the seed and published it
+        "packages:\n  install: [uv-nonexistent-flavour-cache-smoke]\n",
+    ]
+    (testing_dir / "upgrade-test.yaml").write_text(
+        "".join(manifest_lines), encoding="utf-8")
+
+    host_client = lxd.connect()
+    before_projects = sorted(p.name for p in host_client.projects.all())
+    tool_client = lxd.connect(project=project)
+
+    def seeded_images():
+        return lxd.seed_cache_images(host_client)
+
+    try:
+        # -- run 1: cache miss → install + publish ----------------------
+        run1 = subprocess.run(
+            _cli_argv("run", "--dir", str(testing_dir)),
+            capture_output=True, text=True, timeout=1500,
+        )
+        assert run1.returncode == cli.EXIT_FAIL, run1.stderr
+        assert "flavour cache: no seeded image for" in run1.stdout
+        assert "flavour: cache image published as" in run1.stdout
+        runs = sorted(p for p in (testing_dir / "runs").iterdir())
+        assert len(runs) == 1
+        run1_dir = runs[0]
+        assert run1_dir.name.startswith("noble-lts-sl-")
+        state1 = json.loads((run1_dir / "state.json").read_text())
+        base_fp = state1["base_image_fingerprint"]
+        assert state1["flavour_cache"]["hit"] is False
+        assert state1["flavour_cache"]["alias"] == \
+            lxd.seed_cache_alias("sl", base_fp)
+        assert state1["flavour_cache"]["published"] is True
+        assert state1["flavor"] == "sl"
+        assert state1["flavor_seed"] == "sl"
+        # the flavour phase captured its commands (preseed + apt)
+        flavour_log = (run1_dir / "logs" / "flavour.log").read_text()
+        assert "debconf-set-selections" in flavour_log
+        assert "--force-confdef" in flavour_log
+        assert "--force-confold" in flavour_log
+        assert "install sl" in flavour_log
+        # the run failed at preconditions (the nonexistent package)
+        assert state1["verdict"] == "fail"
+        failed = {p["id"]: p for p in state1["phases"]
+                  if p["status"] == "failed"}
+        assert list(failed) == ["preconditions"]
+        # the seeded image exists in the (shared) image store
+        images = seeded_images()
+        assert len(images) == 1
+        seeded_fp = images[0].fingerprint
+        assert images[0].aliases[0]["name"] == \
+            lxd.seed_cache_alias("sl", base_fp)
+        assert images[0].type == "container"
+
+        # -- run 2: cache hit → the container comes from the image -----
+        run2 = subprocess.run(
+            _cli_argv("run", "--dir", str(testing_dir)),
+            capture_output=True, text=True, timeout=1500,
+        )
+        assert run2.returncode == cli.EXIT_FAIL, run2.stderr
+        assert "flavour cache: seeded image found" in run2.stdout
+        assert "flavour cache: container 'uv-" in run2.stdout
+        runs = sorted(p for p in (testing_dir / "runs").iterdir())
+        assert len(runs) == 2
+        run2_dir = runs[-1]
+        assert run2_dir.name.startswith("noble-lts-sl-")
+        state2 = json.loads((run2_dir / "state.json").read_text())
+        assert state2["base_image_fingerprint"] == base_fp
+        assert state2["flavour_cache"]["hit"] is True
+        assert state2["flavour_cache"]["fingerprint"] == seeded_fp
+        # the flavour state the checks need is recorded without the
+        # install ever running (no flavour.log at all)
+        assert state2["flavor"] == "sl"
+        assert state2["flavor_seed"] == "sl"
+        assert not (run2_dir / "logs" / "flavour.log").exists()
+        # PROOF the container was created from the cached image: its
+        # own volatile.base_image is the seeded image's fingerprint
+        instance = lxd.get_instance(tool_client, state2["instance"])
+        assert instance.config["volatile.base_image"] == seeded_fp
+
+        # -- plain clean (run-scoped) keeps the cached image -----------
+        clean = subprocess.run(
+            _cli_argv("clean", "--dir", str(testing_dir)),
+            capture_output=True, text=True, timeout=300,
+        )
+        assert clean.returncode == cli.EXIT_PASS, clean.stderr
+        # run 2's container went, run 1's container (and the project)
+        # remain, and the seeded image survived the teardown
+        assert lxd.seed_cache_images(host_client) == images
+        assert len(lxd.project_instances(tool_client)) == 1
+
+        # -- clean --cache removes it ----------------------------------
+        clean_cache = subprocess.run(
+            _cli_argv("clean", "--cache", "--dir", str(testing_dir)),
+            capture_output=True, text=True, timeout=300,
+        )
+        assert clean_cache.returncode == cli.EXIT_PASS, clean_cache.stderr
+        assert seeded_images() == []
+    finally:
+        # self-cleaning safety net for any failure above: the project
+        # force-deleted, the seeded image removed from the shared store
+        if lxd.project_exists(tool_client, project):
+            _force_delete_project_with_retries(tool_client, project)
+        for image in seeded_images():
+            lxd.delete_image(image)
+
+    after_projects = sorted(p.name for p in host_client.projects.all())
+    assert after_projects == before_projects, \
+        "host must be left exactly as found"

@@ -52,6 +52,7 @@ FLAGS = (
     "--output",                               # report
     "--wait",                                 # stop
     "--all", "--force",                       # clean; --force shared with init
+    "--cache",                                # clean (seeded-image cache)
 )
 
 #: The manifest's top-level fields (schema drift here is a doc bug).
@@ -180,6 +181,11 @@ def test_instances_reference_covers_vm_mode_and_lxd():
     assert manifest.DEFAULT_PROJECT in text  # the tool-managed project
     assert "probe" in text           # the snapshot-capability probe
     assert "container" in text
+    # the seeded-image cache (spec F)
+    assert "seeded-image cache" in text
+    assert "uv-seed-" in text        # the cache alias prefix
+    assert "fingerprint" in text     # the invalidation key
+    assert "--cache" in text         # the removal opt-in
 
 
 def test_troubleshooting_covers_common_failures():

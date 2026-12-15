@@ -40,6 +40,23 @@ empirically verified) are contained here:
   mandatory, otherwise failures (e.g. an invalid device) pass silently;
 * a raw ``?force=1`` project deletion returns an operation that must be
   waited on before the project is actually gone;
+* ``Instance.publish()`` refuses a RUNNING instance ("Instance is
+  running") — :func:`publish_instance_as_image` stops it first and
+  brings it back afterwards (a consistent image needs a quiescent
+  rootfs anyway). The publish POST's operation carries the new
+  image's ``fingerprint`` in its success metadata (pylxd's
+  ``publish(wait=True)`` relies on it). Publishing an UNMODIFIED
+  instance whose image is already in the store fails with
+  "The image already exists" — the flavour cache's publish is
+  best-effort for exactly that reason (the pipeline modifies the
+  instance first, so a normal install publishes a new fingerprint);
+* the tool project has ``features.images=false``, so published images
+  land in the GLOBAL (default-project) image store shared by every
+  project, and they survive a tool-project deletion — the
+  seeded-image cache aliases
+  (:func:`seed_cache_alias`) are what make them ours, and what
+  ``clean --cache`` removes. Deleting an image deletes its aliases
+  with it (probe-verified on this host's LXD 6.10.3);
 * ``instance.execute(stdout_handler=…)`` streams every websocket
   message to the handler and leaves pylxd's OWN buffer empty
   afterwards — and with its default ``decode=True`` it decodes EVERY
@@ -1044,6 +1061,15 @@ def run_command(
     character). The final stdout is decoded once from the accumulated
     raw bytes, exactly like the buffered path. stderr is never
     streamed; it stays buffered either way.
+
+    An exception raised BY the handler tears the exec session down:
+    the ws4py manager thread catches it and closes the websocket, LXD
+    then ends the command server-side (its output pipe has no reader
+    left, so the next write fails), and the run's main thread —
+    blocked waiting for the exec operation — unblocks with whatever
+    partial output was accumulated. The flavour phase's stop
+    checkpoint relies on exactly that to interrupt its unbounded seed
+    install.
     """
     if on_output is None:
         result = instance.execute(list(argv),
@@ -1095,3 +1121,142 @@ def pull_file(instance: Any, path: str) -> bytes | None:
         return instance.files.get(path)
     except pylxd_exceptions.NotFound:
         return None
+
+
+# ---------------------------------------------------------------------------
+# Local images: the seeded-image cache (spec F)
+# ---------------------------------------------------------------------------
+
+#: Alias prefix of every seeded-image cache entry (spec F). The cache
+#: holds instances that finished the flavour phase's seed install,
+#: published as local images so a later run with the same
+#: ``(base image, flavour)`` can provision straight from them and skip
+#: the install. The alias encodes the full cache key (see
+#: :func:`seed_cache_alias`), and it is what marks an image as ours:
+#: the tool project shares the global image store
+#: (``features.images=false``), so ``clean`` scopes its cache removal
+#: by this prefix.
+SEED_CACHE_ALIAS_PREFIX = "uv-seed"
+
+#: Description recorded on every cache alias — mirrors
+#: :data:`PROJECT_DESCRIPTION`: the removal escape hatch is named
+#: where the resource is described.
+SEED_CACHE_DESCRIPTION = (
+    "upgrade-verify seeded-image cache; 'upgrade-verify clean --cache' "
+    "removes it."
+)
+
+
+def seed_cache_alias(
+    flavor: str, base_fingerprint: str, *, vm: bool = False
+) -> str:
+    """The cache alias for one ``(base image, flavour, type)`` key.
+
+    ``<prefix>-<container|vm>-<flavor>-<base fingerprint>``: the
+    base image's FINGERPRINT is the invalidation key (spec F — a
+    base-image update resolves to a new fingerprint, so the alias
+    misses and the seed installs again), the instance type keeps
+    container and VM images apart (spec F: VM mode caches a seeded VM
+    image too), and the flavour id is validated path-safe at manifest
+    load. LXD accepts the combined length (~97 chars for a full
+    sha256 fingerprint; probe-verified on this host's LXD 6.10.3).
+    """
+    kind = "vm" if vm else "container"
+    return f"{SEED_CACHE_ALIAS_PREFIX}-{kind}-{flavor}-{base_fingerprint}"
+
+
+def instance_image_fingerprint(instance: Any) -> str | None:
+    """The fingerprint of the image the instance was created from, or
+    ``None`` when LXD did not record one.
+
+    LXD writes it into the instance config as ``volatile.base_image``
+    at create time — probe-verified present on instances created from
+    a local or remote image, stopped or running. For an instance
+    created from a CACHE image this is the cached image's
+    fingerprint, so callers wanting the BASE image's fingerprint must
+    read it before replacing the instance.
+    """
+    config = getattr(instance, "config", None) or {}
+    fingerprint = config.get("volatile.base_image")
+    return str(fingerprint) if fingerprint else None
+
+
+def get_image_by_alias(client: Any, alias: str) -> Any | None:
+    """The local image behind ``alias``; ``None`` when there is none.
+
+    pylxd's ``images.get_by_alias`` raises ``NotFound`` for a missing
+    alias — the cache MISS is a normal, expected outcome, not an
+    error. Any other API failure is wrapped in :class:`LxdError`.
+    """
+    try:
+        return client.images.get_by_alias(alias)
+    except pylxd_exceptions.NotFound:
+        return None
+    except pylxd_exceptions.LXDAPIException as exc:
+        raise LxdError(f"cannot look up image alias '{alias}': {exc}") from exc
+
+
+def seed_cache_images(client: Any) -> list[Any]:
+    """Every cached seeded image (the alias prefix is the mark).
+
+    Listed through the client's image store — which, with the tool
+    project's ``features.images=false``, is the global store: the
+    cache is visible regardless of which project scoped the client.
+    """
+    images: list[Any] = []
+    for image in client.images.all():
+        aliases = getattr(image, "aliases", None) or []
+        if any(str(alias.get("name", "")).startswith(
+                SEED_CACHE_ALIAS_PREFIX) for alias in aliases):
+            images.append(image)
+    return images
+
+
+def delete_image(image: Any) -> None:
+    """Delete a local image; its aliases go with it (probe-verified)."""
+    try:
+        image.delete(wait=True)
+    except pylxd_exceptions.LXDAPIException as exc:
+        raise LxdError(
+            f"cannot delete image '{image.fingerprint}': {exc}"
+        ) from exc
+
+
+def publish_instance_as_image(
+    instance: Any, alias: str, *, description: str = SEED_CACHE_DESCRIPTION
+) -> Any:
+    """Publish the instance as a local image carrying ``alias``.
+
+    LXD refuses to publish a running instance ("Instance is running"),
+    so a running instance is stopped first and started again after the
+    publish (``start_instance`` absorbs the VM agent wait); a stopped
+    instance is published as found. The published image gets
+    ``alias`` so the cache lookup can find it. Returns the new image.
+
+    Any API failure is wrapped in :class:`LxdError` — raised AFTER the
+    instance was brought back to its previous state, so the caller's
+    best-effort handling never leaves a stopped instance behind.
+    """
+    was_running = False
+    try:
+        was_running = instance_status(instance) in _ACTIVE_STATES
+    except pylxd_exceptions.LXDAPIException as exc:
+        raise LxdError(
+            f"cannot read the state of instance '{instance.name}' before "
+            f"publishing it as an image: {exc}"
+        ) from exc
+    if was_running:
+        stop_instance(instance)
+    try:
+        try:
+            image = instance.publish(wait=True, public=False)
+            image.add_alias(alias, description)
+        except pylxd_exceptions.LXDAPIException as exc:
+            raise LxdError(
+                f"cannot publish instance '{instance.name}' as an image "
+                f"with alias '{alias}': {exc}"
+            ) from exc
+    finally:
+        if was_running:
+            start_instance(instance)
+    return image

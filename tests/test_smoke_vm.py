@@ -181,7 +181,7 @@ def test_vm_stub_upgrade_timeout_retry_and_restore(tmp_path, monkeypatch):
         run_rc = run_proc.wait(timeout=1200)
         run_out, run_err = run_proc.communicate()
         assert run_rc == cli.EXIT_PASS, run_err
-        assert "[✓]  1/15  provision virtual machine (image: ubuntu:24.04)" \
+        assert "[✓]  1/16  provision virtual machine (image: ubuntu:24.04)" \
             in run_out
         assert "instance: virtual machine (root disk 20GiB, memory 4GiB)" \
             in run_out

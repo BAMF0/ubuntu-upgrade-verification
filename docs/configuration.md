@@ -184,6 +184,24 @@ deliberately conservative (it accepts every built-in id above): it is a
 directory-naming constraint, not a Debian package-name validator, so an
 override seed id outside this shape is rejected.
 
+The seed install is its own pipeline phase (phase 2, `flavour`,
+immediately after `provision` and before the `after_provision` hooks
+and `preconditions`) with **no timeout**: it runs unattended
+(`DEBIAN_FRONTEND=noninteractive`, a debconf preseed of the desktop
+seeds' classic askers and `--force-confdef`/`--force-confold` dpkg
+options, all captured to `logs/flavour.log`) and streams its apt
+progress like the baseline does; Ctrl-C interrupts it immediately,
+and `stop` lands on the next streamed output chunk (which kills the
+apt command in the container) or between the phase's steps. After
+a successful install the instance is published as a local **seeded
+image** keyed by `(base image fingerprint, flavour, instance type)`,
+captured before any hook touched the instance, so a later run with the
+same pair provisions from it, skips the install and applies its hooks
+exactly once — the run's state records the cache hit or miss under
+`flavour_cache`. See
+[instances.md](instances.md#the-seeded-image-cache) for where the
+images live, the invalidation key and `clean --cache`.
+
 ### `sources`
 
 Applied to the instance's deb822 file

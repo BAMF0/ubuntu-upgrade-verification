@@ -13,8 +13,9 @@ optional ``RUN`` argument (or its equivalent flag form ``--run
 RUN``), ``compare`` accepts ``--json`` plus an optional ``RUN``
 argument, ``report`` accepts ``--output`` plus an optional ``RUN``
 argument, ``stop`` accepts ``--wait`` plus an optional ``RUN``
-argument, and ``clean`` accepts ``--all``, ``--force``, ``--dry-run``
-plus an optional ``RUN`` argument. ``init`` — the pylxd-free
+argument, and ``clean`` accepts ``--all``, ``--force``, ``--cache``,
+``--dry-run`` plus an optional ``RUN`` argument. ``init`` — the
+pylxd-free
 scaffolding verb — takes
 ``--image``, ``--type``, ``--upgrader``, ``--kind``, ``--flavor``,
 ``--local-dir``, ``--annotated``, ``--yes`` and ``--force``.
@@ -56,8 +57,8 @@ the real ``run`` — bootstrap, provision, pipeline execution with
 run-state (``state.json``/``events.jsonl``) and the live checklist —
 and ``status``/``status --watch`` rendering a run's checklist from its
 state/events. Increment 5 filled the pipeline through the baseline reboot
-emulation: hooks (all three phases), preconditions (flavour seed, deb822
-sources, packages), baseline (apt update + unattended full-upgrade) and
+emulation: hooks (all three phases), preconditions (deb822 sources,
+packages), baseline (apt update + unattended full-upgrade) and
 reboot emulation. Increment 6 added the pre/post-upgrade snapshots and
 the upgrade phase (detached runner + poll loop, per-attempt log
 archiving, retries from the pre-upgrade snapshot, ``no_upgrade`` clean
@@ -93,6 +94,14 @@ archived manifest for reproduction): exit 0 whenever rendered
 (regardless of the verdict), exit 2 when the run/state/result cannot
 be read or the run is still in flight (the message points at
 ``status --watch``); ``report`` never touches LXD or a run artifact.
+Spec F then moved the flavour seed install into its own ``flavour``
+pipeline phase that streams its apt progress unattended (no timeout;
+Ctrl-C/``stop`` interrupts it) and caches the seeded instance as a
+local LXD image keyed by (base image fingerprint, flavour, type) —
+``run`` provisions from that image on a cache hit — with
+``clean --cache`` as the explicit opt-in for removing the cached
+images (plain ``clean`` always keeps them; they live in the shared
+image store, not in the tool project).
 """
 
 from __future__ import annotations
@@ -408,6 +417,14 @@ def build_parser() -> argparse.ArgumentParser:
             help="force-delete the LXD project even if it still "
                  "contains resources (instances and snapshots go with "
                  "it; maps to 'lxc project delete -f')",
+        )
+        clean_parser.add_argument(
+            "--cache",
+            action="store_true",
+            help="also remove the tool's cached seeded images (the "
+                 "local images the flavour phase publishes; plain "
+                 "clean always keeps them). Combines with a RUN, "
+                 "--all and --force",
         )
         clean_parser.add_argument(
             "--dry-run",
@@ -1410,8 +1427,48 @@ def _cmd_restore(args: argparse.Namespace) -> int:
 
 # ---------------------------------------------------------------------------
 # clean: run-scoped teardown (default), whole-project teardown (--all),
-# raw force deletion (--force), listing only (--dry-run)
+# raw force deletion (--force), seeded-cache removal (--cache),
+# listing only (--dry-run)
 # ---------------------------------------------------------------------------
+
+
+def _clean_seeded_images(args: argparse.Namespace, client: Any) -> int:
+    """Remove the tool's cached seeded images (``clean --cache``).
+
+    Spec F: plain ``clean`` (run-scoped, ``--all``, ``--force``) always
+    KEEPS the seeded-image cache — the images live in the LXD image
+    store the tool project shares (``features.images=false``), not in
+    the project itself, and the whole point of the cache is to survive
+    per-run and per-project teardown. ``--cache`` is the explicit
+    opt-in: every image whose alias carries the tool's
+    ``uv-seed-`` prefix is deleted (aliases go with the image). An
+    empty cache is reported and exits 0; ``--dry-run`` only lists.
+    """
+    from . import lxd
+
+    images = lxd.seed_cache_images(client)
+    label = ("cached seeded images that would be removed"
+             if args.dry_run else "cached seeded images to remove")
+    _narrate(args, f"{label} ({len(images)}):")
+    for image in images:
+        aliases = ", ".join(sorted(
+            str(alias.get("name", "")) for alias in image.aliases))
+        _narrate(args, f"  - image {image.fingerprint[:16]} "
+                       f"({aliases or 'no alias'})")
+    if not images:
+        _narrate(args, "  (none)")
+        return EXIT_PASS
+    if args.dry_run:
+        return EXIT_PASS
+    _narrate(args, "deleting cached seeded images…")
+    for image in images:
+        try:
+            lxd.delete_image(image)
+        except lxd.LxdError as exc:
+            print(f"upgrade-verify: {exc}", file=sys.stderr)
+            return EXIT_ERROR
+    _narrate(args, f"{len(images)} cached seeded image(s) removed")
+    return EXIT_PASS
 
 
 def _clean_run_scope(
@@ -1432,14 +1489,30 @@ def _clean_run_scope(
     from . import state as run_state
 
     if not run_state.list_runs(testing_dir):
-        print(
-            f"upgrade-verify: no runs found under "
-            f"{run_state.runs_dir(testing_dir)} — nothing to clean at "
-            "run scope; use 'upgrade-verify clean --all' to remove the "
-            "whole tool project",
-            file=sys.stderr,
-        )
-        return EXIT_ERROR
+        if not args.cache:
+            print(
+                f"upgrade-verify: no runs found under "
+                f"{run_state.runs_dir(testing_dir)} — nothing to clean at "
+                "run scope; use 'upgrade-verify clean --all' to remove the "
+                "whole tool project",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
+        # --cache (spec F) is orthogonal to the run scope: with no run
+        # directories there is nothing to clean at run scope, but the
+        # explicit request still runs — and succeeds. The seeded
+        # images live in the image store the tool project shares
+        # (features.images=false), so the project-less client sees
+        # them without a run's recorded project.
+        _narrate(args, f"no runs found under "
+                       f"{run_state.runs_dir(testing_dir)} — only the "
+                       "seeded-image cache is cleaned")
+        try:
+            client = lxd.connect()
+        except lxd.LxdError as exc:
+            print(f"upgrade-verify: {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        return _clean_seeded_images(args, client)
     try:
         run_dir = run_state.resolve_run(testing_dir, args.run)
         state = run_state.read_state(run_dir)
@@ -1466,6 +1539,10 @@ def _clean_run_scope(
         return EXIT_ERROR
     if not lxd.project_exists(client, project):
         _narrate(args, "project is absent — nothing to clean.")
+        if args.cache:
+            # the seeded images outlive the project (they live in the
+            # shared image store), so --cache still has work to do
+            return _clean_seeded_images(args, client)
         return EXIT_PASS
 
     target = None
@@ -1499,6 +1576,11 @@ def _clean_run_scope(
         ]
     else:
         remaining = lxd.project_instances(client)
+    cache_exit = EXIT_PASS
+    if args.cache:
+        # listed here (and removed below) even before the project
+        # teardown — the cache images survive it either way.
+        cache_exit = _clean_seeded_images(args, client)
     if not remaining:
         if args.dry_run:
             print(f"project '{project}' would be deleted "
@@ -1516,7 +1598,7 @@ def _clean_run_scope(
         names = ", ".join(entry.name for entry in remaining)
         _narrate(args, f"project '{project}' still contains "
                        f"{len(remaining)} instance(s): {names} — kept")
-    return EXIT_PASS
+    return cache_exit
 
 
 def _clean_project_scope(
@@ -1557,6 +1639,10 @@ def _clean_project_scope(
         _narrate(args, f"cleaning LXD project '{project}'{origin}")
         if not lxd.project_exists(client, project):
             _narrate(args, "project is absent — nothing to clean.")
+            if args.cache:
+                # the seeded images outlive the project (they live in
+                # the shared image store), so --cache still has work
+                return _clean_seeded_images(args, client)
             return EXIT_PASS
         # The pool line is informational; it belongs with the resources
         # that exist (increment 3 review follow-up).
@@ -1575,6 +1661,8 @@ def _clean_project_scope(
         if not instances:
             _narrate(args, "  (none)")
         if args.dry_run:
+            if args.cache:
+                _clean_seeded_images(args, client)
             print("dry run — nothing is removed.")
             if args.force:
                 print(f"project '{project}' would be force-deleted "
@@ -1594,6 +1682,8 @@ def _clean_project_scope(
             _narrate(args, f"deleting project '{project}'…")
             lxd.delete_project(client, project)
         _narrate(args, f"project '{project}' deleted.")
+        if args.cache:
+            return _clean_seeded_images(args, client)
         return EXIT_PASS
     except lxd.LxdError as exc:
         print(f"upgrade-verify: {exc}", file=sys.stderr)
@@ -1607,7 +1697,10 @@ def _cmd_clean(args: argparse.Namespace) -> int:
     ``--force`` is a *project-level* escape hatch (there is no force
     variant of a single-instance delete), and ``--all`` removes every
     run — neither can be combined with a ``RUN`` argument, which is
-    rejected rather than silently ignored.
+    rejected rather than silently ignored. ``--cache`` (spec F) is
+    orthogonal: it additionally removes the tool's cached seeded
+    images in every scope, and plain ``clean`` (run-scoped,
+    ``--all``, ``--force``) always keeps them.
     """
     if args.run and (args.all or args.force):
         flag = "--all" if args.all else "--force"

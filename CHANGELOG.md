@@ -87,6 +87,17 @@ with [SemVer](https://semver.org/spec/v2.0.0.html).
   inspection — a mis-provisioned container fails fast instead of
   wasting the upgrade. Lists inside `pre_upgrade` must be non-empty
   when present — omit the field to assert nothing.
+- **Added** — the flavour seed install is its own pipeline phase
+  (immediately after `provision`; the pipeline grows to 16 phases) with
+  no timeout: it runs unattended and streams its apt progress like the
+  baseline does; Ctrl-C and `stop` interrupt it mid-install. After a
+  successful install the instance is published as a local LXD image —
+  the seeded-image cache — keyed by `(base image fingerprint, flavour,
+  instance type)`, so a later run with the same pair provisions from
+  it and skips the install (a `ubuntu-desktop` seed is a 30+ minute
+  install; the cache turns the repeat into a copy-on-write clone). The
+  hit or miss is recorded under `flavour_cache`; `clean --cache` is
+  the explicit opt-in that removes the cached images.
 
 ## 1.0.0 — 2026-12-11
 

@@ -69,8 +69,9 @@ FINISHED_STATE = {
         phase("failed", id="hooks_after_provision",
               title="after_provision hooks (1 command)", duration=0.1,
               error="phase not implemented yet — arrives with a later increment"),
+        phase("skipped", id="flavour", title="flavour seed (none)"),
         phase("skipped", id="preconditions",
-              title="preconditions (flavour seed, sources, packages)"),
+              title="preconditions (sources, packages)"),
         phase("pending", id="baseline",
               title="baseline (apt update && apt full-upgrade)"),
     ],
@@ -91,13 +92,14 @@ class TestRender:
 
     def test_every_phase_status_is_rendered_with_marks_and_timings(self):
         text = checklist.render(FINISHED_STATE)
-        assert "[✓]  1/4  provision container (image: ubuntu:24.04)" in text
+        assert "[✓]  1/5  provision container (image: ubuntu:24.04)" in text
         assert "done 9.8s" in text
-        assert "[✗]  2/4  after_provision hooks (1 command)" in text
+        assert "[✗]  2/5  after_provision hooks (1 command)" in text
         assert "failed 0.1s" in text
-        assert "[·]  3/4  preconditions (flavour seed, sources, packages)" in text
+        assert "[·]  3/5  flavour seed (none)" in text
+        assert "[·]  4/5  preconditions (sources, packages)" in text
         assert "skipped" in text
-        assert "[ ]  4/4  baseline (apt update && apt full-upgrade)" in text
+        assert "[ ]  5/5  baseline (apt update && apt full-upgrade)" in text
         assert "verdict: aborted" in text
 
     def test_error_is_indented_under_its_phase(self):

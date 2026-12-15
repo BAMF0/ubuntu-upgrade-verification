@@ -1,6 +1,6 @@
 """The pipeline executor: fixed phase order, per-phase timeouts, run state.
 
-The 15-phase order and the per-phase timeouts are plan data
+The 16-phase order and the per-phase timeouts are plan data
 (:func:`upgrade_verify.manifest.phase_definitions`); this module runs
 them. Behaviour is attached per phase id in :data:`_BEHAVIOURS` — a
 phase without an entry is *not implemented* and stops the run cleanly
@@ -9,10 +9,10 @@ with verdict ``aborted`` (upgrade-verify is built incrementally):
 * increment 4: the executor + ``provision`` (REAL: it creates, starts
   and inspects a container via :mod:`upgrade_verify.lxd`);
 * increment 5: the hooks runner (all three hook phases — generic),
-  ``preconditions`` (flavour seed → deb822 sources → packages),
-  ``baseline`` (apt update + unattended full-upgrade) and reboot
-  emulation (stop/start; registered for both reboot phases since it is
-  one generic behaviour);
+  ``preconditions`` (deb822 sources → packages) and ``baseline``
+  (apt update + unattended full-upgrade) and reboot emulation
+  (stop/start; registered for both reboot phases since it is one
+  generic behaviour);
 * increment 6: the pre/post-upgrade snapshot phases and
   the upgrade phase — subject command builders
   (:mod:`upgrade_verify.upgrader`), the hardened detached runner + poll
@@ -32,10 +32,14 @@ with verdict ``aborted`` (upgrade-verify is built incrementally):
   ``stop-requested`` marker file the ``stop`` verb drops into the run
   dir (:mod:`upgrade_verify.state`) — is observed at the executor's
   phase-loop head, the upgrade poll-tick head, the upgrade
-  attempt-loop head (BEFORE any retry snapshot restore) and the
-  health-probe loop head; the run then ends cleanly with verdict
-  ``stopped`` (exit 1), archiving an interrupted attempt's logs
-  first. Ctrl-C in ``run`` reaches the same verdict through
+  attempt-loop head (BEFORE any retry snapshot restore), the
+  health-probe loop head and — since the flavour phase has no timeout
+  and no poll loop — inside that phase: between its steps, before the
+  cache publish and on every chunk its streaming exec produces
+  (raising there tears down the exec's websocket, which kills the
+  install's command in the container); the run then ends cleanly with
+  verdict ``stopped`` (exit 1), archiving an interrupted attempt's
+  logs first. Ctrl-C in ``run`` reaches the same verdict through
   :meth:`Pipeline.finalize_stopped`;
 * increment "progress": the two long dark windows report movement —
   the provision phase polls the create operation's image
@@ -67,7 +71,29 @@ with verdict ``aborted`` (upgrade-verify is built incrementally):
   once all were evaluated, ends the run with verdict ``fail`` when
   any failed (evaluate-all-then-abort: a mis-provisioned container
   fails fast before the upgrade while the container, the snapshots
-  and all artifacts stay available for inspection).
+  and all artifacts stay available for inspection);
+* spec F (flavour phase + seeded-image cache): the ``flavour`` phase
+  (immediately after ``provision``, BEFORE the provision hooks and
+  ``preconditions``) installs the flavour's seed metapackage
+  unattended — ``DEBIAN_FRONTEND=noninteractive``, a preseed of the
+  desktop seeds' classic debconf askers and
+  ``--force-confdef``/``--force-confold`` dpkg options — streaming the
+  apt output as throttled ``substep`` events
+  (the baseline progress emitter, re-targeted at the phase id). The
+  phase has NO timeout (progress plus manual interruption is the
+  liveness mechanism). It is the caching unit: after a successful
+  install it publishes the instance as a local image keyed by
+  ``(base image fingerprint, flavour, type)``
+  (:func:`upgrade_verify.lxd.seed_cache_alias`) — captured after the
+  seed install and before any hook or other phase touched the
+  instance, so a cache-hit run applies its hooks exactly once, like a
+  cache-miss run; ``provision``
+  performed the cache lookup when it read the base image's
+  fingerprint (LXD resolves the alias only as part of a create), so
+  a cache hit means the instance was already created FROM the cached
+  image and the phase only records the flavour state the checks
+  need. A publish failure is non-fatal (the run proceeds; the cache
+  is simply not populated).
 
 On every phase transition the executor appends an ``events.jsonl`` line
 and atomically rewrites ``state.json`` (see :mod:`upgrade_verify.state`),
@@ -89,6 +115,7 @@ from __future__ import annotations
 
 import base64
 import re
+import shlex
 import threading
 import time
 import uuid
@@ -342,10 +369,16 @@ class _BaselineProgress:
 
     The full output is still captured to ``logs/baseline.log``
     untouched — these events are additive narration, not the record.
+
+    ``phase`` (default ``"baseline"``) names the phase id the events
+    nest under — the flavour phase reuses the same emitter for its
+    install (spec F: "stream the install's apt output as throttled
+    substep events").
     """
 
-    def __init__(self, ctx: PhaseContext):
+    def __init__(self, ctx: PhaseContext, *, phase: str = "baseline"):
         self._ctx = ctx
+        self._phase = phase
         self._pending = ""
         self._last_event = time.monotonic()
 
@@ -371,12 +404,112 @@ class _BaselineProgress:
         ):
             return
         self._last_event = time.monotonic()
-        _emit_phase_substep(self._ctx, "baseline", text)
+        _emit_phase_substep(self._ctx, self._phase, text)
 
 
 # ---------------------------------------------------------------------------
 # Phase behaviour registry (later increments add entries here)
 # ---------------------------------------------------------------------------
+
+
+def _cache_lookup_and_maybe_replace(
+    ctx: PhaseContext, instance: Any, source: dict[str, Any],
+    devices: dict[str, Any] | None, base_fingerprint: str,
+) -> Any:
+    """The provision-side half of the seeded-image cache (spec F).
+
+    LXD resolves a remote image alias only as part of a create — there
+    is no alias→fingerprint query without materializing the image — so
+    the cache decision happens HERE, right after the instance was
+    created from the base image and its fingerprint read (a
+    copy-on-write clone of an already-local image; a fresh download
+    happens at most once per image). When a flavour is configured, the
+    cache alias derived from ``(fingerprint, flavour, type)`` is looked
+    up in the local image store:
+
+    * **miss** — the instance is kept; ``flavour_cache`` records
+      ``hit: False`` and the flavour phase installs the seed and
+      publishes the seeded image afterwards.
+    * **hit** — the just-created (still STOPPED, never started)
+      instance is deleted and created anew from the cached seeded
+      image, same name/type/devices; ``flavour_cache`` records
+      ``hit: True`` and the flavour phase skips the install. The
+      extra create is the price of the fingerprint key: a base-image
+      update must invalidate the cache, and only the create resolves
+      today's fingerprint. It is seconds (a local-image clone), saved
+      against the full seed install it replaces.
+
+    A missing ``volatile.base_image`` (no fingerprint recorded) or a
+    failed lookup degrades to a miss — the cache is an optimization,
+    never a precondition. The lookup's outcome is recorded in the run
+    state (``flavour_cache`` — the report and the flavour phase read
+    it).
+    """
+    from . import lxd
+
+    flavor = ctx.manifest.flavor
+    if not flavor or not base_fingerprint:
+        if flavor:
+            ctx.log(
+                "flavour cache: the base image recorded no fingerprint — "
+                "the seeded-image cache cannot be keyed; the flavour "
+                "phase will install without publishing a cache image",
+                level="warning")
+        return instance
+    vm = ctx.manifest.lxd.type == "vm"
+    alias = lxd.seed_cache_alias(flavor, base_fingerprint, vm=vm)
+    try:
+        image = lxd.get_image_by_alias(ctx.client, alias)
+    except lxd.LxdError as exc:
+        ctx.log(f"flavour cache: looking up '{alias}' failed — treating "
+                f"it as a miss (the flavour phase will install): {exc}",
+                level="warning")
+        image = None
+    cache: dict[str, Any] = {
+        "hit": image is not None,
+        "alias": alias,
+        "fingerprint": getattr(image, "fingerprint", None),
+        "published": False,
+    }
+    ctx.update_state(flavour_cache=cache)
+    if image is None:
+        ctx.log(f"flavour cache: no seeded image for '{alias}' — the "
+                "flavour phase will install and publish one")
+        return instance
+    name = ctx.state["instance"]
+    noun = "virtual machine" if vm else "container"
+    ctx.log(f"flavour cache: seeded image found ('{alias}') — replacing "
+            f"the just-created {noun} with one from the cache")
+    try:
+        lxd.delete_instance(instance)
+    except lxd.LxdError as exc:
+        raise PhaseError(
+            f"cannot replace {noun} '{name}' with the cached seeded "
+            f"image '{alias}': the fresh instance could not be deleted "
+            f"first: {exc}"
+        ) from exc
+    cached_source = {"type": "image", "fingerprint": image.fingerprint}
+    on_progress = _provision_progress_emitter(ctx)
+    should_abort = ctx.cancel_event.is_set
+    try:
+        if vm:
+            instance = lxd.create_instance(
+                ctx.client, name, cached_source, devices=devices,
+                instance_type="vm", on_progress=on_progress,
+                should_abort=should_abort)
+        else:
+            instance = lxd.create_instance(
+                ctx.client, name, cached_source, on_progress=on_progress,
+                should_abort=should_abort)
+    except lxd.LxdError as exc:
+        raise PhaseError(
+            f"cannot create {noun} '{name}' from the cached seeded image "
+            f"'{alias}' (is the cache image broken? 'upgrade-verify "
+            f"clean --cache' removes it): {exc}"
+        ) from exc
+    ctx.log(f"flavour cache: {noun} '{name}' created from the seeded "
+            f"image '{alias}' — the flavour phase will skip the install")
+    return instance
 
 
 def _phase_provision(ctx: PhaseContext) -> None:
@@ -404,6 +537,13 @@ def _phase_provision(ctx: PhaseContext) -> None:
     operation poll — see :mod:`upgrade_verify.lxd`); an
     already-cached image downloads nothing and emits nothing, and the
     normal log lines still narrate the phase.
+
+    The base image's fingerprint (LXD's ``volatile.base_image`` on the
+    created instance) is recorded in the run state, and
+    :func:`_cache_lookup_and_maybe_replace` performs the seeded-image
+    cache lookup for runs with a flavour (spec F) — on a hit the
+    instance comes from the cached seeded image and the flavour phase
+    is a no-op.
     """
     from . import lxd  # lazy: keep this module importable without pylxd
 
@@ -416,6 +556,12 @@ def _phase_provision(ctx: PhaseContext) -> None:
     }
     noun = "virtual machine" if ctx.manifest.lxd.type == "vm" \
         else "container"
+    vm = ctx.manifest.lxd.type == "vm"
+    devices = None
+    if vm:
+        # The root device must be given explicitly: the VM sizing (root
+        # disk size) is pinned on it, overriding the profile's root.
+        devices = {"root": {"type": "disk", "path": "/", "pool": ctx.pool}}
     ctx.update_state(
         instance=name,
         instance_type=manifest_module.lxd_instance_type(ctx.manifest))
@@ -429,10 +575,7 @@ def _phase_provision(ctx: PhaseContext) -> None:
     # stop lets the in-flight create finish and lands at the
     # executor's phase-loop head (per the stop increment's spec).
     should_abort = ctx.cancel_event.is_set
-    if ctx.manifest.lxd.type == "vm":
-        # The root device must be given explicitly: the VM sizing (root
-        # disk size) is pinned on it, overriding the profile's root.
-        devices = {"root": {"type": "disk", "path": "/", "pool": ctx.pool}}
+    if vm:
         instance = lxd.create_instance(
             ctx.client, name, source, devices=devices, instance_type="vm",
             on_progress=on_progress, should_abort=should_abort)
@@ -440,6 +583,14 @@ def _phase_provision(ctx: PhaseContext) -> None:
         instance = lxd.create_instance(ctx.client, name, source,
                                        on_progress=on_progress,
                                        should_abort=should_abort)
+    # The base image LXD actually resolved — the cache's invalidation
+    # key. Read (and recorded) BEFORE any cache replacement create
+    # replaces the instance's own volatile.base_image with the seeded
+    # image's fingerprint.
+    base_fingerprint = lxd.instance_image_fingerprint(instance)
+    ctx.update_state(base_image_fingerprint=base_fingerprint)
+    instance = _cache_lookup_and_maybe_replace(
+        ctx, instance, source, devices, base_fingerprint or "")
     ctx.log(f"{noun} '{name}' created — starting")
     lxd.start_instance(instance)  # VM-aware: waits for the LXD agent
     if ctx.manifest.lxd.type == "vm":
@@ -580,7 +731,7 @@ def _make_hook_phase(phase: str) -> Callable[[PhaseContext], None]:
 
 
 # ---------------------------------------------------------------------------
-# Preconditions: flavour seed → sources → packages
+# Preconditions: sources → packages
 # ---------------------------------------------------------------------------
 
 #: Built-in flavour → seed metapackage mapping (a small table, per the
@@ -619,24 +770,210 @@ def flavour_seed(flavor: str,
     return mapping.get(flavor, flavor)
 
 
-def _preconditions_flavour(ctx: PhaseContext, instance: Any) -> None:
-    """Install the flavour's seed metapackage (skipped when no flavour)."""
+# ---------------------------------------------------------------------------
+# Flavour phase (3): unattended seed install + seeded-image cache (spec F)
+# ---------------------------------------------------------------------------
+
+#: Debconf preseed for the desktop seeds' classic interactive askers
+#: (spec F req 3): ``console-setup`` and ``keyboard-configuration``
+#: are the packages that historically hung an ``ubuntu-desktop``
+#: install waiting for a keyboard/charmap answer. Piped into
+#: ``debconf-set-selections`` before the install, best-effort —
+#: ``DEBIAN_FRONTEND=noninteractive`` already guarantees no debconf
+#: question can block; the preseed additionally pins the answers
+#: instead of accepting the frontend's silent defaults.
+FLAVOUR_DEBCONF_PRESEED = (
+    "console-setup console-setup/charmap select UTF-8\n"
+    "console-setup console-setup/codesetcode string us\n"
+    "keyboard-configuration keyboard-configuration/layoutcode string us\n"
+    "keyboard-configuration keyboard-configuration/modelcode string pc105\n"
+    "keyboard-configuration keyboard-configuration/variantcode string \n"
+    "keyboard-configuration keyboard-configuration/optionscode string \n"
+)
+
+#: dpkg options that make the seed install unattended on the dpkg side
+#: (spec F req 3): ``--force-confdef`` keeps dpkg silent for conffiles
+#: the system never modified, and ``--force-confold`` answers the
+#: modified ones by keeping the current file — without them a conffile
+#: prompt would block the install (LXD exec provides a pty, so dpkg
+#: CAN ask).
+FLAVOUR_DPKG_OPTIONS = [
+    "-o", "Dpkg::Options::=--force-confdef",
+    "-o", "Dpkg::Options::=--force-confold",
+]
+
+
+def _preseed_flavour_debconf(ctx: PhaseContext, instance: Any) -> None:
+    """Best-effort debconf preseed (see :data:`FLAVOUR_DEBCONF_PRESEED`).
+
+    Captured to ``logs/flavour.log`` like every phase command, but a
+    failure only warns: the preseed pins answer *values*, while the
+    unattended guarantee comes from ``DEBIAN_FRONTEND=noninteractive``
+    and the dpkg options — a missing ``debconf-set-selections`` (an
+    extremely stripped-down image) must not fail the phase.
+    """
+    from . import lxd
+
+    script = (f"printf '%s' {shlex.quote(FLAVOUR_DEBCONF_PRESEED)} "
+              "| debconf-set-selections")
+    argv = ["sh", "-c", script]
+    result = lxd.run_command(instance, argv)
+    ctx.store.write_log("flavour.log", _format_command_log(argv, None, result),
+                        append=True)
+    if result.exit_code != 0:
+        ctx.log("flavour: WARNING — could not preseed the debconf defaults "
+                f"(best-effort; the install stays unattended): "
+                f"{result.stderr.strip() or result.stdout.strip()}",
+                level="warning")
+
+
+def _publish_seeded_image(ctx: PhaseContext, instance: Any) -> None:
+    """Publish the seeded instance as the run's cache image (spec F
+    req 5) — best-effort: a publish failure is non-fatal (the run
+    proceeds; the cache is simply not populated), and the instance is
+    restarted either way (LXD refuses to publish a running instance,
+    so the wrapper stopped it). Records the outcome in ``flavour_cache``.
+    """
+    from . import lxd
+
+    cache = dict(ctx.state.get("flavour_cache") or {})
+    alias = cache.get("alias")
+    if not alias:
+        # provision recorded no cache record (no base fingerprint) —
+        # nothing to key the image by.
+        return
+    ctx.log(f"flavour: publishing the seeded instance as cache image "
+            f"'{alias}'")
+    try:
+        image = lxd.publish_instance_as_image(instance, alias)
+    except Exception as exc:
+        cache.update(published=False)
+        ctx.update_state(flavour_cache=cache)
+        ctx.log(f"flavour: WARNING — publishing the cache image failed "
+                f"(non-fatal; the cache is simply not populated): {exc}",
+                level="warning")
+        return
+    cache.update(published=True, fingerprint=image.fingerprint)
+    ctx.update_state(flavour_cache=cache)
+    ctx.log(f"flavour: cache image published as '{alias}' "
+            f"(fingerprint {image.fingerprint[:12]}…)")
+
+
+def _phase_flavour(ctx: PhaseContext) -> None:
+    """Install the flavour's seed metapackage — unattended, streamed,
+    cached (spec F).
+
+    No flavour → a no-op with one log line (no cache work at all).
+    A flavour is served either from the seeded-image cache — provision
+    created the instance FROM the cached image on a lookup hit, so the
+    container already carries the seed and this phase only records the
+    ``flavor``/``flavor_seed`` state the checks need — or by installing
+    the seed metapackage:
+
+    * a best-effort debconf preseed, then ``apt-get update`` and
+      ``apt-get -y -o Dpkg::Options::=--force-confdef
+      -o Dpkg::Options::=--force-confold install <seed>`` with
+      ``DEBIAN_FRONTEND=noninteractive`` — the three layers that make
+      ``ubuntu-desktop`` and similar large flavours install without
+      any interactive input;
+    * both commands stream their apt output through the baseline
+      progress emitter re-targeted at the ``flavour`` phase id
+      (noteworthy apt lines as substep events, at most one heartbeat
+      line per ~30 s of silence), with the full capture in
+      ``logs/flavour.log`` byte-identical to a non-streamed run.
+
+    The phase has NO timeout (spec F decision): a large seed install
+    runs as long as it needs, progress lines prove liveness and
+    Ctrl-C/``stop`` interrupt it. The stop marker is observed on every
+    streamed output chunk (the only hook that runs *while* the
+    unbounded install executes — raising there tears down the exec's
+    websocket, which ends the command in the container instead of
+    waiting for it), between the phase's steps and before the cache
+    publish; an install that streams nothing at all is interrupted at
+    the next of those. After a successful install the instance is
+    published as the cache image for this ``(base image, flavour)``
+    pair (best-effort).
+    """
+    from . import lxd  # lazy: keep this module importable without pylxd
+
     flavor = ctx.manifest.flavor
     if not flavor:
+        ctx.log("no flavour configured — nothing to install")
         return
     seed = flavour_seed(flavor)
-    ctx.log(f"flavour '{flavor}': installing seed metapackage '{seed}'")
+    instance = _require_instance(ctx)
+    cache = ctx.state.get("flavour_cache") or {}
+    if cache.get("hit"):
+        ctx.log(f"flavour '{flavor}': served from the seeded-image cache "
+                f"('{cache.get('alias')}') — skipping the seed install")
+        ctx.update_state(flavor=flavor, flavor_seed=seed)
+        ctx.log(f"flavour seed '{seed}' present (from the cache image)")
+        return
+    ctx.log(f"flavour '{flavor}': installing seed metapackage '{seed}' "
+            "(unattended; no timeout — interrupt to stop)")
     env = {"DEBIAN_FRONTEND": "noninteractive"}
-    _run_logged(ctx, instance, ["apt-get", "update"], env=env,
-                log_name="flavour.log",
-                fail_message=f"flavour '{flavor}': apt-get update failed")
-    _run_logged(ctx, instance, ["apt-get", "-y", "install", seed], env=env,
-                log_name="flavour.log",
-                fail_message=f"flavour '{flavor}': installing the seed "
-                             f"metapackage '{seed}' failed")
+    _preseed_flavour_debconf(ctx, instance)
+    progress = _BaselineProgress(ctx, phase="flavour")
+
+    def on_output(chunk: str) -> None:
+        """The flavour phase's mid-install stop checkpoint (B1): the
+        streaming exec's output path is the only hook that runs while
+        the unbounded install executes, so the marker is checked on
+        every chunk. A ``stop`` raises the same :class:`RunStop` the
+        other checkpoints raise; the raise tears down the exec's
+        websocket (pylxd/ws4py terminate the connection when the
+        handler raises), which kills the install's command in the
+        container instead of letting the run block on it."""
+        if _stop_requested(ctx):
+            raise _raise_stopped(
+                ctx, f"stop requested — interrupting the flavour "
+                     f"install of '{seed}'")
+        progress.on_output(chunk)
+
+    def install_step(step_id: str, step_log: str, argv: list[str],
+                      fail_message: str) -> None:
+        """One apt step of the install, stop-checked on both sides.
+
+        The head check runs in the main thread, so a ``stop`` lands
+        even when the previous step streamed nothing. The ``PhaseError``
+        conversion covers the real-LXD abort path: when ``on_output``
+        stopped a streaming exec, the killed command exits non-zero —
+        with the marker set that failure is the stop, and the run ends
+        with verdict ``stopped`` instead of ``fail``."""
+        if _stop_requested(ctx):
+            raise _raise_stopped(
+                ctx, f"stop requested — the run ends before the "
+                     f"flavour phase's {step_id} step")
+        ctx.log(step_log)
+        try:
+            _run_logged(ctx, instance, argv, env=env,
+                        log_name="flavour.log", fail_message=fail_message,
+                        on_output=on_output)
+        except PhaseError:
+            if _stop_requested(ctx):
+                raise _raise_stopped(
+                    ctx, f"stop requested — the flavour install of "
+                         f"'{seed}' was interrupted") from None
+            raise
+        progress.flush()
+
+    install_step("apt-get update", "flavour: apt-get update",
+                 ["apt-get", "update"],
+                 f"flavour '{flavor}': apt-get update failed")
+    install_step(f"apt-get install {seed}",
+                 f"flavour: apt-get -y install {seed} (unattended)",
+                 ["apt-get", "-y", *FLAVOUR_DPKG_OPTIONS, "install", seed],
+                 f"flavour '{flavor}': installing the seed metapackage "
+                 f"'{seed}' failed")
     # recorded for the increment-7 'flavour seed preserved' check
     ctx.update_state(flavor=flavor, flavor_seed=seed)
     ctx.log(f"flavour seed '{seed}' installed")
+    if _stop_requested(ctx):
+        # a stop that landed while the install finished: the cache
+        # publish (an instance stop/publish/restart) must not begin
+        raise _raise_stopped(
+            ctx, "stop requested before publishing the seeded image")
+    _publish_seeded_image(ctx, instance)
 
 
 def _add_ppas(ctx: PhaseContext, instance: Any) -> None:
@@ -777,9 +1114,9 @@ def _preconditions_packages(ctx: PhaseContext, instance: Any) -> None:
 
 
 def _phase_preconditions(ctx: PhaseContext) -> None:
-    """Flavour seed → sources → packages (the spec's fixed order)."""
+    """Sources → packages (the spec's fixed order; the flavour seed
+    moved to its own phase — spec F)."""
     instance = _require_instance(ctx)
-    _preconditions_flavour(ctx, instance)
     _preconditions_sources(ctx, instance)
     _preconditions_packages(ctx, instance)
 
@@ -2099,6 +2436,7 @@ def _phase_verdict(ctx: PhaseContext) -> None:
 #: (verdict ``aborted``) until their increment registers them here.
 _BEHAVIOURS: dict[str, Callable[[PhaseContext], None]] = {
     "provision": _phase_provision,
+    "flavour": _phase_flavour,
     "hooks_after_provision": _make_hook_phase("after_provision"),
     "preconditions": _phase_preconditions,
     "baseline": _phase_baseline,

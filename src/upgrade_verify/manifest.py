@@ -1290,8 +1290,15 @@ def build_upgrader_command(manifest: Manifest) -> UpgraderCommand:
 #: Default per-phase timeouts for the phases NOT covered by the
 #: manifest's ``timeouts`` block (seconds; spec: "per-phase timeouts
 #: with sensible defaults"). Provision includes the image download.
-_PHASE_TIMEOUT_DEFAULTS = {
+#: The flavour phase deliberately has NO timeout (spec F decision):
+#: a large seed install (``ubuntu-desktop``) takes an unbounded time,
+#: so progress plus manual interruption (Ctrl-C/``stop``) is the
+#: liveness mechanism instead of a budget. ``None`` disables the
+#: executor's per-phase timeout (see
+#: :meth:`upgrade_verify.pipeline.Pipeline._run_with_timeout`).
+_PHASE_TIMEOUT_DEFAULTS: dict[str, int | None] = {
     "provision": 30 * 60,
+    "flavour": None,
     "preconditions": 10 * 60,
     "reboot": 5 * 60,
     "snapshot": 10 * 60,
@@ -1328,17 +1335,20 @@ class PhaseDef:
 
     id: str
     title: str
-    #: Per-phase timeout in seconds.
-    timeout: int
+    #: Per-phase timeout in seconds; ``None`` disables the executor's
+    #: timeout for this phase (the flavour phase — spec F: progress
+    #: plus manual interruption is its liveness mechanism).
+    timeout: int | None
 
 
 def phase_definitions(manifest: Manifest) -> list[PhaseDef]:
-    """The fixed 15-phase pipeline (proposal §5 + spec E), as plan data.
+    """The fixed 16-phase pipeline (proposal §5 + specs E/F), as plan
+    data.
 
     Titles are annotated with manifest values (image, hook counts,
-    attempts, pre-upgrade assertion entries); timeouts come from
-    ``manifest.timeouts`` where the block covers the phase, else from
-    :data:`_PHASE_TIMEOUT_DEFAULTS`.
+    flavour/seed, attempts, pre-upgrade assertion entries); timeouts
+    come from ``manifest.timeouts`` where the block covers the phase,
+    else from :data:`_PHASE_TIMEOUT_DEFAULTS`.
     """
 
     def count(commands: list[str]) -> str:
@@ -1355,15 +1365,29 @@ def phase_definitions(manifest: Manifest) -> list[PhaseDef]:
     # container wording is the historical default, byte-identical)
     provision_noun = ("virtual machine" if manifest.lxd.type == "vm"
                       else "container")
+    # the flavour title names the id whose seed metapackage the phase
+    # installs (the id → seed mapping lives in pipeline.py); none is
+    # the phase's no-op case (spec F: "no flavour → no phase work")
+    if manifest.flavor:
+        flavour_title = f"flavour seed ({manifest.flavor})"
+    else:
+        flavour_title = "flavour seed (none)"
     return [
         PhaseDef("provision",
                  f"provision {provision_noun} (image: {manifest.image})",
                  _PHASE_TIMEOUT_DEFAULTS["provision"]),
+        # flavour BEFORE the provision hooks: the seeded image the
+        # phase publishes after the seed install must capture the
+        # instance before any hook touches it, so the hooks apply
+        # exactly once in both the cache-miss and the cache-hit run.
+        PhaseDef("flavour",
+                 flavour_title,
+                 _PHASE_TIMEOUT_DEFAULTS["flavour"]),
         PhaseDef("hooks_after_provision",
                  f"after_provision hooks ({count(hooks.after_provision)})",
                  timeouts.hook),
         PhaseDef("preconditions",
-                 "preconditions (flavour seed, sources, packages)",
+                 "preconditions (sources, packages)",
                  _PHASE_TIMEOUT_DEFAULTS["preconditions"]),
         PhaseDef("baseline",
                  "baseline (apt update && apt full-upgrade)",

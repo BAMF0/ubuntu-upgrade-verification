@@ -90,7 +90,8 @@ class TestPhaseSpecs:
         m = load_manifest(tmp_path)
         specs = pipeline.phase_specs(m)
         assert [s.id for s in specs] == [
-            "provision", "hooks_after_provision", "preconditions",
+            "provision", "flavour", "hooks_after_provision",
+            "preconditions",
             "baseline", "reboot_baseline", "hooks_after_baseline",
             "snapshot_pre_upgrade", "pre_upgrade_assertions", "upgrade",
             "snapshot_post_upgrade",
@@ -119,20 +120,24 @@ class TestPhaseSpecs:
         assert by_id["health_probe"].timeout == (
             m.timeouts.probe + manifest_module.PROBE_PHASE_OVERHEAD
         )
+        # the flavour phase deliberately has NO timeout (spec F):
+        # progress plus manual interruption is the liveness mechanism
+        assert by_id["flavour"].timeout is None
         # phases without a manifest timeout get sensible defaults
         assert by_id["provision"].timeout >= 10 * 60
         assert by_id["pre_upgrade_assertions"].timeout == 10 * 60
         assert by_id["verdict"].timeout == 60
 
-    def test_all_fifteen_phases_have_behaviours(self, tmp_path: Path):
-        """Increment 7 completes the pipeline (spec E then adds the
-        pre-upgrade assertions phase): every phase of the fixed 15-phase
-        order is implemented (nothing stops with verdict ``aborted``
-        any more)."""
+    def test_all_sixteen_phases_have_behaviours(self, tmp_path: Path):
+        """Increment 7 completes the pipeline (spec E added the
+        pre-upgrade assertions phase, spec F the flavour phase): every
+        phase of the fixed 16-phase order is implemented (nothing stops
+        with verdict ``aborted`` any more)."""
         m = load_manifest(tmp_path)
         specs = pipeline.phase_specs(m)
         assert [s.id for s in specs] == [
-            "provision", "hooks_after_provision", "preconditions",
+            "provision", "flavour", "hooks_after_provision",
+            "preconditions",
             "baseline", "reboot_baseline", "hooks_after_baseline",
             "snapshot_pre_upgrade", "pre_upgrade_assertions", "upgrade",
             "snapshot_post_upgrade",
@@ -1199,12 +1204,15 @@ class TestFlavourSeed:
                                      overrides={"kubuntu": "kubuntu-full"}) \
             == "kubuntu-full"
 
-    def test_seed_install_runs_apt_unattended(self, tmp_path: Path):
+    def test_preconditions_no_longer_touches_apt_for_the_flavour(
+        self, tmp_path: Path
+    ):
+        """Spec F: the seed install moved to its own ``flavour`` phase;
+        ``preconditions`` only applies the sources block and the
+        packages operations."""
         instance_kwargs = {"exec_results": [
-            fake_lxd.FakeExecResult(0, ""),                    # apt-get update
-            fake_lxd.FakeExecResult(0, "Setting up kubuntu-desktop\n"),
-            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),        # sources read
-            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),        # sources read-back
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
         ]}
 
         def set_flavour(m):
@@ -1213,14 +1221,8 @@ class TestFlavourSeed:
         ctx, store, instance = preconditions_env(
             tmp_path, set_flavour, instance_kwargs=instance_kwargs)
         pipeline._BEHAVIOURS["preconditions"](ctx)
-        argvs, envs = zip(*exec_argv_and_env(instance))
-        assert argvs[0] == ["apt-get", "update"]
-        assert argvs[1] == ["apt-get", "-y", "install", "kubuntu-desktop"]
-        assert envs[0] == envs[1] == {"DEBIAN_FRONTEND": "noninteractive"}
-        assert ctx.state["flavor"] == "kubuntu"
-        assert ctx.state["flavor_seed"] == "kubuntu-desktop"
-        flavour_log = (store.logs_path / "flavour.log").read_text(encoding="utf-8")
-        assert flavour_log.count("exit code: 0") == 2
+        argvs, _ = zip(*exec_argv_and_env(instance))
+        assert all(argv[0] == "cat" for argv in argvs)  # only sources reads
 
     def test_no_flavour_skips_apt_entirely(self, tmp_path: Path):
         instance_kwargs = {"exec_results": [
@@ -1232,6 +1234,587 @@ class TestFlavourSeed:
         pipeline._BEHAVIOURS["preconditions"](ctx)
         argvs, _ = zip(*exec_argv_and_env(instance))
         assert all(argv[0] == "cat" for argv in argvs)  # only sources reads
+
+
+# ---------------------------------------------------------------------------
+# Flavour phase (spec F): unattended install, streamed, cached
+# ---------------------------------------------------------------------------
+
+#: A base-image fingerprint as LXD records it in
+#: ``volatile.base_image`` (the cache's invalidation key).
+BASE_FP = "12a0de07e1683f41b169af0612897eae462efdeb84322281e91724c97e32fe0d"
+
+
+def flavour_env(
+    tmp_path: Path,
+    mutator=None,
+    *,
+    instance_kwargs: dict | None = None,
+    cache_hit: bool = False,
+    base_fingerprint: str = BASE_FP,
+):
+    """A context for the flavour phase: a flavour-configured manifest,
+    a running instance and the run-state fields provision would have
+    recorded (``instance``, ``base_image_fingerprint``, and the
+    ``flavour_cache`` lookup outcome — a miss by default, or a hit
+    pointing at a cached image)."""
+    m = load_manifest(tmp_path)
+    m.flavor = "kubuntu"
+    m.sources = SourcesBlock()
+    m.packages = PackagesBlock()
+    if mutator is not None:
+        mutator(m)
+    client = fake_lxd.FakeClient(project="uv-unit")
+    instance = client.add_instance("uv-inst", status="Running",
+                                   **(instance_kwargs or {}))
+    store = make_store(tmp_path)
+    ctx = make_context(store, client=client, manifest=m)
+    ctx.state["instance"] = "uv-inst"
+    ctx.state["base_codename"] = "noble"
+    if not m.flavor:
+        return ctx, store, instance
+    ctx.state["base_image_fingerprint"] = base_fingerprint
+    alias = lxd.seed_cache_alias(m.flavor, base_fingerprint)
+    if cache_hit:
+        fingerprint = "a" * 64
+        client.add_image(fingerprint, aliases=[
+            {"name": alias, "description": "", "target": fingerprint}])
+        ctx.state["flavour_cache"] = {
+            "hit": True, "alias": alias,
+            "fingerprint": fingerprint, "published": False,
+        }
+    else:
+        ctx.state["flavour_cache"] = {
+            "hit": False, "alias": alias, "fingerprint": None,
+            "published": False,
+        }
+    return ctx, store, instance
+
+
+class TestFlavourPhase:
+    def test_no_flavour_is_a_no_op(self, tmp_path: Path):
+        """Spec F: no flavour → no phase work, no cache."""
+        ctx, store, instance = flavour_env(
+            tmp_path, mutator=lambda m: setattr(m, "flavor", None))
+        pipeline._BEHAVIOURS["flavour"](ctx)
+        assert instance.execute_calls == []      # nothing ran
+        assert instance.calls == []              # nothing published
+        assert "flavour_cache" not in ctx.state
+        assert "flavor" not in ctx.state
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert "no flavour configured — nothing to install" in messages
+
+    def test_cache_hit_skips_the_install_and_records_the_flavour_state(
+        self, tmp_path: Path
+    ):
+        ctx, store, instance = flavour_env(tmp_path, cache_hit=True)
+        pipeline._BEHAVIOURS["flavour"](ctx)
+        # no apt ran, nothing published — the container already carries
+        # the seed (provision created it from the cached image)
+        assert instance.execute_calls == []
+        assert instance.calls == []
+        # the flavour state the `flavor_seed_preserved` check needs is
+        # recorded either way
+        assert ctx.state["flavor"] == "kubuntu"
+        assert ctx.state["flavor_seed"] == "kubuntu-desktop"
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert any("served from the seeded-image cache" in msg
+                   for msg in messages)
+
+    def test_cache_miss_installs_the_seed_unattended(self, tmp_path: Path):
+        """The three unattended layers (spec F req 3): debconf
+        preseed, ``DEBIAN_FRONTEND=noninteractive``, and the
+        ``--force-confdef``/``--force-confold`` dpkg options."""
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, ""),                    # preseed
+            fake_lxd.FakeExecResult(0, "Need to get 45.7 MB\n"),  # update
+            fake_lxd.FakeExecResult(
+                0, "Unpacking kubuntu-desktop (…)\nSetting up kubuntu-desktop (…)\n"),
+        ]}
+        ctx, store, instance = flavour_env(
+            tmp_path, instance_kwargs=instance_kwargs)
+        pipeline._BEHAVIOURS["flavour"](ctx)
+        argvs, envs = zip(*exec_argv_and_env(instance))
+        # the preseed pipes the debconf defaults into debconf-set-selections
+        assert "debconf-set-selections" in argvs[0][2]
+        assert "console-setup/charmap select UTF-8" in argvs[0][2]
+        assert list(argvs[1]) == ["apt-get", "update"]
+        assert list(argvs[2]) == [
+            "apt-get", "-y",
+            "-o", "Dpkg::Options::=--force-confdef",
+            "-o", "Dpkg::Options::=--force-confold",
+            "install", "kubuntu-desktop",
+        ]
+        # every apt command runs with the noninteractive frontend
+        assert all(env == {"DEBIAN_FRONTEND": "noninteractive"}
+                   for _, env in exec_argv_and_env(instance)[1:])
+        # flavour state recorded for the checks
+        assert ctx.state["flavor"] == "kubuntu"
+        assert ctx.state["flavor_seed"] == "kubuntu-desktop"
+        # the full capture went to logs/flavour.log (preseed included)
+        flavour_log = (store.logs_path / "flavour.log").read_text(
+            encoding="utf-8")
+        assert flavour_log.count("exit code: 0") == 3
+        assert "debconf-set-selections" in flavour_log
+        assert "Setting up kubuntu-desktop" in flavour_log
+
+    def test_apt_output_streams_as_flavour_phase_substeps(
+        self, tmp_path: Path
+    ):
+        """Spec F req 2: the install's noteworthy apt lines surface as
+        throttled progress substeps nested under the ``flavour``
+        phase."""
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, ""),                    # preseed
+            fake_lxd.FakeExecResult(0, "Need to get 45.7 MB\n"),
+            fake_lxd.FakeExecResult(0, "Setting up kubuntu-desktop\n"),
+        ]}
+        ctx, store, instance = flavour_env(
+            tmp_path, instance_kwargs=instance_kwargs)
+        pipeline._BEHAVIOURS["flavour"](ctx)
+        substeps = [e for e in store.read_events()
+                    if e["type"] == "substep"]
+        assert [(e["phase"], e["msg"]) for e in substeps] == [
+            ("flavour", "Need to get 45.7 MB"),
+            ("flavour", "Setting up kubuntu-desktop"),
+        ]
+        assert all(e["progress"] is True for e in substeps)
+
+    def test_a_failing_install_fails_the_phase(self, tmp_path: Path):
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, ""),                    # preseed
+            fake_lxd.FakeExecResult(0, ""),                    # update
+            fake_lxd.FakeExecResult(100, "", "E: Unable to locate package"),
+        ]}
+        ctx, store, instance = flavour_env(
+            tmp_path, instance_kwargs=instance_kwargs)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["flavour"](ctx)
+        message = str(excinfo.value)
+        assert "installing the seed metapackage 'kubuntu-desktop' failed" \
+            in message
+        assert "logs/flavour.log" in message
+        # the failure was captured; nothing was published
+        assert instance.calls == []
+
+    def test_missing_instance_fails_the_phase(self, tmp_path: Path):
+        ctx, store, instance = flavour_env(tmp_path)
+        del ctx.state["instance"]
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["flavour"](ctx)
+        assert "no container was provisioned" in str(excinfo.value)
+
+
+class TestFlavourPublish:
+    def test_successful_install_publishes_the_seeded_image(
+        self, tmp_path: Path
+    ):
+        """Spec F req 5: a miss installs and publishes a cache image
+        keyed by (base fingerprint, flavour) — a second run with the
+        same pair finds it."""
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, ""),                    # preseed
+            fake_lxd.FakeExecResult(0, ""),                    # update
+            fake_lxd.FakeExecResult(0, "Setting up kubuntu-desktop\n"),
+        ]}
+        ctx, store, instance = flavour_env(
+            tmp_path, instance_kwargs=instance_kwargs)
+        pipeline._BEHAVIOURS["flavour"](ctx)
+        # the instance was stopped for the publish and brought back
+        assert ("publish", False, True) in instance.calls
+        assert instance._status == "Running"
+        # the published image is registered with the cache alias
+        alias = lxd.seed_cache_alias("kubuntu", BASE_FP)
+        image = lxd.get_image_by_alias(ctx.client, alias)
+        assert image.type == "container"
+        assert image.aliases[0]["name"] == alias
+        assert image.aliases[0]["description"] == lxd.SEED_CACHE_DESCRIPTION
+        # the run state records the publish + the image's fingerprint
+        assert ctx.state["flavour_cache"] == {
+            "hit": False,
+            "alias": alias,
+            "fingerprint": image.fingerprint,
+            "published": True,
+        }
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert any(f"cache image published as '{alias}'" in msg
+                   for msg in messages)
+
+    def test_publish_failure_is_non_fatal_and_restarts_the_instance(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """Spec F edge case: a publish failure (e.g. LXD's "image
+        already exists") must not fail the run; the instance still
+        comes back Running for the phases that follow."""
+        from upgrade_verify import lxd as lxd_module
+
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, ""),                    # preseed
+            fake_lxd.FakeExecResult(0, ""),                    # update
+            fake_lxd.FakeExecResult(0, ""),
+        ]}
+
+        def failing_publish(instance, alias, **kwargs):
+            # stopped for the attempt, never published, never restarted
+            raise lxd_module.LxdError("The image already exists")
+
+        ctx, store, instance = flavour_env(
+            tmp_path, instance_kwargs=instance_kwargs)
+        monkeypatch.setattr(lxd_module, "publish_instance_as_image",
+                            failing_publish)
+        pipeline._BEHAVIOURS["flavour"](ctx)  # no raise
+        assert instance._status == "Running"
+        assert ctx.state["flavour_cache"]["published"] is False
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert any("publishing the cache image failed (non-fatal"
+                   in msg for msg in messages)
+
+    def test_publish_without_a_cache_record_is_skipped(self, tmp_path: Path):
+        """No ``flavour_cache`` record (no base fingerprint — the
+        lookup could not be keyed): the install ran, but there is
+        nothing to key a published image by."""
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, ""),                    # preseed
+            fake_lxd.FakeExecResult(0, ""),                    # update
+            fake_lxd.FakeExecResult(0, ""),
+        ]}
+        ctx, store, instance = flavour_env(
+            tmp_path, instance_kwargs=instance_kwargs)
+        del ctx.state["flavour_cache"]
+        pipeline._BEHAVIOURS["flavour"](ctx)
+        assert instance.calls == []          # nothing published
+        assert "flavour_cache" not in ctx.state
+
+
+class TestFlavourStop:
+    """The out-of-band stop marker observed inside the no-timeout
+    flavour phase (B1): on every streamed output chunk (the only hook
+    that runs while the unbounded install executes — raising there
+    aborts the exec instead of waiting for it), between the phase's
+    steps, and before the cache publish. A stopped phase ends the run
+    with verdict `stopped` via RunStop — never a phase failure."""
+
+    @staticmethod
+    def _planting_run_command(store, monkeypatch, match, *, after=False):
+        """Wrap ``lxd.run_command`` so the first call whose argv matches
+        drops the stop marker — simulating `stop` from another
+        terminal. ``match`` receives the argv; ``after=True`` plants
+        once the call has RETURNED (a stop landing after the step)."""
+        original = lxd.run_command
+        planted = {"done": False}
+
+        def run_command(instance, argv, **kwargs):
+            plant = not planted["done"] and match(list(argv))
+            planted["done"] = planted["done"] or plant
+            if plant and not after:
+                state_module.request_stop(store.run_dir)
+            result = original(instance, argv, **kwargs)
+            if plant and after:
+                state_module.request_stop(store.run_dir)
+            return result
+
+        monkeypatch.setattr(lxd, "run_command", run_command)
+
+    def test_stop_mid_install_interrupts_the_streaming_exec(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """A `stop` during the flavour install lands on the next
+        streamed output chunk: the run ends with verdict `stopped` (the
+        phase counts as done, like every RunStop checkpoint), the seed
+        install never completes and nothing is published."""
+        ctx, store, instance = flavour_env(
+            tmp_path, instance_kwargs={
+                "stdout": "Get: line one\nSetting up line two\n"})
+        self._planting_run_command(
+            store, monkeypatch,
+            lambda argv: argv[:2] == ["apt-get", "update"])
+
+        specs = [pipeline.PhaseSpec(
+            id="flavour", title="flavour seed", timeout=None,
+            run=pipeline._BEHAVIOURS["flavour"])]
+        verdict = pipeline.Pipeline(ctx, specs).execute()
+
+        assert verdict == pipeline.VERDICT_STOPPED
+        assert [p["status"] for p in ctx.state["phases"]] == \
+            [pipeline.PHASE_DONE]
+        assert "stop requested" in ctx.state["verdict_reason"]
+        # the install was interrupted: only the preseed and the apt-get
+        # update began (the update raised mid-stream), the seed
+        # install never ran, no flavour state, no publish
+        assert [call[0][:2] for call in instance.execute_calls] == [
+            ("sh", "-c"), ("apt-get", "update")]
+        assert "flavor" not in ctx.state
+        assert instance.publish_calls == 0
+        # the stop was journalled like at every other checkpoint
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert any("stop requested" in msg for msg in messages)
+
+    def test_stop_between_the_apt_steps_never_runs_apt(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """A `stop` landing while the debconf preseed runs is observed
+        at the step head — before any apt command executes."""
+        ctx, store, instance = flavour_env(tmp_path)
+        self._planting_run_command(
+            store, monkeypatch,
+            lambda argv: argv[0] == "sh")     # the preseed call
+
+        with pytest.raises(pipeline.RunStop) as excinfo:
+            pipeline._BEHAVIOURS["flavour"](ctx)
+
+        assert excinfo.value.verdict == pipeline.VERDICT_STOPPED
+        assert "the run ends before the flavour phase's" \
+            in excinfo.value.reason
+        # the preseed ran; no apt step began
+        assert [call[0][:2] for call in instance.execute_calls] == \
+            [("sh", "-c")]
+
+    def test_stop_that_killed_the_command_stops_instead_of_failing(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """The real-LXD abort path: the interrupted exec's killed
+        command exits non-zero (no output was streamed after the stop,
+        so the chunk checkpoint never fired) — the marker converts the
+        PhaseError into the clean stop, and the partial capture still
+        lands in logs/flavour.log."""
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, ""),                  # preseed
+            fake_lxd.FakeExecResult(137, ""),                 # update
+        ]}
+        ctx, store, instance = flavour_env(
+            tmp_path, instance_kwargs=instance_kwargs)
+        self._planting_run_command(
+            store, monkeypatch,
+            lambda argv: argv[:2] == ["apt-get", "update"])
+
+        with pytest.raises(pipeline.RunStop) as excinfo:
+            pipeline._BEHAVIOURS["flavour"](ctx)
+
+        assert excinfo.value.verdict == pipeline.VERDICT_STOPPED
+        assert "the flavour install of 'kubuntu-desktop' was " \
+            "interrupted" in excinfo.value.reason
+        assert "flavor" not in ctx.state
+        assert instance.publish_calls == 0
+        flavour_log = (store.logs_path / "flavour.log").read_text(
+            encoding="utf-8")
+        assert "exit code: 137" in flavour_log
+
+    def test_stop_after_the_install_skips_the_cache_publish(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """A `stop` landing while the finished install's result returns
+        is observed before the cache publish: the flavour state is
+        recorded (the install did complete) but the instance is never
+        published."""
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, ""),                  # preseed
+            fake_lxd.FakeExecResult(0, "Need to get 45.7 MB\n"),
+            fake_lxd.FakeExecResult(0, "Setting up kubuntu-desktop\n"),
+        ]}
+        ctx, store, instance = flavour_env(
+            tmp_path, instance_kwargs=instance_kwargs)
+        self._planting_run_command(
+            store, monkeypatch,
+            lambda argv: "install" in argv, after=True)  # the seed install
+
+        with pytest.raises(pipeline.RunStop) as excinfo:
+            pipeline._BEHAVIOURS["flavour"](ctx)
+
+        assert excinfo.value.verdict == pipeline.VERDICT_STOPPED
+        assert "before publishing the seeded image" in excinfo.value.reason
+        # the install finished and recorded its state; only the publish
+        # was skipped
+        assert ctx.state["flavor"] == "kubuntu"
+        assert ctx.state["flavor_seed"] == "kubuntu-desktop"
+        assert instance.publish_calls == 0
+        assert instance.calls == []
+
+
+class TestFlavourCacheLookup:
+    """The provision-side half: choose the create source (spec F
+    req 7 — the cache decision spans provision and flavour)."""
+
+    def _lookup_env(self, tmp_path, *, flavor="kubuntu", vm=False,
+                    fingerprint=BASE_FP, cached_fingerprint=None):
+        m = load_manifest(tmp_path)
+        m.flavor = flavor
+        if vm:
+            m.lxd.type = "vm"
+        client = fake_lxd.FakeClient(project="uv-unit")
+        store = make_store(tmp_path)
+        ctx = make_context(store, client=client, manifest=m)
+        ctx.state["instance"] = "uv-fresh"
+        instance = client.add_instance("uv-fresh")
+        alias = lxd.seed_cache_alias(flavor, fingerprint, vm=vm)
+        if cached_fingerprint is not None:
+            client.add_image(cached_fingerprint, aliases=[
+                {"name": alias, "description": "",
+                 "target": cached_fingerprint}])
+        return ctx, store, instance, alias
+
+    def _run_lookup(self, ctx, instance, fingerprint):
+        return pipeline._cache_lookup_and_maybe_replace(
+            ctx, instance, {"type": "image", "protocol": "simplestreams"},
+            {"root": {"type": "disk", "path": "/", "pool": "workshop"}}
+            if ctx.manifest.lxd.type == "vm" else None,
+            fingerprint)
+
+    def test_miss_keeps_the_instance_and_records_it(
+        self, tmp_path: Path
+    ):
+        ctx, store, instance, alias = self._lookup_env(tmp_path)
+        result = self._run_lookup(ctx, instance, BASE_FP)
+        assert result is instance
+        assert ctx.state["flavour_cache"] == {
+            "hit": False, "alias": alias,
+            "fingerprint": None, "published": False,
+        }
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert any("no seeded image for" in msg for msg in messages)
+
+    def test_hit_replaces_the_instance_with_one_from_the_cache(
+        self, tmp_path: Path
+    ):
+        cached_fp = "b" * 64
+        ctx, store, instance, alias = self._lookup_env(
+            tmp_path, cached_fingerprint=cached_fp)
+        result = self._run_lookup(ctx, instance, BASE_FP)
+        # the fresh instance was deleted and created anew from the
+        # cached image's fingerprint, same name
+        assert ("delete", True) in instance.calls
+        bodies = [body for body, _ in ctx.client.instance_post_calls]
+        assert len(bodies) == 1
+        assert bodies[0]["name"] == "uv-fresh"
+        assert bodies[0]["source"] == {"type": "image",
+                                       "fingerprint": cached_fp}
+        # the replacement carries the cached image as its base image
+        assert result is not instance
+        assert result.config["volatile.base_image"] == cached_fp
+        # the lookup outcome is recorded for the flavour phase
+        assert ctx.state["flavour_cache"] == {
+            "hit": True, "alias": alias,
+            "fingerprint": cached_fp, "published": False,
+        }
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert any("created from the seeded image" in msg
+                   for msg in messages)
+
+    def test_hit_pins_the_vm_type_and_root_device(self, tmp_path: Path):
+        cached_fp = "c" * 64
+        ctx, store, instance, alias = self._lookup_env(
+            tmp_path, vm=True, cached_fingerprint=cached_fp)
+        result = self._run_lookup(ctx, instance, BASE_FP)
+        body, _ = ctx.client.instance_post_calls[0]
+        assert body["type"] == "virtual-machine"
+        assert body["devices"]["root"]["pool"] == "workshop"
+        assert result.type == "virtual-machine"
+
+    def test_the_fingerprint_is_the_invalidation_key(self, tmp_path: Path):
+        """Spec F: a base-image update resolves to a new fingerprint →
+        a new alias → the old cache entry no longer matches."""
+        cached_fp = "b" * 64
+        old_fp = "0" * 64
+        ctx, store, instance, alias = self._lookup_env(tmp_path)
+        # the only cached image was seeded from an OLDER base image
+        old_alias = lxd.seed_cache_alias("kubuntu", old_fp)
+        ctx.client.add_image(cached_fp, aliases=[
+            {"name": old_alias, "description": "", "target": cached_fp}])
+        result = self._run_lookup(ctx, instance, BASE_FP)
+        assert result is instance         # today's fingerprint misses
+        assert ctx.state["flavour_cache"]["hit"] is False
+        assert ctx.state["flavour_cache"]["alias"] == alias
+        assert ctx.state["flavour_cache"]["alias"] != old_alias
+
+    def test_a_failed_lookup_degrades_to_a_miss(
+        self, tmp_path: Path, monkeypatch
+    ):
+        from upgrade_verify import lxd as lxd_module
+
+        ctx, store, instance, alias = self._lookup_env(tmp_path)
+
+        def failing_lookup(client, alias):
+            raise lxd_module.LxdError("connection reset by peer")
+
+        monkeypatch.setattr(lxd_module, "get_image_by_alias", failing_lookup)
+        result = self._run_lookup(ctx, instance, BASE_FP)
+        assert result is instance
+        assert ctx.state["flavour_cache"]["hit"] is False
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert any("treating it as a miss" in msg for msg in messages)
+
+    def test_no_flavour_never_touches_the_cache(self, tmp_path: Path):
+        ctx, store, instance, alias = self._lookup_env(tmp_path, flavor=None)
+        result = self._run_lookup(ctx, instance, BASE_FP)
+        assert result is instance
+        assert "flavour_cache" not in ctx.state
+
+    def test_no_fingerprint_disables_the_cache_with_a_warning(
+        self, tmp_path: Path
+    ):
+        ctx, store, instance, alias = self._lookup_env(tmp_path)
+        self._run_lookup(ctx, instance, "")
+        assert "flavour_cache" not in ctx.state
+        messages = [e["msg"] for e in store.read_events()
+                    if e["type"] == "log"]
+        assert any("recorded no fingerprint" in msg for msg in messages)
+
+
+class TestProvisionRecordsTheBaseFingerprint:
+    def test_provision_records_the_resolved_base_fingerprint(
+        self, tmp_path: Path
+    ):
+        """The created instance's ``volatile.base_image`` (what LXD
+        resolved the manifest image alias to) lands in the run state —
+        the seeded-image cache's invalidation key."""
+        client = fake_lxd.FakeClient(
+            project="uv-unit",
+            create_instance_kwargs={
+                "config": {"volatile.base_image": BASE_FP},
+                "exec_results": [
+                    fake_lxd.FakeExecResult(0, "noble\n"),   # os-release
+                    fake_lxd.FakeExecResult(0, "amd64\n"),   # architecture
+                ]},
+        )
+        store = make_store(tmp_path)
+        m = load_manifest(tmp_path)
+        m.flavor = None    # the fixture manifest sets ubuntu-desktop
+        ctx = make_context(store, client=client, manifest=m)
+        ctx.image = manifest_module.parse_image_ref(m.image)
+        pipeline._BEHAVIOURS["provision"](ctx)
+        assert ctx.state["base_image_fingerprint"] == BASE_FP
+        # no flavour in this manifest → no cache lookup at all
+        assert "flavour_cache" not in ctx.state
+
+    def test_flavourless_provision_never_publishes_or_looks_up(
+        self, tmp_path: Path
+    ):
+        """The acceptance criterion "no flavour → no cache, no phase
+        work": a flavourless manifest leaves the image store alone."""
+        client = fake_lxd.FakeClient(
+            project="uv-unit",
+            create_instance_kwargs={
+                "exec_results": [
+                    fake_lxd.FakeExecResult(0, "noble\n"),
+                    fake_lxd.FakeExecResult(0, "amd64\n"),
+                ]},
+        )
+        store = make_store(tmp_path)
+        m = load_manifest(tmp_path)
+        m.flavor = None    # the fixture manifest sets ubuntu-desktop
+        ctx = make_context(store, client=client, manifest=m)
+        ctx.image = manifest_module.parse_image_ref(m.image)
+        pipeline._BEHAVIOURS["provision"](ctx)
+        pipeline._BEHAVIOURS["flavour"](ctx)
+        assert ctx.client.images_map == {}
+        assert "flavour_cache" not in ctx.state
 
 
 class TestPreconditionsSources:
