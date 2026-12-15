@@ -6,6 +6,15 @@ with [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+- **Added** — `checks.exclude` opts individual checks out of
+  `checks.enabled: all` without enumerating the rest: a list of check ids
+  subtracted from the fixed set, valid only alongside `enabled: all` (or an
+  omitted `enabled`). A present list must be non-empty and name unique
+  known ids; pairing it with an explicit `enabled` list, or excluding every
+  check, is rejected — a run must still verify something. Excluded checks
+  are recorded as `skipped` with an "excluded (checks.exclude)" reason, and
+  `run --dry-run` renders the effective set (`all except [id, …]`).
+
 ## 1.0.0 — 2026-12-15
 
 First stable release: a standalone, YAML-manifest-driven CLI that verifies

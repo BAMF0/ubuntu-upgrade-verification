@@ -163,7 +163,7 @@ class TestUnknownKeys:
             ("lxd", "project, type"),
             ("sources", "components, mirror, pockets, ppas, proxy"),
             ("packages", "hold, install, remove"),
-            ("checks", "enabled"),
+            ("checks", "enabled, exclude"),
             ("timeouts", "baseline, hook, probe, upgrade"),
         ],
     )
@@ -929,6 +929,95 @@ class TestChecksEnabled:
         assert "'pass' without verifying anything" in errors[0].message
 
 
+class TestChecksExclude:
+    BASE = 'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n  upgrader: published\n'
+
+    def test_absent_exclude_is_the_default(self, tmp_path):
+        loaded = load_text(tmp_path, self.BASE)
+        assert loaded.manifest.checks.enabled == "all"
+        assert loaded.manifest.checks.exclude == []
+
+    def test_all_minus_the_excluded_ids(self, tmp_path):
+        loaded = load_text(
+            tmp_path,
+            self.BASE + "checks:\n  enabled: all\n"
+                        "  exclude: [reboots_ok, health_probe]\n",
+        )
+        assert loaded.manifest.checks.enabled == "all"
+        assert loaded.manifest.checks.exclude == ["reboots_ok",
+                                                  "health_probe"]
+
+    def test_exclude_without_enabled_defaults_to_all(self, tmp_path):
+        loaded = load_text(
+            tmp_path,
+            self.BASE + "checks:\n  exclude: [flavor_seed_preserved]\n",
+        )
+        assert loaded.manifest.checks.enabled == "all"
+        assert loaded.manifest.checks.exclude == ["flavor_seed_preserved"]
+
+    def test_null_exclude_behaves_as_absent(self, tmp_path):
+        loaded = load_text(
+            tmp_path, self.BASE + "checks:\n  exclude: ~\n",
+        )
+        assert loaded.manifest.checks.enabled == "all"
+        assert loaded.manifest.checks.exclude == []
+
+    def test_exclude_with_an_explicit_enabled_list_is_rejected(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            self.BASE + "checks:\n  enabled: [release_changed]\n"
+                        "  exclude: [health_probe]\n",
+        )
+        assert messages(errors) == [
+            "checks.exclude: only valid with enabled: all — an explicit "
+            "enabled list already names the checks to run (drop "
+            "'exclude' or set 'enabled: all')"
+        ]
+
+    def test_empty_exclude_list_is_rejected(self, tmp_path):
+        # The sources effective-set rule: a present list must name
+        # something — an empty one is an omit-the-field case.
+        errors = load_invalid(
+            tmp_path, self.BASE + "checks:\n  exclude: []\n",
+        )
+        assert messages(errors) == [
+            "checks.exclude: must not be empty — an empty exclude list "
+            "excludes nothing (omit the field to run all checks)"
+        ]
+
+    def test_unknown_excluded_id_is_rejected(self, tmp_path):
+        errors = load_invalid(
+            tmp_path, self.BASE + "checks:\n  exclude: [bogus_check]\n",
+        )
+        assert messages(errors) == [
+            "checks.exclude[0]: 'bogus_check' is invalid (valid: "
+            + ", ".join(mf.CHECK_IDS) + ")"
+        ]
+
+    def test_duplicate_excluded_id_is_rejected(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            self.BASE + "checks:\n"
+                        "  exclude: [health_probe, health_probe]\n",
+        )
+        assert messages(errors) == [
+            "checks.exclude[1]: duplicate entry 'health_probe'"
+        ]
+
+    def test_excluding_every_check_is_rejected(self, tmp_path):
+        # Mirrors the empty-enabled-list guard: subtracting all eight
+        # ids would leave the run verifying nothing.
+        listed = "".join(f"    - {check_id}\n" for check_id in mf.CHECK_IDS)
+        errors = load_invalid(
+            tmp_path, self.BASE + "checks:\n  exclude:\n" + listed,
+        )
+        assert len(errors) == 1
+        assert errors[0].path == "checks.exclude"
+        assert "excluding every check enables no verification" \
+            in errors[0].message
+        assert "'pass' without verifying anything" in errors[0].message
+
+
 # ---------------------------------------------------------------------------
 # Pure parsers
 # ---------------------------------------------------------------------------
@@ -1337,6 +1426,15 @@ class TestFormatPlan:
         assert "planned phases:" in text
         assert "  1. provision container (image: ubuntu:24.04)" in text
         assert "dry run complete — no LXD resources were touched." in text
+
+    def test_excluded_checks_render_as_all_except(self, tmp_path):
+        write_manifest(
+            tmp_path,
+            MINIMAL_MANIFEST_YAML + "checks:\n"
+                                    "  exclude: [health_probe, reboots_ok]\n",
+        )
+        text = mf.format_plan(mf.resolve_plan(mf.load_manifest(tmp_path)))
+        assert "checks:        all except [health_probe, reboots_ok]" in text
 
     def test_host_default_pool_noted_when_unresolved(self, tmp_path):
         write_manifest(tmp_path, MINIMAL_MANIFEST_YAML)

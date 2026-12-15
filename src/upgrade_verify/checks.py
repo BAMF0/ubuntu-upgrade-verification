@@ -2,8 +2,9 @@
 
 The spec's "Verification PASS requires ALL enabled checks AND
 assertions", realized as eight fixed checks (:data:`CHECK_IDS`, defined
-with the manifest vocabulary since ``checks.enabled`` selects them at
-manifest load) plus the manifest's declarative assertions. Every check
+with the manifest vocabulary since ``checks.enabled`` and
+``checks.exclude`` select them at manifest load) plus the manifest's
+declarative assertions. Every check
 and every assertion is reported individually with a pass/fail status
 and a concrete detail; the verdict (proposal §5) is ``pass`` only when
 nothing reports ``fail`` (a ``warn`` — e.g. an ``expected_target``
@@ -599,11 +600,13 @@ def evaluate_post_upgrade_assertions(
 
 
 def enabled_checks(manifest: Manifest) -> list[str]:
-    """The enabled check ids (``"all"`` expands to the fixed set; a list
-    is validated at manifest load)."""
+    """The enabled check ids (``"all"`` expands to the fixed set minus
+    ``checks.exclude``; a list is validated at manifest load)."""
     enabled = manifest.checks.enabled
     if enabled == "all":
-        return list(CHECK_IDS)
+        excluded = set(manifest.checks.exclude)
+        return [check_id for check_id in CHECK_IDS
+                if check_id not in excluded]
     return list(enabled)
 
 
@@ -617,9 +620,9 @@ def run_checks(
     main_log_text: str | None,
     exec_fn: ExecFn,
 ) -> tuple[list[CheckResult], list[AssertionResult]]:
-    """Run all checks (disabled ones recorded as ``skipped``) and all
-    declarative assertions; return ``(checks, assertions)`` in the fixed
-    :data:`CHECK_IDS` order.
+    """Run all checks (disabled or excluded ones recorded as ``skipped``)
+    and all declarative assertions; return ``(checks, assertions)`` in
+    the fixed :data:`CHECK_IDS` order.
 
     ``run_state`` is the run's state.json content (phases, the health
     probe record, the flavour seed); ``audit`` the live ``dpkg --audit``
@@ -653,10 +656,17 @@ def run_checks(
         ),
     }
     enabled = set(enabled_checks(manifest))
+    # ``checks.exclude`` (only ever set alongside ``enabled: all``)
+    # reads as excluded; a check merely absent from an explicit
+    # ``enabled`` list keeps the not-enabled wording.
+    excluded = (set(manifest.checks.exclude)
+                if manifest.checks.enabled == "all" else set())
     checks = [
         by_id[check_id] if check_id in enabled else
         CheckResult(check_id, STATUS_SKIPPED,
-                    "not enabled (checks.enabled)")
+                    "excluded (checks.exclude)"
+                    if check_id in excluded
+                    else "not enabled (checks.enabled)")
         for check_id in CHECK_IDS
     ]
     return checks, assertions

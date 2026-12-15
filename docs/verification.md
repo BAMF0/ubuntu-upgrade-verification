@@ -24,7 +24,8 @@ over-assert a failure). The observed state is recorded as the
 
 ## The eight fixed checks
 
-The fixed ids (selectable via `checks.enabled`, in this order):
+The fixed ids (selectable via `checks.enabled`, or individually
+skippable from `all` via `checks.exclude`, in this order):
 
 1. **`release_changed`** — the release changed from the base to the target
    the upgrader intended (the `Upgrading from X to Y` marker of the final
@@ -45,8 +46,8 @@ The fixed ids (selectable via `checks.enabled`, in this order):
 8. **`flavor_seed_preserved`** — the flavour's seed metapackage is still
    installed (implicit whenever `flavor` is set).
 
-Disabled checks (`checks.enabled`) are recorded as `skipped` and never fail
-the run.
+Checks disabled via `checks.enabled` or excluded via `checks.exclude` are
+recorded as `skipped` and never fail the run.
 
 The [`report`](commands.md#report) verb renders each of these checks with
 its status, a fixed plain-language gloss (the module's `CHECK_GLOSSES`

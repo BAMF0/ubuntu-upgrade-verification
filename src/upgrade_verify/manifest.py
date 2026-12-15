@@ -68,7 +68,8 @@ def lxd_instance_type(manifest: Manifest) -> str:
 
 #: The fixed verification-check ids (spec "Verification PASS requires…",
 #: implemented by :mod:`upgrade_verify.checks`). ``checks.enabled``
-#: accepts ``"all"`` or a subset of these ids.
+#: accepts ``"all"`` or a subset of these ids; ``checks.exclude``
+#: subtracts ids from ``"all"``.
 CHECK_IDS = (
     "release_changed",
     "sources_rewritten",
@@ -194,6 +195,10 @@ class HooksBlock:
 class ChecksBlock:
     #: ``"all"`` or a list of check ids.
     enabled: str | list[str] = "all"
+    #: Check ids ``"all"`` runs without (only valid with
+    #: ``enabled: all``, never all of them at once; empty when the
+    #: field is absent).
+    exclude: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -480,6 +485,14 @@ _TOGGLES_REMOVED_HINT = (
     "to keep the image's set"
 )
 
+#: A present-but-empty ``sources.pockets``/``sources.components``: the
+#: list names the complete effective set, so an empty one would strip
+#: the image's set — omit the field instead.
+_EMPTY_EFFECTIVE_SET_HINT = (
+    "must not be empty — a set, when present, is the complete "
+    "effective set (omit the field to keep the image's set)"
+)
+
 #: Hint for an assertion entry left at the ``assertions`` top level (it
 #: moved into a checkpoint sub-block; ``expected_target``/``strict``
 #: stay top-level). Keyed by the removed name.
@@ -526,6 +539,14 @@ _POST_UPGRADE_MISPLACED_HINTS = dict(_SUB_BLOCK_TOP_LEVEL_HINTS)
 _EMPTY_PRE_UPGRADE_LIST_HINT = (
     "must not be empty — an empty list would assert nothing (omit the "
     "field when there is nothing to assert)"
+)
+
+#: A present-but-empty ``checks.exclude``: an empty exclude list
+#: excludes nothing — omit the field to run every check (the same
+#: effective-set rule as the ``sources`` fields).
+_EMPTY_EXCLUDE_LIST_HINT = (
+    "must not be empty — an empty exclude list excludes nothing "
+    "(omit the field to run all checks)"
 )
 
 
@@ -657,30 +678,33 @@ def _nonneg_int(value: Any, path: str, errors: list[ManifestIssue], default: int
 def _validate_effective_set(
     doc: Any, path: str, valid: tuple[str, ...],
     errors: list[ManifestIssue],
+    *,
+    empty_hint: str = _EMPTY_EFFECTIVE_SET_HINT,
+    dict_hint: str | None = _TOGGLES_REMOVED_HINT,
 ) -> list[str] | None:
-    """Validate an optional effective-set list (``sources.pockets`` /
-    ``sources.components``).
+    """Validate an optional list of unique, known names
+    (``sources.pockets`` / ``sources.components`` / ``checks.exclude``).
 
     ``None`` means the field is absent (the image's set stays
-    untouched). A present value names the *complete* set, so it must
-    be a non-empty list of unique, known names — an empty list or a
-    duplicate entry is rejected, not silently normalized.
+    untouched / every check stays enabled). A present value names the
+    *complete* set — or the ids to skip — so it must be a non-empty
+    list of unique, known names; an empty list or a duplicate entry
+    is rejected, not silently normalized. ``empty_hint`` tailors the
+    empty-list wording to the field; ``dict_hint`` keeps the sources
+    toggles migration hint (``None`` — checks never had toggles —
+    falls back to the plain type error below).
     """
     if doc is None:
         return None
-    if isinstance(doc, dict):
+    if isinstance(doc, dict) and dict_hint is not None:
         # the removed ``{enable: [], disable: []}`` toggles shape
-        _issue(errors, path, _TOGGLES_REMOVED_HINT)
+        _issue(errors, path, dict_hint)
         return None
     if not isinstance(doc, list):
         _issue(errors, path, f"must be a list of strings, got {_typename(doc)}")
         return None
     if not doc:
-        _issue(
-            errors, path,
-            "must not be empty — a set, when present, is the complete "
-            "effective set (omit the field to keep the image's set)",
-        )
+        _issue(errors, path, empty_hint)
         return None
     result: list[str] = []
     seen: set[str] = set()
@@ -1074,7 +1098,7 @@ def _validate_document(
     )
 
     # -- checks ------------------------------------------------------------
-    checks_doc = _section(doc, "checks", errors, {"enabled"})
+    checks_doc = _section(doc, "checks", errors, {"enabled", "exclude"})
     enabled = checks_doc.get("enabled")
     if enabled is None:
         enabled = "all"
@@ -1103,7 +1127,32 @@ def _validate_document(
         _issue(errors, "checks.enabled",
                f"must be 'all' or a list of check ids, got {_typename(enabled)}")
         enabled = "all"
-    checks = ChecksBlock(enabled=enabled)
+    # ``exclude`` subtracts ids from "all" (the same effective-set
+    # rule as the ``sources`` fields: non-empty when present, unique,
+    # known names).
+    exclude = _validate_effective_set(
+        checks_doc.get("exclude"), "checks.exclude", CHECK_IDS, errors,
+        empty_hint=_EMPTY_EXCLUDE_LIST_HINT, dict_hint=None,
+    ) or []
+    if exclude and enabled != "all":
+        # An explicit enabled list already names the checks to run;
+        # subtracting from it would be a second, conflicting selector.
+        _issue(
+            errors, "checks.exclude",
+            "only valid with enabled: all — an explicit enabled list "
+            "already names the checks to run (drop 'exclude' or set "
+            "'enabled: all')",
+        )
+    if len(exclude) == len(CHECK_IDS):
+        # Mirrors the empty-enabled-list guard above: excluding every
+        # check would leave the run verifying nothing.
+        _issue(
+            errors, "checks.exclude",
+            "excluding every check enables no verification — the run "
+            "would report 'pass' without verifying anything (leave at "
+            "least one check enabled)",
+        )
+    checks = ChecksBlock(enabled=enabled, exclude=exclude)
 
     # -- assertions --------------------------------------------------------
     # Two checkpoint sub-blocks (spec E); expected_target/strict stay
@@ -1548,8 +1597,12 @@ def format_plan(plan: Plan, *, trailer: bool = True) -> str:
     manifest = plan.manifest
     sources = manifest.sources
     assertions = manifest.assertions
-    checks = manifest.checks.enabled
-    checks_desc = "all" if checks == "all" else _fmt_list(checks)
+    checks = manifest.checks
+    if checks.enabled == "all":
+        checks_desc = ("all" if not checks.exclude else
+                       "all except " + _fmt_list(checks.exclude))
+    else:
+        checks_desc = _fmt_list(checks.enabled)
     lines: list[str] = []
     add = lines.append
 

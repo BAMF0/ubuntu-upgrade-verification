@@ -44,6 +44,7 @@ hooks:
   after_upgrade: ["echo upgraded"]
 checks:
   enabled: all                    # "all" or a list of check ids (never empty)
+  exclude: ~                      # ids "all" runs without (only with enabled: all)
 assertions:
   expected_target: resolute        # warn on mismatch (fail with strict: true)
   strict: false
@@ -258,6 +259,15 @@ fixtures there.
 [verification.md](verification.md)). An **empty list is rejected**: a
 zero-check run must not silently report `pass`. Disabled checks are recorded
 as `skipped`.
+
+`exclude` opts checks out of `all` without enumerating the rest: a list of
+check ids subtracted from the fixed set. It is only valid with
+`enabled: all` (an omitted `enabled` defaults to `all`) — pairing it with an
+explicit `enabled` list is an error, and so is excluding every check: a run
+must still verify something. A present list must be non-empty (omit the
+field to run every check) and name unique known ids. An excluded check is
+recorded as `skipped` with an "excluded (`checks.exclude`)" reason, and
+`run --dry-run` renders the effective set (`all except [id, …]`).
 
 ### `assertions`
 

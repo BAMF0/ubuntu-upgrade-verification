@@ -157,8 +157,9 @@ Every issue prints one path-precise line, e.g.
 reference, the `kind`/`upgrader` matrix and the validation rules are in
 [configuration.md](configuration.md). Common ones: `frontend` and
 pool/storage fields in the manifest (these were removed or moved to tool
-config; the error text says where they went); `checks.enabled: []` (a
-zero-check run must not silently report `pass`); the removed `sources`
+config; the error text says where they went); `checks.enabled: []` and an
+all-excluding `checks.exclude` (a zero-check run must not silently report
+`pass`); the removed `sources`
 toggle vocabulary (`pockets: {enable: …}`, `components: {enable: …}`,
 `replace`) — the error text names the effective-set form to use instead;
 a local checkout whose

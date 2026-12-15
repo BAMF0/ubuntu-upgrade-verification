@@ -628,6 +628,35 @@ class TestRunChecksDriver:
         assert statuses["release_changed"] == "pass"
         assert statuses["health_probe"] == "fail"
         assert sum(1 for s in statuses.values() if s == "skipped") == 6
+        # the skip reason names the selector the manifest used
+        skipped = [entry for entry in checks_list
+                   if entry.status == "skipped"]
+        assert {entry.detail for entry in skipped} == \
+            {"not enabled (checks.enabled)"}
+
+    def test_excluded_checks_resolve_to_all_minus_the_excluded_ids(self):
+        manifest = minimal_manifest()
+        manifest.checks.exclude = ["reboots_ok", "health_probe"]
+        assert checks.enabled_checks(manifest) == [
+            check_id for check_id in CHECK_IDS
+            if check_id not in ("reboots_ok", "health_probe")
+        ]
+
+    def test_excluded_checks_are_skipped_with_the_excluded_reason(self):
+        manifest = minimal_manifest()
+        manifest.checks.exclude = ["health_probe", "reboots_ok"]
+        checks_list, _ = checks.run_checks(
+            manifest, pre=PRE, post=POST,
+            run_state={"phases": [], "health_probe": None},
+            audit=SimpleNamespace(exit_code=0, stdout=""),
+            main_log_text=MAIN_LOG, exec_fn=None)
+        by_id = {entry.id: entry for entry in checks_list}
+        for check_id in ("health_probe", "reboots_ok"):
+            assert by_id[check_id].status == "skipped"
+            assert by_id[check_id].detail == "excluded (checks.exclude)"
+        others = [entry for entry in checks_list
+                  if entry.id not in ("health_probe", "reboots_ok")]
+        assert all(entry.status == "pass" for entry in others)
 
     def test_run_checks_reads_expected_target_and_strict(self):
         manifest = minimal_manifest(expected_target="plucky")
