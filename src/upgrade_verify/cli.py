@@ -1,19 +1,21 @@
 """Command-line interface for upgrade-verify.
 
 Verbs (proposal §6): ``run``, ``status``, ``restore``, ``compare``,
-``clean``, ``stop``, ``init``. Global flags: ``--dir``, ``--manifest``,
-``--pool`` plus the ``--quiet``/``--verbose`` verbosity pair — every
-one accepted before or after the verb, and rendered in help under a
-``global options`` group. The main parser alone also takes
-``--version``. ``run`` additionally accepts ``--dry-run``,
-``--project`` and ``--arg``, ``status`` accepts ``--watch`` and
-``--json`` plus an optional ``RUN`` argument, ``restore`` takes a
-required ``{pre,post}`` snapshot selector plus an optional ``RUN``
-argument (or its equivalent flag form ``--run RUN``), ``compare``
-accepts ``--json`` plus an optional ``RUN`` argument, ``stop``
-accepts ``--wait`` plus an optional ``RUN`` argument, and ``clean``
-accepts ``--all``, ``--force``, ``--dry-run`` plus an optional
-``RUN`` argument. ``init`` — the pylxd-free scaffolding verb — takes
+``report``, ``clean``, ``stop``, ``init``. Global flags: ``--dir``,
+``--manifest``, ``--pool`` plus the ``--quiet``/``--verbose``
+verbosity pair — every one accepted before or after the verb, and
+rendered in help under a ``global options`` group. The main parser
+alone also takes ``--version``. ``run`` additionally accepts
+``--dry-run``, ``--project`` and ``--arg``, ``status`` accepts
+``--watch`` and ``--json`` plus an optional ``RUN`` argument,
+``restore`` takes a required ``{pre,post}`` snapshot selector plus an
+optional ``RUN`` argument (or its equivalent flag form ``--run
+RUN``), ``compare`` accepts ``--json`` plus an optional ``RUN``
+argument, ``report`` accepts ``--output`` plus an optional ``RUN``
+argument, ``stop`` accepts ``--wait`` plus an optional ``RUN``
+argument, and ``clean`` accepts ``--all``, ``--force``, ``--dry-run``
+plus an optional ``RUN`` argument. ``init`` — the pylxd-free
+scaffolding verb — takes
 ``--image``, ``--type``, ``--upgrader``, ``--kind``, ``--flavor``,
 ``--local-dir``, ``--annotated``, ``--yes`` and ``--force``.
 
@@ -35,15 +37,15 @@ with exit 2 in :func:`dispatch`, after parsing):
   …", "removing …", "deleting …"): on success it prints nothing and
   the exit code carries the outcome, while a ``--dry-run``'s
   listing — the requested result — is never suppressed. ``status``,
-  ``compare`` and ``restore`` are no-ops under ``--quiet`` (their
-  printed output IS the result).
+  ``compare``, ``restore`` and ``report`` are no-ops under
+  ``--quiet`` (their printed output IS the result).
 * ``--verbose`` ADDS diagnostics on stderr only — stdout, including
   machine output such as ``status --json``, is never touched. The
   real ``run`` writes its resolved plan
   (:func:`manifest.format_plan`) to stderr before executing, and
   every verb that resolves a directory writes one line: ``run
-  directory: <abs path>`` for ``status``/``restore``/``compare``
-  and run-scoped ``clean``; ``run`` and the whole-project ``clean
+  directory: <abs path>`` for ``status``/``restore``/``compare``/
+  ``report`` and run-scoped ``clean``; ``run`` and the whole-project ``clean
   --all``/``--force`` resolve no run, so they print ``testing
   directory: <abs path>`` instead.
 
@@ -81,7 +83,16 @@ its checkpoints; pylxd-free, usable concurrently like
 ``status --watch``) — plus Ctrl-C handling in ``run``: both end the
 run cleanly with verdict ``stopped`` (exit 1), keeping the container,
 snapshots and artifacts; the initial run state records the running
-``pid`` so ``stop`` can detect a stale (dead-pid) run.
+``pid`` so ``stop`` can detect a stale (dead-pid) run. The report
+package added ``report [RUN] [--output FILE]`` — a finished run
+rendered as a self-contained Markdown document (the verdict in words,
+tested/run/subject lines, the manifest's setup with the *effective*
+apt sources, the eight checks with their fixed glosses, every
+assertion, failures as bullets, and the recorded CLI invocation +
+archived manifest for reproduction): exit 0 whenever rendered
+(regardless of the verdict), exit 2 when the run/state/result cannot
+be read or the run is still in flight (the message points at
+``status --watch``); ``report`` never touches LXD or a run artifact.
 """
 
 from __future__ import annotations
@@ -442,6 +453,23 @@ def build_parser() -> argparse.ArgumentParser:
                  "the testing directory)",
         )
 
+    def configure_report(report_parser: argparse.ArgumentParser) -> None:
+        report_parser.add_argument(
+            "--output",
+            default="-",
+            metavar="FILE",
+            help="write the report to FILE instead of stdout "
+                 "('-' is stdout)",
+        )
+        report_parser.add_argument(
+            "run",
+            nargs="?",
+            default=None,
+            metavar="RUN",
+            help="run id or directory name (default: the newest run in "
+                 "the testing directory)",
+        )
+
     add_verb(
         "init",
         "scaffold a new upgrade-test.yaml (interactive; --yes takes "
@@ -470,6 +498,21 @@ def build_parser() -> argparse.ArgumentParser:
         "compare",
         "diff a run's pre/post-upgrade states (packages, os-release, sources)",
         configure_compare,
+    )
+    add_verb(
+        "report",
+        "render a finished run as a self-contained Markdown report",
+        configure_report,
+        description=(
+            "render a finished run as a self-contained Markdown document "
+            "for a JIRA/Mattermost comment or an attached file: the "
+            "verdict in words, what was tested, what the manifest "
+            "prepared (with the effective apt sources), the eight checks "
+            "with their plain-language glosses, every assertion, the "
+            "failures, and the recorded command + archived manifest for "
+            "reproduction. Read-only: no LXD, no run artifact touched, "
+            "deterministic output."
+        ),
     )
     add_verb(
         "stop",
@@ -1615,6 +1658,66 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     return EXIT_PASS
 
 
+# ---------------------------------------------------------------------------
+# report: render a finished run as a self-contained Markdown document
+# ---------------------------------------------------------------------------
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    """Render a finished run as Markdown (spec A): the report verb.
+
+    ``RUN`` resolves exactly as ``status``'s positional reference
+    (full id, unambiguous prefix, newest by default). Exit 0 whenever
+    a report was rendered — regardless of the run's verdict; exit 2
+    when the run, its state or its ``result.json`` cannot be read, or
+    when the run is still in flight (the message points at
+    ``status --watch``). ``--output FILE`` writes the report to ``FILE``
+    and prints nothing to stdout; ``--output -`` (the default) writes
+    to stdout. ``--quiet`` is a no-op — the rendered document IS the
+    result. Read-only over the run directory; never contacts LXD.
+    """
+    from . import report
+    from . import state as run_state
+
+    testing_dir = Path(args.dir) if args.dir else Path.cwd()
+    try:
+        run_dir = run_state.resolve_run(testing_dir, args.run)
+        run_state_data = run_state.read_state(run_dir)
+    except run_state.StateError as exc:
+        print(f"upgrade-verify: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    _verbose_line(args, f"run directory: {run_dir.resolve()}")
+    run_id = run_state_data.get("run_id") or run_dir.name
+
+    if not run_state_data.get("finished_at"):
+        print(
+            f"upgrade-verify: run {run_id} is still in progress — "
+            "'report' renders finished runs; follow it with "
+            "'upgrade-verify status --watch'",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+
+    try:
+        result = report.read_result(run_dir)
+    except run_state.StateError as exc:
+        print(f"upgrade-verify: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    text = report.format_report(result, run_state_data, run_dir)
+    if args.output == "-":
+        sys.stdout.write(text)
+        return EXIT_PASS
+    output_path = Path(args.output)
+    try:
+        output_path.write_text(text, encoding="utf-8")
+    except OSError as exc:
+        print(f"upgrade-verify: cannot write {output_path}: {exc}",
+              file=sys.stderr)
+        return EXIT_ERROR
+    return EXIT_PASS
+
+
 def _recorded_invocation(argv: Sequence[str] | None) -> list[str]:
     """The tool's own invocation as a stable argv record (spec A req
     12: recorded in ``state.json`` at run start, rendered by the
@@ -1644,7 +1747,9 @@ def dispatch(args: argparse.Namespace,
     stop request, and Ctrl-C in ``run``, both ending with verdict
     ``stopped``). The "init" increment added the scaffolding
     ``init`` (an interactive or flag-driven upgrade-test.yaml
-    generator; pylxd-free).
+    generator; pylxd-free). The report package added
+    ``report [RUN] [--output FILE]`` (a finished run rendered as
+    self-contained Markdown; read-only, pylxd-free).
     ``--quiet`` and ``--verbose`` are mutually exclusive — checked
     here, after parsing and before any verb runs. ``invocation`` is
     the recorded argv :func:`main` received (computed from the real
@@ -1670,6 +1775,8 @@ def dispatch(args: argparse.Namespace,
         return _cmd_restore(args)
     if args.verb == "compare":
         return _cmd_compare(args)
+    if args.verb == "report":
+        return _cmd_report(args)
     if args.verb == "stop":
         return _cmd_stop(args)
     if args.verb == "clean":

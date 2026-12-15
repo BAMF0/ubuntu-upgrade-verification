@@ -133,6 +133,7 @@ that is: `upgrade-verify run --pool <name>` (or persist it — see
 | `upgrade-verify restore {pre,post} [RUN]` | Switch a finished run's instance to its pre/post-upgrade snapshot; `--run RUN` is the flag form of `RUN`. |
 | `upgrade-verify restore pre --remove-newer-snapshots` | …deleting newer snapshots first (required on zfs-style pools). |
 | `upgrade-verify compare [--json] [RUN]` | Diff a run's collected pre/post states. |
+| `upgrade-verify report [--output FILE] [RUN]` | Render a finished run as a self-contained Markdown report (verdict, setup, checks, assertions, reproduce command) — stdout or a file. |
 | `upgrade-verify clean [RUN]` | Remove a run's instance (and the project once empty). |
 | `upgrade-verify clean --all` / `--force` / `--dry-run` | Whole-project teardown / raw force-delete / list only. |
 

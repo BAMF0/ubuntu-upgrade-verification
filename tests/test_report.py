@@ -1,5 +1,5 @@
-"""Unit tests for result.json and the human summary
-(:mod:`upgrade_verify.report`)."""
+"""Unit tests for result.json, the human summary and the Markdown
+report (:mod:`upgrade_verify.report`)."""
 
 from __future__ import annotations
 
@@ -8,8 +8,10 @@ import json
 import pytest
 
 from upgrade_verify import __version__
+from upgrade_verify import checks as checks_module
 from upgrade_verify import compare, report
 from upgrade_verify import state as state_module
+from upgrade_verify.manifest import CHECK_IDS
 
 
 def complete_state(tmp_path, *, verdict="pass", checks=None,
@@ -318,3 +320,412 @@ class TestFormatSummary:
         assert ("  - stop requested — the run ends before phase "
                 "'baseline'") in text
         assert "?:" not in text
+
+
+# ---------------------------------------------------------------------------
+# format_report: the Markdown document of a finished run (the report verb)
+# ---------------------------------------------------------------------------
+
+
+#: A default-only manifest archive: nothing the Setup section lists.
+DEFAULT_ONLY_MANIFEST_YAML = (
+    'image: "ubuntu:24.04"\n'
+    "upgrade:\n"
+    "  kind: lts\n"
+    "  upgrader: published\n"
+)
+
+#: A manifest archive exercising every Setup category.
+RICH_MANIFEST_YAML = """\
+image: "ubuntu:24.04"
+upgrade:
+  kind: lts
+  upgrader: published
+flavor: ubuntu-desktop
+sources:
+  pockets: [release, updates]
+  components: [main, restricted, universe, multiverse]
+  ppas: ["ppa:owner/name"]
+  mirror: "http://archive.ubuntu.com/ubuntu"
+packages:
+  install: [ubuntu-desktop]
+  remove: [cups]
+  hold: [bash]
+hooks:
+  after_provision: ["echo provisioned"]
+  after_upgrade: ["echo upgraded"]
+"""
+
+
+def all_checks(status="pass", detail_suffix=" as expected"):
+    """The eight fixed check entries as the checks phase records them."""
+    return [
+        {"id": check_id, "status": status,
+         "detail": f"detail {check_id}{detail_suffix}"}
+        for check_id in CHECK_IDS
+    ]
+
+
+class TestFormatReport:
+    """Spec A: pure, deterministic rendering over fabricated finished
+    runs — section presence per verdict, the effective sources, the
+    fixed check order with the shared glosses, every assertion,
+    failures as bullets."""
+
+    @staticmethod
+    def reportable_state(tmp_path, run_dir, *, verdict="pass", checks=None,
+                         assertions=None, phase_error=None):
+        """A finished run state carrying everything the report reads:
+        the recorded invocation (INC-4), the effective-sources record
+        (INC-1) and a published subject (INC-3)."""
+        state = complete_state(tmp_path, verdict=verdict, checks=checks,
+                               assertions=assertions,
+                               phase_error=phase_error)
+        state["invocation"] = ["upgrade-verify", "run",
+                               "--dir", str(run_dir.parent)]
+        state["sources"] = {
+            "requested": {"pockets": ["release", "updates"],
+                          "components": None, "ppas": [], "mirror": None,
+                          "proxy": None},
+            "effective": {"pockets": ["release", "security", "updates"],
+                          "components": ["main", "restricted"]},
+        }
+        state["subject"] = {"type": "published", "channel": "release pocket",
+                            "version": "1:24.04.10"}
+        return state
+
+    def render(self, tmp_path, run_dir, state):
+        result = report.build_result(state, run_dir)
+        return report.format_report(result, state, run_dir)
+
+    def test_passing_run_renders_all_sections_in_order(
+        self, run_dir, tmp_path
+    ):
+        state = self.reportable_state(
+            tmp_path, run_dir, checks=all_checks(),
+            assertions=[{"id": "essential_preserved", "status": "pass",
+                         "detail": "nothing removed"}])
+        (run_dir / "manifest.yaml").write_text(
+            RICH_MANIFEST_YAML, encoding="utf-8")
+        text = self.render(tmp_path, run_dir, state)
+        assert text.startswith(
+            "# Upgrade verification: pass — run "
+            "noble-lts-2026-12-11T09-00-00\n")
+        # the sections render in the fixed order; Failures only when
+        # something failed — a passing run has none
+        order = ["## Setup", "## Checks", "## Assertions", "## Reproduce"]
+        positions = [text.index(section) for section in order]
+        assert positions == sorted(positions)
+        assert "## Failures" not in text
+
+    def test_tested_line_image_base_target_kind_upgrader_arch(
+        self, run_dir, tmp_path
+    ):
+        state = self.reportable_state(tmp_path, run_dir)
+        text = self.render(tmp_path, run_dir, state)
+        assert ("**Tested:** image `ubuntu:24.04`, base 24.04 (noble) "
+                "→ target 26.04 (resolute), lts upgrade with the "
+                "`published` upgrader, architecture `amd64`") in text
+
+    def test_run_line_id_start_tool_version_duration(self, run_dir,
+                                                     tmp_path):
+        state = self.reportable_state(tmp_path, run_dir)
+        text = self.render(tmp_path, run_dir, state)
+        # duration from the RECORDED timestamps (no render-time clock)
+        assert ("**Run:** id `noble-lts-2026-12-11T09-00-00`, started "
+                "2026-12-11T09:00:00+00:00, tool version "
+                f"{__version__}, duration 42m") in text
+
+    def test_published_subject_line(self, run_dir, tmp_path):
+        state = self.reportable_state(tmp_path, run_dir)
+        text = self.render(tmp_path, run_dir, state)
+        assert ("**Subject:** do-release-upgrade 1:24.04.10 "
+                "(release pocket)") in text
+
+    def test_local_subject_line(self, run_dir, tmp_path):
+        state = self.reportable_state(tmp_path, run_dir)
+        state["subject"] = {
+            "type": "local",
+            "repo": "https://git.example.invalid/uru.git",
+            "commit": "9f2c6a1d4e5b",
+            "branch": "fix/foo",
+            "dirty": True,
+            "digest": "0123456789abcdef",
+            "diff": "subject/local.diff",
+        }
+        text = self.render(tmp_path, run_dir, state)
+        assert ("**Subject:** https://git.example.invalid/uru.git @ "
+                "9f2c6a1d4e5b (branch fix/foo, dirty — diff archived at "
+                "subject/local.diff), payload sha256 0123456789abcdef") \
+            in text
+
+    def test_a_run_without_a_subject_renders_no_subject_line(
+        self, run_dir, tmp_path
+    ):
+        state = self.reportable_state(tmp_path, run_dir)
+        del state["subject"]  # a run that never reached the upgrade phase
+        text = self.render(tmp_path, run_dir, state)
+        assert "**Subject:**" not in text
+
+    def test_non_default_manifest_renders_the_setup_section(
+        self, run_dir, tmp_path
+    ):
+        state = self.reportable_state(tmp_path, run_dir)
+        (run_dir / "manifest.yaml").write_text(
+            RICH_MANIFEST_YAML, encoding="utf-8")
+        text = self.render(tmp_path, run_dir, state)
+        assert "## Setup" in text
+        assert "- flavour: `ubuntu-desktop`" in text
+        assert ("- packages: install `ubuntu-desktop`; remove `cups`; "
+                "hold `bash`") in text
+        assert ("- hooks: after_provision → `echo provisioned`; "
+                "after_upgrade → `echo upgraded`") in text
+
+    def test_default_only_manifest_omits_the_setup_section(
+        self, run_dir, tmp_path
+    ):
+        state = self.reportable_state(tmp_path, run_dir)
+        (run_dir / "manifest.yaml").write_text(
+            DEFAULT_ONLY_MANIFEST_YAML, encoding="utf-8")
+        text = self.render(tmp_path, run_dir, state)
+        assert "## Setup" not in text
+
+    def test_apt_sources_line_shows_the_effective_set_not_the_delta(
+        self, run_dir, tmp_path
+    ):
+        """The manifest requests pockets [release, updates] and
+        components [main, restricted, universe, multiverse]; the run
+        state records the effective set [release, security, updates] /
+        [main, restricted] — the report shows the effective set."""
+        state = self.reportable_state(tmp_path, run_dir)
+        (run_dir / "manifest.yaml").write_text(
+            RICH_MANIFEST_YAML, encoding="utf-8")
+        text = self.render(tmp_path, run_dir, state)
+        line = next(part for part in text.splitlines()
+                    if part.startswith("- apt sources:"))
+        assert "pockets [release, security, updates]" in line
+        assert "components [main, restricted]" in line
+        assert "(effective set)" in line
+        assert "universe" not in line  # the requested delta is not shown
+
+    def test_missing_effective_set_falls_back_to_the_request(
+        self, run_dir, tmp_path
+    ):
+        """A run that ended before preconditions recorded no effective
+        set: the requested sets render, labelled as requested (spec A
+        edge case — the report still explains what was prepared)."""
+        state = self.reportable_state(tmp_path, run_dir)
+        del state["sources"]
+        (run_dir / "manifest.yaml").write_text(
+            RICH_MANIFEST_YAML, encoding="utf-8")
+        text = self.render(tmp_path, run_dir, state)
+        line = next(part for part in text.splitlines()
+                    if part.startswith("- apt sources:"))
+        assert "pockets [release, updates]" in line
+        assert "components [main, restricted, universe, multiverse]" \
+            in line
+        assert "(requested" in line
+
+    def test_checks_render_in_the_fixed_order_with_the_shared_glosses(
+        self, run_dir, tmp_path
+    ):
+        state = self.reportable_state(tmp_path, run_dir,
+                                      checks=all_checks())
+        text = self.render(tmp_path, run_dir, state)
+        for check_id in CHECK_IDS:
+            assert (f"- **{check_id}** — pass: "
+                    f"{checks_module.CHECK_GLOSSES[check_id]} "
+                    f"(detail {check_id} as expected)") in text
+        positions = [text.index(f"**{check_id}**") for check_id in
+                     CHECK_IDS]
+        assert positions == sorted(positions)  # CHECK_IDS order
+
+    def test_disabled_checks_render_their_skipped_status(self, run_dir,
+                                                         tmp_path):
+        state = self.reportable_state(
+            tmp_path, run_dir,
+            checks=all_checks()[:2] + [
+                {"id": check_id, "status": "skipped",
+                 "detail": "not enabled (checks.enabled)"}
+                for check_id in CHECK_IDS[2:]
+            ])
+        text = self.render(tmp_path, run_dir, state)
+        assert ("- **health_probe** — skipped: "
+                f"{checks_module.CHECK_GLOSSES['health_probe']} "
+                "(not enabled (checks.enabled))") in text
+
+    def test_empty_checks_render_not_evaluated_with_the_errored_phase(
+        self, run_dir, tmp_path
+    ):
+        """An early phase failure leaves the checks list empty: all
+        eight ids render as not evaluated, naming the failed phase and
+        its error (spec A edge case)."""
+        state = self.reportable_state(
+            tmp_path, run_dir, verdict="fail", checks=[], assertions=[],
+            phase_error="the upgrade attempt failed: subject exited 1")
+        text = self.render(tmp_path, run_dir, state)
+        reason = ("the run failed at phase 'upgrade': the upgrade "
+                  "attempt failed: subject exited 1")
+        for check_id in CHECK_IDS:
+            assert (f"- **{check_id}** — not evaluated: "
+                    f"{checks_module.CHECK_GLOSSES[check_id]} "
+                    f"({reason})") in text
+
+    def test_no_upgrade_run_names_the_run_level_reason(self, run_dir,
+                                                        tmp_path):
+        """A run-level reason (``phase: None`` — the no_upgrade clean
+        stop) names the reason itself, not a phase."""
+        state = self.reportable_state(
+            tmp_path, run_dir, verdict="no_upgrade", checks=[],
+            assertions=[])
+        state["verdict_reason"] = \
+            "do-release-upgrade -c reported no new release"
+        text = self.render(tmp_path, run_dir, state)
+        line = next(part for part in text.splitlines()
+                    if part.startswith("- **release_changed**"))
+        assert "not evaluated: " in line
+        assert ("(do-release-upgrade -c reported no new release)") \
+            in line
+
+    def test_every_declared_assertion_is_listed(self, run_dir, tmp_path):
+        assertions = [
+            {"id": "packages_present[0]", "status": "pass",
+             "detail": "'ubuntu-desktop' is installed after the upgrade"},
+            {"id": "packages_absent[1]", "status": "pass",
+             "detail": "'cups' is absent after the upgrade"},
+            {"id": "commands[0]", "status": "fail",
+             "detail": "'lsb_release -cs': exit code 1, expected 0"},
+        ]
+        state = self.reportable_state(
+            tmp_path, run_dir, verdict="fail",
+            checks=all_checks(status="fail", detail_suffix=" broken"),
+            assertions=assertions)
+        text = self.render(tmp_path, run_dir, state)
+        for entry in assertions:
+            assert (f"- **{entry['id']}** — {entry['status']}: "
+                    f"{entry['detail']}") in text
+
+    def test_no_assertions_render_a_note(self, run_dir, tmp_path):
+        state = self.reportable_state(tmp_path, run_dir,
+                                      checks=all_checks(), assertions=[])
+        text = self.render(tmp_path, run_dir, state)
+        assert "## Assertions" in text
+        assert ("No declarative assertions were recorded for this "
+                "run.") in text
+
+    def test_failures_render_as_bullets(self, run_dir, tmp_path):
+        checks = all_checks()
+        checks[1] = {"id": "sources_rewritten", "status": "fail",
+                     "detail": "still reference the base codename "
+                               "'noble'"}
+        state = self.reportable_state(
+            tmp_path, run_dir, verdict="fail", checks=checks,
+            assertions=[{"id": "commands[0]", "status": "fail",
+                         "detail": "exit code 1, expected 0"}])
+        text = self.render(tmp_path, run_dir, state)
+        assert "## Failures" in text
+        assert ("- **sources_rewritten** (check): still reference the "
+                "base codename 'noble'") in text
+        assert "- **commands[0]** (assertion): exit code 1, expected 0" \
+            in text
+
+    def test_no_failures_section_when_nothing_failed(self, run_dir,
+                                                     tmp_path):
+        state = self.reportable_state(
+            tmp_path, run_dir, checks=all_checks(),
+            assertions=[{"id": "essential_preserved", "status": "pass",
+                         "detail": "ok"}])
+        text = self.render(tmp_path, run_dir, state)
+        assert "## Failures" not in text
+
+    @pytest.mark.parametrize("verdict, word", [
+        ("pass", "pass"),
+        ("fail", "fail"),
+        ("no_upgrade", "no upgrade available"),
+        ("stopped", "interrupted"),
+        ("aborted", "aborted"),
+    ])
+    def test_distinct_headers_per_verdict(self, run_dir, tmp_path,
+                                          verdict, word):
+        state = self.reportable_state(tmp_path, run_dir, verdict=verdict)
+        text = self.render(tmp_path, run_dir, state)
+        assert text.startswith(f"# Upgrade verification: {word} — run ")
+
+    def test_reproduce_section_renders_invocation_manifest_and_sha(
+        self, run_dir, tmp_path
+    ):
+        state = self.reportable_state(tmp_path, run_dir)
+        (run_dir / "manifest.yaml").write_text(
+            RICH_MANIFEST_YAML, encoding="utf-8")
+        text = self.render(tmp_path, run_dir, state)
+        reproduce = text.split("## Reproduce", 1)[1]
+        # the recorded CLI invocation (spec A req 12, coordinator Q1)
+        assert ("upgrade-verify run --dir "
+                f"{run_dir.parent}") in reproduce
+        # the archived manifest, fenced as yaml, and its sha256
+        assert "```yaml" in reproduce
+        assert RICH_MANIFEST_YAML.rstrip("\n") in reproduce
+        sha = state["manifest"]["sha256"]
+        assert f"sha256 `{sha}`" in reproduce
+
+    def test_missing_invocation_renders_a_note(self, run_dir, tmp_path):
+        state = self.reportable_state(tmp_path, run_dir)
+        del state["invocation"]  # a run older than the recording
+        text = self.render(tmp_path, run_dir, state)
+        assert "The run did not record its CLI invocation." in text
+
+    def test_reproduce_command_quotes_values_with_spaces(self, run_dir,
+                                                         tmp_path):
+        """The recorded argv renders copy-pasteable: a value containing
+        spaces is quoted, not silently split."""
+        state = self.reportable_state(tmp_path, run_dir)
+        state["invocation"] = ["upgrade-verify", "run", "--arg",
+                               "value with spaces"]
+        text = self.render(tmp_path, run_dir, state)
+        assert "upgrade-verify run --arg 'value with spaces'" in text
+
+    def test_manifest_archive_missing_renders_the_sha_and_a_note(
+        self, run_dir, tmp_path
+    ):
+        state = self.reportable_state(tmp_path, run_dir)
+        # no manifest.yaml written into the run dir
+        text = self.render(tmp_path, run_dir, state)
+        assert ("The manifest archive is missing or unreadable in the "
+                "run directory.") in text
+        assert f"Its recorded sha256 is `{state['manifest']['sha256']}`." \
+            in text
+        assert "```yaml" not in text
+        assert "## Setup" not in text  # nothing to render it from
+
+    def test_unreadable_archive_renders_the_same_note(self, run_dir,
+                                                      tmp_path):
+        """A corrupt archive (invalid UTF-8) must not crash the render —
+        the sha256 + note path is the graceful result."""
+        state = self.reportable_state(tmp_path, run_dir)
+        (run_dir / "manifest.yaml").write_bytes(b"\xff\xfe not utf-8")
+        text = self.render(tmp_path, run_dir, state)
+        assert ("The manifest archive is missing or unreadable in the "
+                "run directory.") in text
+        assert f"Its recorded sha256 is `{state['manifest']['sha256']}`." \
+            in text
+
+    def test_rendering_is_deterministic(self, run_dir, tmp_path):
+        state = self.reportable_state(tmp_path, run_dir,
+                                      checks=all_checks())
+        (run_dir / "manifest.yaml").write_text(
+            RICH_MANIFEST_YAML, encoding="utf-8")
+        first = self.render(tmp_path, run_dir, state)
+        second = self.render(tmp_path, run_dir, state)
+        assert first == second
+
+    def test_no_emoji_anywhere(self, run_dir, tmp_path):
+        state = self.reportable_state(tmp_path, run_dir,
+                                      checks=all_checks(),
+                                      assertions=[{"id": "x", "status":
+                                                   "fail", "detail": "d"}])
+        (run_dir / "manifest.yaml").write_text(
+            RICH_MANIFEST_YAML, encoding="utf-8")
+        text = self.render(tmp_path, run_dir, state)
+        for symbol in ("✓", "✗", "▶"):
+            assert symbol not in text  # status in words, not glyphs
+

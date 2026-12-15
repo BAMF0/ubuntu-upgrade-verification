@@ -50,6 +50,33 @@ MAIN_LOG = (
 
 
 # ---------------------------------------------------------------------------
+# CHECK_GLOSSES: the shared plain-language glosses (the report renders)
+# ---------------------------------------------------------------------------
+
+
+class TestCheckGlosses:
+    def test_keys_are_the_fixed_check_ids_in_order(self):
+        # the report iterates CHECK_IDS and indexes the dict by id —
+        # a missing or extra key would break the renderer
+        assert list(checks.CHECK_GLOSSES) == list(CHECK_IDS)
+
+    def test_every_gloss_is_one_plain_language_line(self):
+        for check_id, gloss in checks.CHECK_GLOSSES.items():
+            assert isinstance(gloss, str) and gloss.strip(), check_id
+            assert "\n" not in gloss
+            assert gloss == gloss.strip()
+
+    def test_the_docstring_keeps_the_summaries_and_the_pointer(self):
+        """The one-line check summaries stay in the docstring, and the
+        docstring points at :data:`CHECK_GLOSSES` (spec-review
+        resolution: one source for the glosses, no bare pointer)."""
+        doc = checks.__doc__
+        assert "CHECK_GLOSSES" in doc
+        assert "1. ``release_changed``" in doc
+        assert "8. ``flavor_seed_preserved``" in doc
+
+
+# ---------------------------------------------------------------------------
 # Check 1: release_changed (incl. expected_target warn vs strict)
 # ---------------------------------------------------------------------------
 

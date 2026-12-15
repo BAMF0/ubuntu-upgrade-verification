@@ -20,7 +20,7 @@ from tests.conftest import (
     write_manifest,
 )
 
-VERBS = ["run", "status", "restore", "compare", "stop", "clean"]
+VERBS = ["run", "status", "restore", "compare", "report", "stop", "clean"]
 GLOBAL_FLAGS = ["--dir", "--manifest", "--pool"]
 
 
@@ -2377,4 +2377,233 @@ class TestRestoreVerb:
         assert cli.main(["restore", "pre", "--dir", str(testing_dir)]) == \
             cli.EXIT_ERROR
         assert "records no LXD project" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# report: render a finished run as self-contained Markdown
+# ---------------------------------------------------------------------------
+
+
+def fabricate_reportable_run(
+    testing_dir: Path,
+    name: str = "noble-lts-2026-12-11T09-00-00",
+    *,
+    verdict: str = "pass",
+    finished: bool = True,
+) -> Path:
+    """A finished run holding everything the report verb reads:
+    ``state.json`` (manifest sha256, recorded invocation, effective
+    sources, verdict), ``result.json`` and the archived
+    ``manifest.yaml`` (INC-4)."""
+    from upgrade_verify import report as report_module
+    from upgrade_verify import state as run_state
+
+    run_dir = testing_dir / "runs" / name
+    run_dir.mkdir(parents=True)
+    (run_dir / "logs").mkdir()
+    manifest_text = (
+        'image: "ubuntu:24.04"\n'
+        "upgrade:\n"
+        "  kind: lts\n"
+        "  upgrader: published\n"
+    )
+    (run_dir / "manifest.yaml").write_text(manifest_text, encoding="utf-8")
+    state = {
+        "schema_version": run_state.STATE_SCHEMA_VERSION,
+        "run_id": name,
+        "invocation": ["upgrade-verify", "run", "--dir", str(testing_dir)],
+        "manifest": {"path": str(testing_dir / "upgrade-test.yaml"),
+                     "sha256": hashlib.sha256(
+                         manifest_text.encode("utf-8")).hexdigest()},
+        "image": "ubuntu:24.04",
+        "project": "uv-tests", "pool": "workshop", "instance": "uv-x",
+        "base_release": "24.04", "base_codename": "noble",
+        "upgrade_kind": "lts", "upgrader": "published",
+        "arch": "amd64",
+        "started_at": "2026-12-11T09:00:00+00:00",
+        "finished_at": "2026-12-11T09:42:00+00:00" if finished else None,
+        "current_phase": "verdict" if finished else "upgrade",
+        "verdict": verdict if finished else None,
+        "phases": [],
+        "checks": [], "assertions": [],
+        "sources": {
+            "requested": {"pockets": None, "components": None,
+                          "ppas": [], "mirror": None, "proxy": None},
+            "effective": {"pockets": ["release", "security", "updates"],
+                          "components": ["main", "restricted"]},
+        },
+    }
+    run_state.write_state(run_dir, state)
+    if finished:
+        result = report_module.build_result(state, run_dir)
+        report_module.write_result(run_state.RunStore(run_dir), result)
+    return run_dir
+
+
+class TestReportVerb:
+    """``report [RUN] [--output FILE]``: resolution and exit codes
+    mirror ``status``; the rendered document is the result."""
+
+    def test_report_help_lists_output_and_the_run_argument(self, capsys):
+        assert cli.main(["report", "--help"]) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert "--output" in out
+        assert "RUN" in out
+
+    def test_renders_the_newest_finished_run_to_stdout(self, tmp_path,
+                                                       capsys):
+        fabricate_reportable_run(tmp_path,
+                                 "noble-lts-2026-12-11T09-00-00")
+        fabricate_reportable_run(tmp_path,
+                                "noble-devel-2026-12-11T10-00-00")
+        assert cli.main(["report", "--dir", str(tmp_path)]) == \
+            cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert out.startswith("# Upgrade verification: ")
+        assert "run noble-devel-2026-12-11T10-00-00" in out
+        assert "run noble-lts-2026-12-11T09-00-00" not in out
+
+    def test_run_argument_selects_by_name_and_prefix(self, tmp_path, capsys):
+        fabricate_reportable_run(tmp_path, "noble-lts-2026-12-11T09-00-00")
+        fabricate_reportable_run(tmp_path, "noble-devel-2026-12-11T10-00-00")
+        for ref in ("noble-lts-2026-12-11T09-00-00", "noble-lts"):
+            assert cli.main(["report", "--dir", str(tmp_path), ref]) == \
+                cli.EXIT_PASS
+            out = capsys.readouterr().out
+            assert "run noble-lts-2026-12-11T09-00-00" in out
+            assert "noble-devel" not in out
+
+    def test_ambiguous_reference_exits_two(self, tmp_path, capsys):
+        fabricate_reportable_run(tmp_path, "noble-lts-2026-12-11T09-00-00")
+        fabricate_reportable_run(tmp_path, "noble-devel-2026-12-11T10-00-00")
+        assert cli.main(["report", "--dir", str(tmp_path), "noble"]) == \
+            cli.EXIT_ERROR
+        assert "ambiguous" in capsys.readouterr().err
+
+    def test_no_runs_at_all_exits_two(self, tmp_path, capsys):
+        assert cli.main(["report", "--dir", str(tmp_path)]) == \
+            cli.EXIT_ERROR
+        assert "no runs found" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("verdict, word", [
+        ("pass", "pass"),
+        ("fail", "fail"),
+        ("no_upgrade", "no upgrade available"),
+        ("stopped", "interrupted"),
+        ("aborted", "aborted"),
+    ])
+    def test_exit_zero_for_every_verdict_with_the_word_in_the_header(
+        self, tmp_path, capsys, verdict, word
+    ):
+        # exit 0 whenever rendered — the verdict is stated, not encoded
+        # in the exit code (spec A req 15)
+        fabricate_reportable_run(tmp_path, verdict=verdict)
+        assert cli.main(["report", "--dir", str(tmp_path)]) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert out.startswith(
+            f"# Upgrade verification: {word} — run ")
+
+    def test_in_progress_run_exits_two_pointing_at_status_watch(
+        self, tmp_path, capsys
+    ):
+        fabricate_reportable_run(tmp_path, finished=False)
+        assert cli.main(["report", "--dir", str(tmp_path)]) == cli.EXIT_ERROR
+        err = capsys.readouterr().err
+        assert "still in progress" in err
+        assert "status --watch" in err
+        assert capsys.readouterr().out == ""
+
+    def test_unreadable_result_exits_two(self, tmp_path, capsys):
+        run_dir = fabricate_reportable_run(tmp_path)
+        (run_dir / "result.json").unlink()
+        assert cli.main(["report", "--dir", str(tmp_path)]) == \
+            cli.EXIT_ERROR
+        err = capsys.readouterr().err
+        assert "result not found" in err
+        # a read failure, not an in-flight refusal
+        assert "status --watch" not in err
+
+    def test_corrupt_state_exits_two(self, tmp_path, capsys):
+        run_dir = fabricate_reportable_run(tmp_path)
+        (run_dir / "state.json").write_text("{oops", encoding="utf-8")
+        assert cli.main(["report", "--dir", str(tmp_path)]) == \
+            cli.EXIT_ERROR
+        assert "not valid JSON" in capsys.readouterr().err
+
+    def test_output_file_writes_the_file_and_prints_nothing(
+        self, tmp_path, capsys
+    ):
+        fabricate_reportable_run(tmp_path)
+        output = tmp_path / "run-report.md"
+        assert cli.main(
+            ["report", "--output", str(output), "--dir", str(tmp_path)]
+        ) == cli.EXIT_PASS
+        # --output FILE: the file carries the report, stdout stays empty
+        assert capsys.readouterr().out == ""
+        text = output.read_text(encoding="utf-8")
+        assert text.startswith("# Upgrade verification: pass — run ")
+        assert "## Reproduce" in text
+
+    def test_output_dash_is_stdout(self, tmp_path, capsys):
+        fabricate_reportable_run(tmp_path)
+        assert cli.main(
+            ["report", "--output", "-", "--dir", str(tmp_path)]
+        ) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        assert out.startswith("# Upgrade verification: ")
+
+    def test_output_with_a_missing_parent_exits_two(self, tmp_path,
+                                                    capsys):
+        fabricate_reportable_run(tmp_path)
+        missing = tmp_path / "no-such-dir" / "report.md"
+        assert cli.main(
+            ["report", "--output", str(missing), "--dir", str(tmp_path)]
+        ) == cli.EXIT_ERROR
+        assert "cannot write" in capsys.readouterr().err
+
+    def test_report_modifies_no_run_artifact(self, tmp_path, capsys):
+        run_dir = fabricate_reportable_run(tmp_path)
+        before = {
+            path.name: path.read_bytes()
+            for path in sorted(run_dir.iterdir()) if path.is_file()
+        }
+        assert cli.main(["report", "--dir", str(tmp_path)]) == cli.EXIT_PASS
+        capsys.readouterr()
+        after = {
+            path.name: path.read_bytes()
+            for path in sorted(run_dir.iterdir()) if path.is_file()
+        }
+        assert after == before  # read-only over the run directory
+
+    def test_quiet_is_a_no_op(self, tmp_path, capsys):
+        fabricate_reportable_run(tmp_path)
+        assert cli.main(["report", "--dir", str(tmp_path)]) == cli.EXIT_PASS
+        plain = capsys.readouterr().out
+        assert cli.main(
+            ["report", "--quiet", "--dir", str(tmp_path)]
+        ) == cli.EXIT_PASS
+        # the rendered document IS the result — --quiet changes nothing
+        assert capsys.readouterr().out == plain
+
+    def test_verbose_writes_the_run_directory_to_stderr_only(
+        self, tmp_path, capsys
+    ):
+        run_dir = fabricate_reportable_run(tmp_path)
+        assert cli.main(
+            ["report", "--verbose", "--dir", str(tmp_path)]
+        ) == cli.EXIT_PASS
+        captured = capsys.readouterr()
+        assert f"run directory: {run_dir.resolve()}" in captured.err
+        assert captured.out.startswith("# Upgrade verification: ")
+
+    def test_report_composes_with_a_manifest_archive_missing(
+        self, tmp_path, capsys
+    ):
+        run_dir = fabricate_reportable_run(tmp_path)
+        (run_dir / "manifest.yaml").unlink()
+        assert cli.main(["report", "--dir", str(tmp_path)]) == cli.EXIT_PASS
+        out = capsys.readouterr().out
+        # sha256 + the archive-missing note; still exit 0
+        assert "manifest archive is missing" in out
+        assert "sha256" in out
 

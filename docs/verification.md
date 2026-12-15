@@ -42,6 +42,14 @@ The fixed ids (selectable via `checks.enabled`, in this order):
 Disabled checks (`checks.enabled`) are recorded as `skipped` and never fail
 the run.
 
+The [`report`](commands.md#report) verb renders each of these checks with
+its status, a fixed plain-language gloss (the module's `CHECK_GLOSSES`
+mapping — one sentence per check id, the same source the tool's own
+reference documentation keeps) and the run-specific detail recorded in
+`result.json`, so a reader without tool knowledge can follow a run's
+verification. Checks the run never evaluated render as `not evaluated`
+with the phase that failed.
+
 ## Declarative assertions
 
 Each assertion is reported individually with a pass/fail/skipped status
@@ -114,3 +122,7 @@ the provenance to cite), the `base`/`target` releases, the upgrader command
 record, the attempt count, and every check and assertion with its status and
 detail. See [commands.md](commands.md#run-artifacts) for the full field
 list and the run directory layout.
+
+The [`report`](commands.md#report) verb renders the same records (plus
+`state.json` and the archived `manifest.yaml`) as a self-contained
+Markdown document for a ticket or an attached file.

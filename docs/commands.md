@@ -6,9 +6,9 @@ upgrade-verify [--dir DIR] [--manifest PATH] [--pool POOL]
 upgrade-verify --version
 ```
 
-Verbs: `init`, `run`, `status`, `restore`, `compare`, `stop`, `clean`. The global
-flags are accepted **before or after the verb**; a value given after the
-verb wins.
+Verbs: `init`, `run`, `status`, `restore`, `compare`, `report`, `stop`, `clean`.
+The global flags are accepted **before or after the verb**; a value given
+after the verb wins.
 
 | Global flag | Meaning |
 |---|---|
@@ -16,7 +16,7 @@ verb wins.
 | `--manifest PATH` | Path to the manifest (default: `DIR/upgrade-test.yaml`). |
 | `--pool POOL` | LXD storage pool for the tool project (default: `$UPV_POOL`, then `config.toml`, then the host default — see [configuration.md](configuration.md#storage-pool-resolution)). |
 | `--quiet` | Suppress progress narration on stdout while keeping every command's **result** output and all errors (errors are on stderr regardless). The per-verb effects are listed below the table. |
-| `--verbose` | Add diagnostics on **stderr only** — stdout, including machine output such as `status --json`, never changes. `run` writes its resolved plan (the same block `run --dry-run` prints) before executing, and every verb logs one line: `run directory: <abs path>` for `status`/`restore`/`compare` and run-scoped `clean`, `testing directory: <abs path>` for `run` and the whole-project `clean --all`/`--force` (no run is resolved there). |
+| `--verbose` | Add diagnostics on **stderr only** — stdout, including machine output such as `status --json`, never changes. `run` writes its resolved plan (the same block `run --dry-run` prints) before executing, and every verb logs one line: `run directory: <abs path>` for `status`/`restore`/`compare`/`report` and run-scoped `clean`, `testing directory: <abs path>` for `run` and the whole-project `clean --all`/`--force` (no run is resolved there). |
 | `--version` | Print `upgrade-verify <version>` and exit 0 (main parser only — not repeated on the verbs). |
 
 `--quiet` affects each verb as follows:
@@ -26,8 +26,8 @@ verb wins.
   still prints the final summary (the `no_upgrade` lines stay).
 - `clean` prints nothing on success. The exit code carries the outcome. A
   `--dry-run` listing is the requested result and is never suppressed.
-- `status`, `compare` and `restore` are unaffected, because their printed
-  output is the result.
+- `status`, `compare`, `restore` and `report` are unaffected, because their
+  printed output is the result.
 
 `--quiet` and `--verbose` are mutually exclusive; giving both is a usage error
 (exit 2).
@@ -36,9 +36,9 @@ verb wins.
 
 | Code | Meaning |
 |---|---|
-| `0` | Success: `run` finished with verdict `pass` or `no_upgrade`; `status`/`compare` produced their output; `stop` recorded its request (including `--wait` seeing the run finish); `clean` finished (including an idempotent nothing-to-do). |
+| `0` | Success: `run` finished with verdict `pass` or `no_upgrade`; `status`/`compare` produced their output; `stop` recorded its request (including `--wait` seeing the run finish); `clean` finished (including an idempotent nothing-to-do); `report` rendered a finished run — **any** verdict, pass or fail alike. |
 | `1` | `run` finished with verdict `fail` (or the defensive `aborted`), or with verdict `stopped` — a stop requested via [`stop`](#stop) or Ctrl-C; a stopped run is a normal finished run, never a pass. |
-| `2` | Tool or usage error: invalid manifest, LXD unreachable, untrusted client, a pool that cannot snapshot/restore, an unreadable run, a missing snapshot, an ambiguous run reference, a stale (dead-pid) run for `stop`… |
+| `2` | Tool or usage error: invalid manifest, LXD unreachable, untrusted client, a pool that cannot snapshot/restore, an unreadable run, an in-progress run for `report`, a missing snapshot, an ambiguous run reference, a stale (dead-pid) run for `stop`… |
 
 ## `init`
 
@@ -298,6 +298,55 @@ added/removed/upgraded. Exits 0 whether or not anything changed — a diff is
 a result, not a failure; exit 2 only when the run or its states cannot be
 resolved. `--json` prints the machine-readable form.
 
+## `report`
+
+```
+upgrade-verify report [--output FILE] [RUN]
+```
+
+Renders a **finished** run as a self-contained Markdown document — for a
+JIRA/Mattermost comment or an attached file. A teammate with no access to
+the testing directory can read what was tested and how to reproduce it:
+
+- a header naming the verdict in words — `pass`, `fail`, `no upgrade
+  available`, `interrupted` (the `stopped` verdict) and `aborted`;
+- a **Tested** line (image, base → target with codenames, upgrade kind,
+  upgrader type, architecture), a **Run** line (run id, start timestamp,
+  tool version, duration) and — when the run captured one — a **Subject**
+  line (the tested subject's identity);
+- a **Setup** section listing what the manifest prepared — flavour,
+  packages, hooks, and the **effective** apt sources read back from the
+  instance (from `state.json`'s `sources.effective` record, not the
+  manifest's request) — with each category appearing only when the
+  manifest sets it; a default-only manifest renders no Setup section;
+- a **Checks** section: all eight fixed checks in their fixed order, each
+  with its status, a fixed plain-language gloss and the run-specific
+  detail recorded in `result.json`; checks the run never evaluated
+  (an early phase failure) render as `not evaluated` with the phase that
+  failed;
+- an **Assertions** section listing every declared assertion with its
+  status and detail;
+- a **Failures** section, only when a check or assertion failed, with
+  the details reproduced as-is;
+- a **Reproduce** section: the run's recorded CLI invocation, the
+  archived `manifest.yaml` and its sha256. A missing archive renders the
+  sha256 plus a note instead of failing.
+
+Read-only: `report` touches no run artifact and never contacts LXD. The
+output is deterministic — rendering the same run twice produces
+byte-identical Markdown.
+
+- **RUN** resolves like every other verb (exact name or unambiguous
+  prefix; default: the newest run in the testing directory).
+- **`--output FILE`** writes the report to `FILE` and prints nothing to
+  stdout; `--output -` (the default) writes to stdout. A missing parent
+  directory is a tool error (exit 2).
+- Exit `0` whenever a report was rendered — regardless of the verdict.
+  Exit `2` when the run, its `state.json` or its `result.json` cannot be
+  read, or when the run is still in progress (the error points at
+  [`status --watch`](#status) instead).
+- `--quiet` is a no-op: the rendered document is the result.
+
 ## `stop`
 
 ```
@@ -429,7 +478,9 @@ between the kind and the timestamp, e.g.
   phase it belongs to, except a clean-stop reason (`stopped`,
   `no_upgrade`), which is run-level and carries `"phase": null` — no
   phase is at fault there (only a Ctrl-C additionally fails the
-  in-flight phase with the interrupt error).
+  in-flight phase with the interrupt error). Together with `state.json`
+  and the archived `manifest.yaml`, this file is the [`report`](#report)
+  verb's input.
 - **`stop-requested`** — the `stop` verb's marker (inc. "stop"):
   existence-only, recording the first request's timestamp. The pipeline
   observes it at its checkpoints and ends the run with verdict
@@ -484,6 +535,8 @@ More targeted invocations:
 
 ```
 upgrade-verify status --json                 # a run's state.json, machine-readable (once, with --watch)
+upgrade-verify report                        # the newest finished run as Markdown, on stdout
+upgrade-verify report --output run.md        # …written to a file instead
 upgrade-verify run --quiet                   # no live checklist or banner — just the final summary
 upgrade-verify run --verbose                 # the resolved plan and diagnostics, on stderr
 upgrade-verify stop --wait                   # request the newest run to stop; wait for its verdict

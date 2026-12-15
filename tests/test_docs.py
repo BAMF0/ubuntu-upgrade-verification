@@ -38,7 +38,8 @@ DOC_PAGES = (
 )
 
 #: Every verb the CLI implements, and every flag it accepts.
-VERBS = ("init", "run", "status", "restore", "compare", "stop", "clean")
+VERBS = ("init", "run", "status", "restore", "compare", "report", "stop",
+         "clean")
 FLAGS = (
     "--dir", "--manifest", "--pool",          # global
     "--version", "--quiet", "--verbose",     # global
@@ -48,6 +49,7 @@ FLAGS = (
     "--watch",                                # status
     "--json",                                 # status / compare
     "--remove-newer-snapshots", "--run",      # restore
+    "--output",                               # report
     "--wait",                                 # stop
     "--all", "--force",                       # clean; --force shared with init
 )

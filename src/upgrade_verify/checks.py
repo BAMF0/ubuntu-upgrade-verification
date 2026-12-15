@@ -15,7 +15,9 @@ for ``dpkg --audit``, the final attempt's archived ``main.log`` text, an
 ``exec_fn`` for the live assertion commands) and passes it in, so the
 whole module is unit-testable without LXD.
 
-Checks:
+Checks (one-line summaries; their plain-language report glosses live in
+:data:`CHECK_GLOSSES` below — the single mapping the ``report`` verb
+renders, kept alongside this list so the two cannot drift):
 
 1. ``release_changed`` — the release actually changed from the base to
    the target the upgrader intended (the ``Upgrading from X to Y``
@@ -54,6 +56,42 @@ STATUS_SKIPPED = "skipped"
 #: Signature of the live-command runner the assertions receive: the
 #: pipeline passes ``lambda argv: lxd.run_command(instance, argv)``.
 ExecFn = Callable[[list[str]], Any]
+
+#: One plain-language sentence per fixed check id (the report's Checks
+#: section renders each gloss next to the check's status and run
+#: detail, so a reader needs no tool knowledge to follow a run). Keyed
+#: — and ordered — by the fixed :data:`~upgrade_verify.manifest.CHECK_IDS`.
+CHECK_GLOSSES: dict[str, str] = {
+    "release_changed": (
+        "the release actually changed from the base to the target the "
+        "upgrader intended"
+    ),
+    "sources_rewritten": (
+        "the post-upgrade apt sources reference the resulting codename "
+        "and no longer the base codename"
+    ),
+    "packages_clean": (
+        "dpkg --audit reports no problems and no package is stuck "
+        "unpacked, half-configured or half-installed"
+    ),
+    "reboots_ok": (
+        "both stop/start reboot emulations completed"
+    ),
+    "health_probe": (
+        "the post-reboot health probe passed"
+    ),
+    "upgrade_log_clean": (
+        "no ERROR or CRITICAL lines appear in the final attempt's "
+        "archived main.log"
+    ),
+    "assertions_pass": (
+        "every declarative assertion declared in the manifest passed"
+    ),
+    "flavor_seed_preserved": (
+        "the flavour's seed metapackage is still installed after the "
+        "upgrade"
+    ),
+}
 
 
 @dataclass(frozen=True)

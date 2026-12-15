@@ -66,6 +66,16 @@ with [SemVer](https://semver.org/spec/v2.0.0.html).
   gains the tool version, and `state.json` records the run's own CLI
   invocation — every flag and value as given, global flags before or
   after the verb included.
+- **Added** — `upgrade-verify report`: renders a finished run as a
+  self-contained Markdown document for a ticket or an attached file —
+  the verdict in words, Tested/Run/Subject lines, a Setup section
+  (flavour with its seeded-image cache provenance, packages, hooks and
+  the effective apt sources read back from the instance), all eight
+  fixed checks with a plain-language gloss each, every declared
+  assertion, a Failures section when something failed, and a Reproduce
+  section with the recorded CLI invocation and the archived manifest.
+  Read-only, deterministic, any verdict; `--output FILE` writes to a
+  file instead of stdout.
 
 ## 1.0.0 — 2026-12-11
 
