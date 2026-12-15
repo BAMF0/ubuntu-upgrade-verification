@@ -20,7 +20,7 @@ from upgrade_verify import lxd
 from upgrade_verify import manifest as manifest_module
 from upgrade_verify import pipeline, sources as sources_module
 from upgrade_verify import state as state_module
-from upgrade_verify.manifest import PackagesBlock, SourcesBlock, Toggles
+from upgrade_verify.manifest import PackagesBlock, SourcesBlock
 from tests import fake_lxd
 from tests.conftest import (
     FIXTURES,
@@ -1233,7 +1233,9 @@ class TestPreconditionsSources:
     def test_applies_changes_and_records_requested_and_effective_sets(
         self, tmp_path: Path
     ):
-        block = SourcesBlock(pockets=Toggles(disable=["backports"]))
+        # the effective set drops backports: the file's pocket set
+        # becomes exactly the requested list
+        block = SourcesBlock(pockets=["release", "updates", "security"])
 
         def set_sources(m):
             m.sources = block
@@ -1246,13 +1248,14 @@ class TestPreconditionsSources:
             tmp_path, set_sources, instance_kwargs=instance_kwargs)
         pipeline._BEHAVIOURS["preconditions"](ctx)
 
-        # the rewritten file was pushed and drops the disabled pocket
+        # the rewritten file was pushed and holds exactly the set
         pushed = instance.files.pushed[sources_module.APT_SOURCES_PATH]
         assert "noble-backports" not in pushed
         assert "noble-updates" in pushed
         # requested + effective sets recorded for the JSON result
-        assert ctx.state["sources"]["requested"]["pockets"]["disable"] \
-            == ["backports"]
+        assert ctx.state["sources"]["requested"]["pockets"] \
+            == ["release", "updates", "security"]
+        assert ctx.state["sources"]["requested"]["components"] is None
         assert ctx.state["sources"]["effective"]["pockets"] \
             == ["release", "security", "updates"]
         assert ctx.state["sources"]["effective"]["components"] == [
@@ -1263,6 +1266,32 @@ class TestPreconditionsSources:
         after = (store.logs_path / "sources.after.txt").read_text(encoding="utf-8")
         assert "noble-backports" in before
         assert "noble-backports" not in after
+
+    def test_component_set_is_applied_and_recorded(self, tmp_path: Path):
+        block = SourcesBlock(components=["main", "universe"])
+
+        def set_sources(m):
+            m.sources = block
+
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+            fake_lxd.FakeExecResult(0, render_with(block)),
+        ]}
+        ctx, store, instance = preconditions_env(
+            tmp_path, set_sources, instance_kwargs=instance_kwargs)
+        pipeline._BEHAVIOURS["preconditions"](ctx)
+
+        pushed = instance.files.pushed[sources_module.APT_SOURCES_PATH]
+        components_lines = [line for line in pushed.splitlines()
+                            if line.startswith("Components:")]
+        assert components_lines == ["Components: main universe",
+                                    "Components: main universe"]
+        assert ctx.state["sources"]["requested"]["pockets"] is None
+        assert ctx.state["sources"]["requested"]["components"] \
+            == ["main", "universe"]
+        assert ctx.state["sources"]["effective"]["components"] == [
+            "main", "universe",
+        ]
 
     def test_without_requests_nothing_is_written_but_sets_are_recorded(
         self, tmp_path: Path
@@ -1278,7 +1307,8 @@ class TestPreconditionsSources:
         assert ctx.state["sources"]["effective"]["pockets"] == [
             "backports", "release", "security", "updates",
         ]
-        assert ctx.state["sources"]["requested"]["pockets"]["enable"] == []
+        assert ctx.state["sources"]["requested"]["pockets"] is None
+        assert ctx.state["sources"]["requested"]["components"] is None
 
     def test_proxy_is_pushed_as_an_apt_conf_snippet(self, tmp_path: Path):
         def set_proxy(m):
@@ -1360,7 +1390,7 @@ class TestPreconditionsSources:
         a clean PhaseError, not a cryptic raw API exception."""
         from upgrade_verify import lxd as lxd_module
 
-        block = SourcesBlock(pockets=Toggles(disable=["backports"]))
+        block = SourcesBlock(pockets=["release", "updates", "security"])
 
         def set_sources(m):
             m.sources = block

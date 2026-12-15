@@ -29,16 +29,11 @@ upgrade:
   args: ["--allow-third-party"]    # extra argv, appended verbatim
 flavor: ubuntu-desktop             # optional flavour profile id
 sources:
-  pockets:
-    enable: [updates]              # additive pocket toggles
-    disable: []                    # (suites like -updates/-security/-backports)
-  components:
-    enable: [universe]
-    disable: []
+  pockets: [release, updates, security]   # the complete set; omit → image default
+  components: [main, restricted, universe, multiverse]
   ppas: []                         # e.g. "ppa:ubuntu-toolchain-r/test"
   mirror: ~                        # archive mirror override
   proxy: ~                         # apt proxy (written as an apt conf snippet)
-  replace: false                   # true → the enable lists are authoritative
 packages:
   install: []                      # additive beyond the flavour seed
   remove: []
@@ -164,14 +159,18 @@ Applied to the instance's deb822 file
 (`/etc/apt/sources.list.d/ubuntu.sources`; the legacy one-line
 `sources.list` layout is not supported):
 
-- **`pockets.enable`/`pockets.disable`** — additive toggles. The pocket
+- **`pockets`** — the complete pocket set the instance must have: missing
+  suites are added, suites outside the list are removed. The pocket
   `release` is the bare codename suite; every other pocket `p` is the
-  `<codename>-<p>` suite. Enabling targets the canonical stanza (`security`
+  `<codename>-<p>` suite. Adding targets the canonical stanza (`security`
   → the `security.ubuntu.com` stanza, anything else → the
-  `archive.ubuntu.com`/`ports.ubuntu.com` stanza); disabling removes the
-  suite from every stanza. The same name in both lists is invalid.
-- **`components.enable`/`components.disable`** — additive, applied to every
-  stanza that declares `Components`.
+  `archive.ubuntu.com`/`ports.ubuntu.com` stanza); removal drops the suite
+  from every stanza, and a stanza left without suites disappears. Omit the
+  field to keep the image's set. Valid values: `release`, `updates`,
+  `security`, `backports`, `proposed`.
+- **`components`** — the complete component set: every stanza that declares
+  `Components` gets exactly this list. Omit the field to keep the image's
+  set. Valid values: `main`, `restricted`, `universe`, `multiverse`.
 - **`ppas`** — added via `add-apt-repository --yes --no-update` inside the
   instance (`software-properties-common` is installed first when missing).
 - **`mirror`** — rewrites the URIs of the official Ubuntu stanzas
@@ -179,11 +178,11 @@ Applied to the instance's deb822 file
 - **`proxy`** — written as an apt conf snippet to
   `/etc/apt/apt.conf.d/99upgrade-verify-proxy` (both `Acquire::http::Proxy`
   and `Acquire::https::Proxy`).
-- **`replace: true`** — authoritative mode: the `enable` lists (plus the
-  `release` pocket) *are* the complete set; every unlisted suite and
-  component is dropped, and stanzas emptied of suites disappear. Any
-  `disable` list is invalid in this mode (replace rewrites the stanza set
-  wholesale, so "disable" is meaningless there).
+
+Both `pockets` and `components` are effective-set lists: when present,
+each must be a non-empty list of unique, known values — there is no
+additive form, and an absent field (not an empty list) is how the image's
+set is left untouched.
 
 The instance's sources are snapshotted to `logs/sources.before.txt` /
 `.after.txt`, and the effective pocket/component set is read back and
@@ -250,10 +249,11 @@ logs, then re-runs the subject.
 ## Validation rules (all enforced before any LXD call)
 
 Unknown keys anywhere are rejected with the valid field list (with dedicated
-hints for `frontend` and any pool/storage field); the `kind`/`upgrader`
-matrix above; `local` iff `upgrader: local`; `replace: true` + any `disable`
-invalid; the same name in both `enable` and `disable` invalid; hook phases
-must be known; `checks.enabled` must be `all` or a list of known, non-empty
+hints for `frontend`, any pool/storage field, and the removed `sources`
+toggles/`replace`); the `kind`/`upgrader` matrix above; `local` iff
+`upgrader: local`; `sources.pockets` / `sources.components`, when present,
+must be non-empty, duplicate-free lists of known values; hook phases must
+be known; `checks.enabled` must be `all` or a list of known, non-empty
 ids; durations must parse; `retries` must be a non-negative integer; the
 image reference syntax above; and for `upgrader: local` the
 `DistUpgrade.cfg` `Sources:From` check. Errors print one path-precise line

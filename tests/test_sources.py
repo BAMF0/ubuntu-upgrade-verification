@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 
 from upgrade_verify import sources
-from upgrade_verify.manifest import SourcesBlock, Toggles
+from upgrade_verify.manifest import SourcesBlock
 from tests.conftest import FIXTURES
 
 #: The stock noble-image deb822 file (two stanzas, comment blocks).
@@ -111,70 +111,76 @@ class TestParse:
 
 
 class TestPockets:
-    def test_enable_adds_the_suite_to_the_archive_stanza(self):
+    def test_set_adds_missing_and_removes_extra_suites(self):
+        # the fixture image has release/updates/backports in the
+        # archive stanza and security in its own stanza
         stanzas = transform(FIXTURE, SourcesBlock(
-            pockets=Toggles(enable=["proposed"])))
-        assert stanzas[0].fields["Suites"] == [
-            "noble", "noble-updates", "noble-backports", "noble-proposed",
-        ]
+            pockets=["release", "updates", "security"]))
+        assert stanzas[0].fields["Suites"] == ["noble", "noble-updates"]
         assert stanzas[1].fields["Suites"] == ["noble-security"]
 
-    def test_enable_targets_official_stanzas_not_the_security_one(self):
+    def test_set_adds_a_missing_pocket_to_the_canonical_stanza(self):
+        # proposed is missing from both stanzas; it lands on the
+        # archive stanza (the canonical target for non-security pockets)
         stanzas = transform(BARE + SECURITY, SourcesBlock(
-            pockets=Toggles(enable=["proposed"])))
+            pockets=["release", "updates", "security", "proposed"]))
         assert stanzas[0].fields["Suites"] == [
             "noble", "noble-updates", "noble-proposed",
         ]
         assert stanzas[1].fields["Suites"] == ["noble-security"]
 
-    def test_enable_security_falls_back_to_the_first_stanza(self):
+    def test_set_adding_a_missing_pocket_on_the_bare_file(self):
         stanzas = transform(BARE, SourcesBlock(
-            pockets=Toggles(enable=["security"])))
+            pockets=["release", "updates", "proposed"]))
         assert stanzas[0].fields["Suites"] == [
-            "noble", "noble-updates", "noble-security",
+            "noble", "noble-updates", "noble-proposed",
         ]
 
-    def test_enable_existing_pocket_changes_nothing(self):
+    def test_set_adds_security_via_the_first_stanza_when_no_security_host(self):
+        stanzas = transform(BARE, SourcesBlock(pockets=["security"]))
+        # add-then-filter: the suite was missing, added to the only
+        # stanza, and the unlisted suites were removed from it
+        assert stanzas[0].fields["Suites"] == ["noble-security"]
+
+    def test_set_adding_a_missing_pocket_and_emptying_another_stanza(self):
+        # proposed is missing (added), the security stanza's suite is
+        # unlisted (stanza emptied and dropped)
+        stanzas = transform(FIXTURE, SourcesBlock(
+            pockets=["release", "updates", "proposed"]))
+        assert len(stanzas) == 1
+        assert stanzas[0].fields["Suites"] == [
+            "noble", "noble-updates", "noble-proposed",
+        ]
+
+    def test_set_drops_a_stanza_the_filter_empties(self):
+        stanzas = transform(FIXTURE, SourcesBlock(pockets=["updates"]))
+        # the security stanza's only suite was not in the set
+        assert len(stanzas) == 1
+        assert stanzas[0].fields["Suites"] == ["noble-updates"]
+
+    def test_set_equal_to_the_image_leaves_the_file_unchanged(self):
         stanzas = parse(FIXTURE)
         changed = sources.transform_sources(
-            stanzas, "noble", SourcesBlock(pockets=Toggles(enable=["updates"])))
+            stanzas, "noble",
+            SourcesBlock(pockets=["release", "updates", "security",
+                                  "backports"]))
         assert changed is False
         assert stanzas[0].fields["Suites"] == [
             "noble", "noble-updates", "noble-backports",
         ]
-
-    def test_enable_the_release_pocket_restores_the_bare_suite(self):
-        stanzas = transform(BARE, SourcesBlock(
-            pockets=Toggles(disable=["release"])))
-        assert stanzas[0].fields["Suites"] == ["noble-updates"]
-
-    def test_enable_with_no_stanzas_at_all_is_an_error(self):
-        with pytest.raises(sources.SourcesError, match="no stanza"):
-            sources.transform_sources(
-                parse(""), "noble",
-                SourcesBlock(pockets=Toggles(enable=["updates"])))
-
-    def test_disable_removes_the_suite_from_every_stanza(self):
-        stanzas = transform(FIXTURE, SourcesBlock(
-            pockets=Toggles(disable=["updates"])))
-        assert stanzas[0].fields["Suites"] == ["noble", "noble-backports"]
         assert stanzas[1].fields["Suites"] == ["noble-security"]
 
-    def test_disabling_the_only_suite_drops_the_stanza(self):
-        stanzas = transform(FIXTURE, SourcesBlock(
-            pockets=Toggles(disable=["security"])))
-        assert len(stanzas) == 1
-        assert stanzas[0].fields["Suites"] == [
-            "noble", "noble-updates", "noble-backports",
-        ]
-
-    def test_a_pocket_in_both_enable_and_disable_is_rejected(self):
-        with pytest.raises(sources.SourcesError,
-                           match="'updates' appears in both"):
+    def test_set_with_no_stanzas_at_all_is_an_error(self):
+        with pytest.raises(sources.SourcesError, match="no stanza"):
             sources.transform_sources(
-                parse(FIXTURE), "noble",
-                SourcesBlock(pockets=Toggles(enable=["updates"],
-                                              disable=["updates"])))
+                parse(""), "noble", SourcesBlock(pockets=["updates"]))
+
+    def test_pocket_set_result_reads_back_exactly(self):
+        stanzas = transform(FIXTURE, SourcesBlock(
+            pockets=["release", "updates", "security"]))
+        assert sources.effective_sets(stanzas, "noble")["pockets"] == [
+            "release", "security", "updates",
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -183,34 +189,43 @@ class TestPockets:
 
 
 class TestComponents:
-    def test_enable_adds_to_every_stanza_with_components(self):
-        stanzas = transform(BARE + SECURITY, SourcesBlock(
-            components=Toggles(enable=["universe", "multiverse"])))
-        assert stanzas[0].fields["Components"] == [
-            "main", "universe", "multiverse",
-        ]
-        assert stanzas[1].fields["Components"] == [
-            "main", "universe", "multiverse",
-        ]
-
-    def test_disable_removes_from_every_stanza(self):
+    def test_set_is_exact_for_every_stanza_with_components(self):
         stanzas = transform(FIXTURE, SourcesBlock(
-            components=Toggles(disable=["universe"])))
+            components=["main", "universe"]))
         for stanza in stanzas:
-            assert stanza.fields["Components"] == ["main", "restricted",
-                                                   "multiverse"]
+            assert stanza.fields["Components"] == ["main", "universe"]
 
-    def test_a_component_in_both_enable_and_disable_is_rejected(self):
-        with pytest.raises(sources.SourcesError,
-                           match="'universe' appears in both"):
-            sources.transform_sources(
-                parse(FIXTURE), "noble",
-                SourcesBlock(components=Toggles(enable=["universe"],
-                                                disable=["universe"])))
+    def test_set_preserves_the_author_order(self):
+        stanzas = transform(BARE + SECURITY, SourcesBlock(
+            components=["multiverse", "main"]))
+        assert stanzas[0].fields["Components"] == ["multiverse", "main"]
+        assert stanzas[1].fields["Components"] == ["multiverse", "main"]
+
+    def test_set_leaves_stanzas_without_a_components_field_alone(self):
+        no_components = (
+            "\nTypes: deb\n"
+            "URIs: http://example.com/repo/\n"
+            "Suites: noble\n"
+        )
+        stanzas = transform(BARE + no_components, SourcesBlock(
+            components=["main"]))
+        assert stanzas[0].fields["Components"] == ["main"]
+        assert "Components" not in stanzas[1].fields
+
+    def test_set_equal_to_the_image_leaves_the_file_unchanged(self):
+        stanzas = parse(FIXTURE)
+        changed = sources.transform_sources(
+            stanzas, "noble",
+            SourcesBlock(components=["main", "universe", "restricted",
+                                     "multiverse"]))
+        assert changed is False
+        assert stanzas[0].fields["Components"] == [
+            "main", "universe", "restricted", "multiverse",
+        ]
 
 
 # ---------------------------------------------------------------------------
-# Mirror / replace
+# Mirror / combined requests
 # ---------------------------------------------------------------------------
 
 
@@ -229,22 +244,42 @@ class TestMirror:
         assert stanzas[0].fields["URIs"] == ["http://m.example/u/"]
 
 
-class TestReplace:
-    def test_replace_keeps_only_the_enabled_sets(self):
-        stanzas = transform(FIXTURE, SourcesBlock(
-            pockets=Toggles(enable=["updates"]),
-            components=Toggles(enable=["main", "universe"]),
-            replace=True))
-        # the security stanza's only suite was not in the allowed set
-        assert len(stanzas) == 1
+class TestCombinedRequests:
+    def test_pockets_components_and_mirror_compose(self):
+        stanzas = transform(FIXTURE + PPA_STANZA, SourcesBlock(
+            pockets=["release", "updates", "security"],
+            components=["main", "restricted"],
+            mirror="http://mirror.example.com/ubuntu"))
+        # the PPA stanza survives the pocket set: its `noble` suite is
+        # the release pocket
+        assert len(stanzas) == 3
         assert stanzas[0].fields["Suites"] == ["noble", "noble-updates"]
-        assert stanzas[0].fields["Components"] == ["main", "universe"]
+        assert stanzas[0].fields["Components"] == ["main", "restricted"]
+        assert stanzas[0].fields["URIs"] == ["http://mirror.example.com/ubuntu/"]
+        assert stanzas[1].fields["Suites"] == ["noble-security"]
+        assert stanzas[1].fields["Components"] == ["main", "restricted"]
+        assert stanzas[1].fields["URIs"] == ["http://mirror.example.com/ubuntu/"]
+        assert stanzas[2].fields["Suites"] == ["noble"]
+        assert stanzas[2].fields["Components"] == ["main", "restricted"]
+        assert stanzas[2].fields["URIs"] == [
+            "https://ppa.launchpadcontent.net/owner/name/ubuntu",
+        ]
 
-    def test_replace_with_no_pocket_enables_keeps_the_release_suite(self):
-        stanzas = transform(BARE, SourcesBlock(
-            components=Toggles(enable=["main"]), replace=True))
-        assert stanzas[0].fields["Suites"] == ["noble"]
-        assert stanzas[0].fields["Components"] == ["main"]
+    def test_ppas_and_proxy_are_not_the_transforms_business(self):
+        # ppas/proxy never touch the stanzas; the pipeline executes/
+        # pushes them separately
+        stanzas = parse(FIXTURE)
+        changed = sources.transform_sources(
+            stanzas, "noble",
+            SourcesBlock(ppas=["ppa:owner/name"], proxy="http://p:3128"))
+        assert changed is False
+        assert stanzas == parse(FIXTURE)
+
+    def test_no_requests_at_all_change_nothing(self):
+        stanzas = parse(FIXTURE)
+        assert sources.transform_sources(
+            stanzas, "noble", SourcesBlock()) is False
+        assert stanzas == parse(FIXTURE)
 
 
 # ---------------------------------------------------------------------------
@@ -260,7 +295,7 @@ class TestEffectiveSets:
         }
 
     def test_read_back_reflects_applied_changes(self):
-        block = SourcesBlock(pockets=Toggles(disable=["backports"]))
+        block = SourcesBlock(pockets=["release", "updates", "security"])
         stanzas = parse(FIXTURE)
         sources.transform_sources(stanzas, "noble", block)
         assert sources.effective_sets(stanzas, "noble") == {
@@ -279,24 +314,31 @@ class TestEffectiveSets:
 
 class TestRequestRecording:
     def test_requested_changes_mirror_the_block(self):
-        block = SourcesBlock(pockets=Toggles(enable=["updates"]),
+        block = SourcesBlock(pockets=["release", "updates"],
                              mirror="http://m.example/ubuntu/")
         assert sources.requested_changes(block) == {
-            "pockets": {"enable": ["updates"], "disable": []},
-            "components": {"enable": [], "disable": []},
+            "pockets": ["release", "updates"],
+            "components": None,
             "ppas": [],
             "mirror": "http://m.example/ubuntu/",
             "proxy": None,
-            "replace": False,
+        }
+
+    def test_absent_sets_record_as_none(self):
+        # None records "field absent → image default", distinct from
+        # an (invalid) empty list
+        assert sources.requested_changes(SourcesBlock()) == {
+            "pockets": None,
+            "components": None,
+            "ppas": [],
+            "mirror": None,
+            "proxy": None,
         }
 
     def test_has_requests(self):
         assert not sources.has_requests(SourcesBlock())
-        assert sources.has_requests(SourcesBlock(replace=True))
-        assert sources.has_requests(SourcesBlock(
-            pockets=Toggles(enable=["updates"])))
-        assert sources.has_requests(SourcesBlock(
-            components=Toggles(disable=["universe"])))
+        assert sources.has_requests(SourcesBlock(pockets=["updates"]))
+        assert sources.has_requests(SourcesBlock(components=["main"]))
         assert sources.has_requests(SourcesBlock(ppas=["ppa:o/n"]))
         assert sources.has_requests(SourcesBlock(mirror="http://m/"))
         assert sources.has_requests(SourcesBlock(proxy="http://p:3128"))

@@ -38,6 +38,13 @@ with [SemVer](https://semver.org/spec/v2.0.0.html).
   interactively; bad flag values exit 2 with the validator's
   path-precise error). Output is lean (only the chosen fields) or, with
   `--annotated`, the full commented template. `init` never touches LXD.
+- **Changed** — the `sources` vocabulary is now effective-set lists.
+  `sources.pockets` and `sources.components` each name the complete set
+  the instance must have: the transform adds missing suites/components
+  and removes extra ones, and a stanza left without suites disappears.
+  Omit a field to keep the image's set; when present each list must be
+  non-empty and free of duplicates; the old additive `enable`/`disable`
+  toggles and `replace` are rejected with migration hints.
 
 ## 1.0.0 — 2026-12-11
 

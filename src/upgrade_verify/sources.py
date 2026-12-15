@@ -7,18 +7,18 @@ module is the *pure* transformation engine for that file — parsing,
 rendering, the manifest's sources block semantics, and the effective-set
 read-back:
 
-* ``pockets``: additive ``enable``/``disable`` of pockets. The pocket
-  ``release`` is the bare codename suite; every other pocket ``p`` is
-  the ``<codename>-<p>`` suite. Enabling targets the canonical stanza
-  (``security`` → the ``security.ubuntu.com`` stanza, anything else →
-  the ``archive.ubuntu.com``/``ports.ubuntu.com`` stanza, each falling
-  back to the first field-bearing stanza); disabling removes the suite
-  from every stanza.
-* ``components``: additive ``enable``/``disable`` applied to every
-  stanza that declares ``Components``.
-* ``replace``: authoritative mode — the ``enable`` lists (plus the
-  ``release`` pocket) *are* the complete set; every unlisted suite and
-  component is dropped, and stanzas emptied of suites disappear.
+* ``pockets``: the complete pocket set the instance must have —
+  missing suites are added, suites outside the set are removed. The
+  pocket ``release`` is the bare codename suite; every other pocket
+  ``p`` is the ``<codename>-<p>`` suite. Adding targets the canonical
+  stanza (``security`` → the ``security.ubuntu.com`` stanza, anything
+  else → the ``archive.ubuntu.com``/``ports.ubuntu.com`` stanza, each
+  falling back to the first field-bearing stanza); removal drops the
+  suite from every stanza, and a stanza left without suites
+  disappears. An absent ``pockets`` leaves the image's set untouched.
+* ``components``: the complete component set — every stanza that
+  declares ``Components`` gets exactly this list. An absent
+  ``components`` leaves the image's set untouched.
 * ``mirror``: rewrites the URIs of the official Ubuntu stanzas
   (archive/security/ports hosts) to the given mirror.
 * ``ppas``/``proxy``: exposed as command/config builders — PPAs need
@@ -26,9 +26,7 @@ read-back:
   proxy becomes an ``apt.conf.d`` snippet.
 
 No I/O lives here: the pipeline phase reads/pushes the file via
-:mod:`upgrade_verify.lxd` and calls into this module. A pocket or
-component appearing in *both* ``enable`` and ``disable`` is rejected
-(also enforced at manifest load — defense in depth for direct callers).
+:mod:`upgrade_verify.lxd` and calls into this module.
 """
 
 from __future__ import annotations
@@ -178,47 +176,35 @@ def pocket_suite(codename: str, pocket: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Request validation and recording
+# Request recording
 # ---------------------------------------------------------------------------
 
 
-def _reject_overlap(kind: str, enable: list[str], disable: list[str]) -> None:
-    overlap = sorted(set(enable) & set(disable))
-    if overlap:
-        raise SourcesError(
-            f"{kind} '{overlap[0]}' appears in both enable and disable"
-        )
-
-
 def requested_changes(block: SourcesBlock) -> dict[str, Any]:
-    """The manifest's sources block as a run-state record (verbatim)."""
+    """The manifest's sources block as a run-state record (verbatim).
+
+    An absent ``pockets``/``components`` records as ``None`` — the
+    image's set is left untouched, which is a different request from
+    an (invalid) empty one.
+    """
     return {
-        "pockets": {
-            "enable": list(block.pockets.enable),
-            "disable": list(block.pockets.disable),
-        },
-        "components": {
-            "enable": list(block.components.enable),
-            "disable": list(block.components.disable),
-        },
+        "pockets": list(block.pockets) if block.pockets is not None else None,
+        "components": (list(block.components)
+                       if block.components is not None else None),
         "ppas": list(block.ppas),
         "mirror": block.mirror,
         "proxy": block.proxy,
-        "replace": block.replace,
     }
 
 
 def has_requests(block: SourcesBlock) -> bool:
     """Whether the block asks for any change at all."""
     return bool(
-        block.pockets.enable
-        or block.pockets.disable
-        or block.components.enable
-        or block.components.disable
+        block.pockets
+        or block.components
         or block.ppas
         or block.mirror
         or block.proxy
-        or block.replace
     )
 
 
@@ -250,48 +236,30 @@ def _enable_pocket(stanzas: list[Stanza], codename: str, pocket: str) -> None:
         suites.append(suite)
 
 
-def _disable_pocket(stanzas: list[Stanza], codename: str, pocket: str) -> None:
-    suite = pocket_suite(codename, pocket)
+def _set_pocket_suites(
+    stanzas: list[Stanza], codename: str, pockets: list[str]
+) -> None:
+    """Make the file's pocket set exactly ``pockets``.
+
+    Missing suites are added first (a stanza the filter below would
+    empty may be the only possible host for an added suite), then every
+    suite outside the set is removed — from every stanza, third-party
+    ones included.
+    """
+    for pocket in pockets:
+        _enable_pocket(stanzas, codename, pocket)
+    allowed = {pocket_suite(codename, pocket) for pocket in pockets}
     for stanza in stanzas:
         if "Suites" in stanza.fields:
             stanza.fields["Suites"] = [s for s in stanza.fields["Suites"]
-                                       if s != suite]
+                                       if s in allowed]
 
 
-def _apply_components(
-    stanzas: list[Stanza], enable: list[str], disable: list[str]
-) -> None:
+def _set_components(stanzas: list[Stanza], components: list[str]) -> None:
+    """Give every stanza that declares ``Components`` exactly this list."""
     for stanza in stanzas:
-        components = stanza.fields.get("Components")
-        if components is None:
-            continue
-        for component in enable:
-            if component not in components:
-                components.append(component)
-        if disable:
-            stanza.fields["Components"] = [c for c in components
-                                           if c not in disable]
-
-
-def _apply_replace(
-    stanzas: list[Stanza],
-    codename: str,
-    pockets_enable: list[str],
-    components_enable: list[str],
-) -> None:
-    """Authoritative mode: the enable lists are the complete sets."""
-    allowed_suites = {pocket_suite(codename, pocket)
-                      for pocket in (RELEASE_POCKET, *pockets_enable)}
-    allowed_components = set(components_enable)
-    for stanza in stanzas:
-        if "Suites" in stanza.fields:
-            stanza.fields["Suites"] = [s for s in stanza.fields["Suites"]
-                                       if s in allowed_suites]
         if "Components" in stanza.fields:
-            stanza.fields["Components"] = [
-                c for c in stanza.fields["Components"]
-                if c in allowed_components
-            ]
+            stanza.fields["Components"] = list(components)
 
 
 def _drop_emptied_stanzas(stanzas: list[Stanza]) -> list[Stanza]:
@@ -318,25 +286,18 @@ def transform_sources(
 ) -> bool:
     """Apply the manifest's sources block to ``stanzas`` (in place).
 
-    Returns whether the rendered file actually changed. Raises
-    :class:`SourcesError` when the request is invalid (a pocket or
-    component both enabled and disabled, or an enable with no stanza to
-    target).
+    ``pockets``/``components`` name the complete effective set: missing
+    entries are added, extra entries removed. An absent field leaves
+    the image's set untouched. Returns whether the rendered file
+    actually changed. Raises :class:`SourcesError` when a pocket needs
+    adding but the file has no stanza to host its suite.
     """
-    _reject_overlap("pocket", block.pockets.enable, block.pockets.disable)
-    _reject_overlap("component", block.components.enable,
-                    block.components.disable)
     before = render_deb822(stanzas)
-    for pocket in block.pockets.enable:
-        _enable_pocket(stanzas, codename, pocket)
-    for pocket in block.pockets.disable:
-        _disable_pocket(stanzas, codename, pocket)
-    _apply_components(stanzas, block.components.enable,
-                      block.components.disable)
-    if block.replace:
-        _apply_replace(stanzas, codename, block.pockets.enable,
-                       block.components.enable)
-    if block.pockets.enable or block.pockets.disable or block.replace:
+    if block.pockets is not None:
+        _set_pocket_suites(stanzas, codename, block.pockets)
+    if block.components is not None:
+        _set_components(stanzas, block.components)
+    if block.pockets is not None:
         # only in response to suite edits: a stanza whose Suites list
         # those edits emptied would otherwise render as a bogus flat
         # repository on the same URIs

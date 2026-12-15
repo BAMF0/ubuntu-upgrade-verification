@@ -44,6 +44,13 @@ VALID_UPGRADERS = ("published", "proposed", "local")
 VALID_KINDS = ("lts", "devel")
 HOOK_PHASES = ("after_provision", "after_baseline", "after_upgrade")
 
+#: Manifest vocabulary for ``sources.pockets`` (the effective-set
+#: fields name the complete set; ``release`` is the bare codename
+#: suite).
+VALID_POCKETS = ("release", "updates", "security", "backports", "proposed")
+#: Manifest vocabulary for ``sources.components``.
+VALID_COMPONENTS = ("main", "restricted", "universe", "multiverse")
+
 #: Manifest vocabulary for ``lxd.type`` (the default is the container
 #: mode the tool was built around; ``vm`` is opt-in).
 VALID_INSTANCE_TYPES = ("container", "vm")
@@ -157,19 +164,16 @@ class UpgradeBlock:
 
 
 @dataclass
-class Toggles:
-    enable: list[str] = field(default_factory=list)
-    disable: list[str] = field(default_factory=list)
-
-
-@dataclass
 class SourcesBlock:
-    pockets: Toggles = field(default_factory=Toggles)
-    components: Toggles = field(default_factory=Toggles)
+    #: The complete pocket set the instance must have; ``None`` leaves
+    #: the image's set untouched.
+    pockets: list[str] | None = None
+    #: The complete component set the instance must have; ``None``
+    #: leaves the image's set untouched.
+    components: list[str] | None = None
     ppas: list[str] = field(default_factory=list)
     mirror: str | None = None
     proxy: str | None = None
-    replace: bool = False
 
 
 @dataclass
@@ -422,6 +426,22 @@ _POOL_HINT = (
     "~/.config/upgrade-verify/config.toml"
 )
 
+#: Hints for the removed ``sources`` keys, keyed by the removed name.
+_SOURCES_REMOVED_HINTS = {
+    "replace": (
+        "unknown field — 'replace' was removed: 'pockets' and 'components' "
+        "now name the complete effective set themselves"
+    ),
+}
+
+#: A ``sources.pockets``/``sources.components`` value in the removed
+#: ``{enable: [], disable: []}`` toggles shape.
+_TOGGLES_REMOVED_HINT = (
+    "must be a list of names, not a mapping — the additive enable/disable "
+    "toggles were removed: list the complete effective set; omit the field "
+    "to keep the image's set"
+)
+
 
 def _issue(errors: list[ManifestIssue], path: str, message: str) -> None:
     errors.append(ManifestIssue(path=path, message=message))
@@ -548,21 +568,54 @@ def _nonneg_int(value: Any, path: str, errors: list[ManifestIssue], default: int
     return value
 
 
-def _validate_toggles(
-    doc: Any, path: str, errors: list[ManifestIssue]
-) -> Toggles:
-    """Validate a ``{enable: [], disable: []}`` block."""
+def _validate_effective_set(
+    doc: Any, path: str, valid: tuple[str, ...],
+    errors: list[ManifestIssue],
+) -> list[str] | None:
+    """Validate an optional effective-set list (``sources.pockets`` /
+    ``sources.components``).
+
+    ``None`` means the field is absent (the image's set stays
+    untouched). A present value names the *complete* set, so it must
+    be a non-empty list of unique, known names — an empty list or a
+    duplicate entry is rejected, not silently normalized.
+    """
     if doc is None:
-        doc = {}
-    if not isinstance(doc, dict):
-        _issue(errors, path, f"must be a mapping, got {_typename(doc)}")
-        return Toggles()
-    _check_unknown_keys(doc, path, {"enable", "disable"}, errors)
-    enable = _opt_str_list(doc.get("enable"), _join(path, "enable"), errors)
-    disable = _opt_str_list(doc.get("disable"), _join(path, "disable"), errors)
-    for name in sorted(set(enable) & set(disable)):
-        _issue(errors, path, f"'{name}' appears in both enable and disable")
-    return Toggles(enable=enable, disable=disable)
+        return None
+    if isinstance(doc, dict):
+        # the removed ``{enable: [], disable: []}`` toggles shape
+        _issue(errors, path, _TOGGLES_REMOVED_HINT)
+        return None
+    if not isinstance(doc, list):
+        _issue(errors, path, f"must be a list of strings, got {_typename(doc)}")
+        return None
+    if not doc:
+        _issue(
+            errors, path,
+            "must not be empty — a set, when present, is the complete "
+            "effective set (omit the field to keep the image's set)",
+        )
+        return None
+    result: list[str] = []
+    seen: set[str] = set()
+    for index, item in enumerate(doc):
+        item_path = f"{path}[{index}]"
+        if not isinstance(item, str) or not item.strip():
+            _issue(
+                errors, item_path,
+                f"must be a non-empty string, got {_typename(item)}",
+            )
+            continue
+        if item in seen:
+            _issue(errors, item_path, f"duplicate entry '{item}'")
+            continue
+        seen.add(item)
+        if item not in valid:
+            _issue(errors, item_path,
+                   f"'{item}' is invalid (valid: {', '.join(valid)})")
+            continue
+        result.append(item)
+    return result
 
 
 def _validate_local(
@@ -781,28 +834,19 @@ def _validate_document(
 
     # -- sources -----------------------------------------------------------
     sources_doc = _section(doc, "sources", errors,
-                           {"pockets", "components", "ppas", "mirror", "proxy",
-                            "replace"})
-    pockets = _validate_toggles(sources_doc.get("pockets"),
-                                "sources.pockets", errors)
-    components = _validate_toggles(sources_doc.get("components"),
-                                   "sources.components", errors)
+                           {"pockets", "components", "ppas", "mirror",
+                            "proxy"},
+                           hints=_SOURCES_REMOVED_HINTS)
+    pockets = _validate_effective_set(sources_doc.get("pockets"),
+                                      "sources.pockets", VALID_POCKETS, errors)
+    components = _validate_effective_set(sources_doc.get("components"),
+                                         "sources.components",
+                                         VALID_COMPONENTS, errors)
     ppas = _opt_str_list(sources_doc.get("ppas"), "sources.ppas", errors)
     mirror = _opt_str(sources_doc.get("mirror"), "sources.mirror", errors)
     proxy = _opt_str(sources_doc.get("proxy"), "sources.proxy", errors)
-    replace = _bool_field(sources_doc.get("replace"), "sources.replace",
-                          errors, default=False)
-    if replace:
-        if pockets.disable:
-            _issue(errors, "sources.pockets.disable",
-                   "invalid with sources.replace: true (replace mode is "
-                   "authoritative)")
-        if components.disable:
-            _issue(errors, "sources.components.disable",
-                   "invalid with sources.replace: true (replace mode is "
-                   "authoritative)")
     sources = SourcesBlock(pockets=pockets, components=components, ppas=ppas,
-                           mirror=mirror, proxy=proxy, replace=replace)
+                           mirror=mirror, proxy=proxy)
 
     # -- packages ----------------------------------------------------------
     packages_doc = _section(doc, "packages", errors,
@@ -1234,6 +1278,13 @@ def _fmt_list(values: Sequence[str]) -> str:
     return "[" + ", ".join(values) + "]"
 
 
+def _fmt_effective_set(values: Sequence[str] | None) -> str:
+    """An effective-set field: the list, or the omitted marker."""
+    if values is None:
+        return "(omitted → image default)"
+    return "[" + ", ".join(values) + "]"
+
+
 def format_plan(plan: Plan, *, trailer: bool = True) -> str:
     """Render the resolved plan as human-readable text (§6 --dry-run).
 
@@ -1290,14 +1341,11 @@ def format_plan(plan: Plan, *, trailer: bool = True) -> str:
 
     add("")
     add("sources (requested — the effective set is resolved at provisioning time):")
-    add(f"  pockets:     enable={_fmt_list(sources.pockets.enable)}"
-        f"  disable={_fmt_list(sources.pockets.disable)}")
-    add(f"  components:  enable={_fmt_list(sources.components.enable)}"
-        f"  disable={_fmt_list(sources.components.disable)}")
+    add(f"  pockets:     {_fmt_effective_set(sources.pockets)}")
+    add(f"  components:  {_fmt_effective_set(sources.components)}")
     add(f"  ppas:        {_fmt_list(sources.ppas)}")
     add(f"  mirror:      {sources.mirror or '(none)'}")
     add(f"  proxy:       {sources.proxy or '(none)'}")
-    add(f"  replace:     {str(sources.replace).lower()}")
 
     add("")
     packages = manifest.packages

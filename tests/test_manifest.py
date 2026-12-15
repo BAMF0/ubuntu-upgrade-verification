@@ -45,13 +45,13 @@ class TestLoadValid:
         assert m.upgrade.args == ["--allow-third-party"]
         assert m.upgrade.local is None
         assert m.flavor == "ubuntu-desktop"
-        assert m.sources.pockets.enable == ["updates"]
-        assert m.sources.pockets.disable == []
-        assert m.sources.components.enable == ["universe"]
+        assert m.sources.pockets == ["release", "updates", "security"]
+        assert m.sources.components == [
+            "main", "restricted", "universe", "multiverse",
+        ]
         assert m.sources.ppas == ["ppa:owner/name"]
         assert m.sources.mirror == "http://archive.ubuntu.com/ubuntu"
         assert m.sources.proxy is None
-        assert m.sources.replace is False
         assert m.packages == mf.PackagesBlock(
             install=["ubuntu-desktop"], remove=["cups"], hold=[]
         )
@@ -155,7 +155,7 @@ class TestUnknownKeys:
         "section, valid",
         [
             ("lxd", "project, type"),
-            ("sources", "components, mirror, pockets, ppas, proxy, replace"),
+            ("sources", "components, mirror, pockets, ppas, proxy"),
             ("packages", "hold, install, remove"),
             ("checks", "enabled"),
             ("timeouts", "baseline, hook, probe, upgrade"),
@@ -430,54 +430,132 @@ class TestSourcesRules:
         'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n  upgrader: published\n'
     )
 
-    def test_replace_true_forbids_pocket_disable(self, tmp_path):
-        errors = load_invalid(
-            tmp_path,
-            self.BASE
-            + "sources:\n  replace: true\n  pockets:\n    disable: [proposed]\n",
-        )
-        assert messages(errors) == [
-            "sources.pockets.disable: invalid with sources.replace: true "
-            "(replace mode is authoritative)"
-        ]
-
-    def test_replace_true_forbids_component_disable(self, tmp_path):
-        errors = load_invalid(
-            tmp_path,
-            self.BASE
-            + "sources:\n  replace: true\n  components:\n    disable: [multiverse]\n",
-        )
-        assert messages(errors) == [
-            "sources.components.disable: invalid with sources.replace: true "
-            "(replace mode is authoritative)"
-        ]
-
-    def test_replace_true_without_disable_is_valid(self, tmp_path):
+    def test_effective_set_lists_load(self, tmp_path):
         loaded = load_text(
             tmp_path,
-            self.BASE + "sources:\n  replace: true\n  pockets:\n    enable: [updates]\n",
-        )
-        assert loaded.manifest.sources.replace is True
-
-    def test_pocket_in_both_enable_and_disable(self, tmp_path):
-        errors = load_invalid(
-            tmp_path,
             self.BASE
-            + "sources:\n  pockets:\n    enable: [proposed]\n    disable: [proposed]\n",
+            + "sources:\n  pockets: [release, updates, security]\n"
+              "  components: [main, universe]\n",
+        )
+        assert loaded.manifest.sources.pockets == [
+            "release", "updates", "security",
+        ]
+        assert loaded.manifest.sources.components == ["main", "universe"]
+
+    def test_absent_sets_are_none(self, tmp_path):
+        loaded = load_text(
+            tmp_path, self.BASE + "sources:\n  ppas: []\n"
+        )
+        assert loaded.manifest.sources.pockets is None
+        assert loaded.manifest.sources.components is None
+
+    def test_empty_pocket_list_is_rejected(self, tmp_path):
+        errors = load_invalid(
+            tmp_path, self.BASE + "sources:\n  pockets: []\n",
         )
         assert messages(errors) == [
-            "sources.pockets: 'proposed' appears in both enable and disable"
+            "sources.pockets: must not be empty — a set, when present, is "
+            "the complete effective set (omit the field to keep the image's "
+            "set)"
         ]
 
-    def test_component_in_both_enable_and_disable(self, tmp_path):
+    def test_empty_component_list_is_rejected(self, tmp_path):
+        errors = load_invalid(
+            tmp_path, self.BASE + "sources:\n  components: []\n",
+        )
+        assert messages(errors) == [
+            "sources.components: must not be empty — a set, when present, is "
+            "the complete effective set (omit the field to keep the image's "
+            "set)"
+        ]
+
+    def test_duplicate_pocket_is_rejected(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            self.BASE + "sources:\n  pockets: [updates, security, updates]\n",
+        )
+        assert messages(errors) == [
+            "sources.pockets[2]: duplicate entry 'updates'"
+        ]
+
+    def test_duplicate_component_is_rejected(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            self.BASE + "sources:\n  components: [main, main]\n",
+        )
+        assert messages(errors) == [
+            "sources.components[1]: duplicate entry 'main'"
+        ]
+
+    def test_unknown_pocket_is_rejected(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            self.BASE + "sources:\n  pockets: [updates, bogus]\n",
+        )
+        assert messages(errors) == [
+            "sources.pockets[1]: 'bogus' is invalid (valid: release, "
+            "updates, security, backports, proposed)"
+        ]
+
+    def test_unknown_component_is_rejected(self, tmp_path):
+        errors = load_invalid(
+            tmp_path, self.BASE + "sources:\n  components: [main, free]\n",
+        )
+        assert messages(errors) == [
+            "sources.components[1]: 'free' is invalid (valid: main, "
+            "restricted, universe, multiverse)"
+        ]
+
+    def test_non_string_entries_are_rejected(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            self.BASE + "sources:\n  pockets: [updates, 1, '']\n",
+        )
+        assert messages(errors) == [
+            "sources.pockets[1]: must be a non-empty string, got int",
+            "sources.pockets[2]: must be a non-empty string, got str",
+        ]
+
+    def test_scalar_instead_of_a_list_is_rejected(self, tmp_path):
+        errors = load_invalid(
+            tmp_path, self.BASE + "sources:\n  pockets: updates\n",
+        )
+        assert messages(errors) == [
+            "sources.pockets: must be a list of strings, got str"
+        ]
+
+    def test_pockets_toggle_mapping_gets_the_migration_hint(self, tmp_path):
         errors = load_invalid(
             tmp_path,
             self.BASE
-            + "sources:\n  components:\n    enable: [universe]\n"
-            "    disable: [universe, multiverse]\n",
+            + "sources:\n  pockets:\n    enable: [updates]\n"
+              "    disable: [backports]\n",
         )
         assert messages(errors) == [
-            "sources.components: 'universe' appears in both enable and disable"
+            "sources.pockets: must be a list of names, not a mapping — the "
+            "additive enable/disable toggles were removed: list the complete "
+            "effective set; omit the field to keep the image's set"
+        ]
+
+    def test_components_toggle_mapping_gets_the_migration_hint(self, tmp_path):
+        errors = load_invalid(
+            tmp_path,
+            self.BASE + "sources:\n  components:\n    enable: [universe]\n",
+        )
+        assert messages(errors) == [
+            "sources.components: must be a list of names, not a mapping — "
+            "the additive enable/disable toggles were removed: list the "
+            "complete effective set; omit the field to keep the image's set"
+        ]
+
+    def test_replace_gets_a_migration_hint(self, tmp_path):
+        errors = load_invalid(
+            tmp_path, self.BASE + "sources:\n  replace: true\n",
+        )
+        assert messages(errors) == [
+            "sources.replace: unknown field — 'replace' was removed: "
+            "'pockets' and 'components' now name the complete effective set "
+            "themselves"
         ]
 
     def test_sources_must_be_a_mapping(self, tmp_path):
@@ -1011,7 +1089,9 @@ class TestFormatPlan:
         assert "env:             (none)" in text
         assert "retries:         1" in text
         assert "the effective set is resolved at provisioning time" in text
-        assert "pockets:     enable=[updates]  disable=[]" in text
+        assert "pockets:     [release, updates, security]" in text
+        assert ("components:  "
+                "[main, restricted, universe, multiverse]") in text
         assert "packages:      install=[ubuntu-desktop]  remove=[cups]  hold=[]" in text
         assert "hooks:         after_provision=1  after_baseline=0  after_upgrade=1" in text
         assert "checks:        all" in text
@@ -1027,6 +1107,9 @@ class TestFormatPlan:
         text = mf.format_plan(mf.resolve_plan(mf.load_manifest(tmp_path)))
         assert ("LXD pool:      (host default — resolved at bootstrap via LXD)"
                 in text)
+        # the minimal manifest sets no sources sets: both stay omitted
+        assert "pockets:     (omitted → image default)" in text
+        assert "components:  (omitted → image default)" in text
 
     def test_local_plan_shows_from_to(self, local_manifest_dir):
         text = mf.format_plan(mf.resolve_plan(mf.load_manifest(local_manifest_dir)))

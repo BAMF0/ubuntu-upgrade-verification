@@ -154,7 +154,7 @@ def write_run_manifest(
     testing_dir, project: str, *, hooks_after_baseline: list[str],
     retries: int = 0, upgrade_timeout: str = "30s",
     hooks_after_upgrade: list[str] | None = None,
-    sources_pockets_disable: list[str] | None = None,
+    sources_pockets: list[str] | None = None,
     packages_install: list[str] | None = None,
     packages_hold: list[str] | None = None,
     hooks_after_provision: list[str] | None = None,
@@ -166,9 +166,9 @@ def write_run_manifest(
         'image: "ubuntu:24.04"\n',
         "upgrade:\n  kind: lts\n  upgrader: published\n",
     ]
-    if sources_pockets_disable:
-        lines.append("sources:\n  pockets:\n    disable: "
-                     f"{sources_pockets_disable}\n")
+    if sources_pockets:
+        lines.append("sources:\n  pockets: "
+                     f"{sources_pockets}\n")
     if packages_install or packages_hold:
         lines.append("packages:\n")
         if packages_install:
@@ -543,8 +543,9 @@ def test_run_preconditions_baseline_and_reboot(tmp_path, monkeypatch):
 
     ``run`` (subprocess) provisions ubuntu:24.04 in a unique temp
     project on the zfs pool, runs a no-op after_provision hook (which
-    also drops a marker into /run), disables the backports pocket in
-    the container's deb822 sources, installs and holds a package, runs
+    also drops a marker into /run), restricts the container's apt
+    pockets to release/updates/security (dropping backports from the
+    deb822 sources), installs and holds a package, runs
     the unattended baseline (apt update + apt full-upgrade — this may
     download packages), performs the stop/start reboot emulation, runs
     an after_baseline hook (which installs the stub upgrader), then
@@ -569,7 +570,7 @@ def test_run_preconditions_baseline_and_reboot(tmp_path, monkeypatch):
             "echo provision-hook-ok; touch /run/uv-smoke-hook-marker"],
         hooks_after_baseline=[stub_hook(ok_mode=True)],
         hooks_after_upgrade=["echo after-upgrade-hook-ok"],
-        sources_pockets_disable=["backports"],
+        sources_pockets=["release", "updates", "security"],
         packages_install=["sl"],
         packages_hold=["sl"],
     )
@@ -620,8 +621,9 @@ def test_run_preconditions_baseline_and_reboot(tmp_path, monkeypatch):
         assert state["base_codename"] == "noble"
         assert state["instance"].startswith("uv-")
         # requested + effective sources sets recorded for the result JSON
-        assert state["sources"]["requested"]["pockets"]["disable"] \
-            == ["backports"]
+        assert state["sources"]["requested"]["pockets"] \
+            == ["release", "updates", "security"]
+        assert state["sources"]["requested"]["components"] is None
         assert state["sources"]["effective"]["pockets"] \
             == ["release", "security", "updates"]
         assert state["sources"]["effective"]["components"] == [

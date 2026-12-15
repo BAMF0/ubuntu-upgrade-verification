@@ -20,13 +20,10 @@ upgrade:
   args: ["--allow-third-party"]
 flavor: ubuntu-desktop
 sources:
-  pockets:
-    enable: [updates]
-  components:
-    enable: [universe]
+  pockets: [release, updates, security]
+  components: [main, restricted, universe, multiverse]
   ppas: ["ppa:owner/name"]
   mirror: "http://archive.ubuntu.com/ubuntu"
-  replace: false
 packages:
   install: [ubuntu-desktop]
   remove: [cups]
