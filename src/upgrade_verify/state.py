@@ -15,6 +15,7 @@ One run of the pipeline owns one directory (proposal §5):
 │                  # local checkout's git diff, written at delivery time
 └── logs/          # per-phase logs: baseline.log, flavour.log, packages.log,
                    # sources.before.txt / sources.after.txt, sources.log,
+                   # release-upgrades.before.txt / .after.txt,
                    # hooks/<phase>.<n>.log, and — from increment 6 —
                    # attempt-N/{rc, main.log, apt.log, apt-term.log,
                    # uv-stdout.log[, preflight.log][, dpkg-progress.log]},

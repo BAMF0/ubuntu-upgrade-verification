@@ -64,6 +64,11 @@ _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 SUBJECT_DIR = "/subject"
 #: The pushed tarball's container-side path.
 SUBJECT_TARBALL_PATH = f"{SUBJECT_DIR}/uv-subject.tar.gz"
+#: do-release-upgrade's channel policy file. An LTS base ships
+#: ``Prompt=lts``, which makes ``do-release-upgrade -d`` refuse the
+#: devel release — the preconditions phase rewrites the effective
+#: ``Prompt`` to ``normal`` for a devel run.
+RELEASE_UPGRADES_PATH = "/etc/update-manager/release-upgrades"
 
 #: Detached-runner markers on ``/run`` (tmpfs — cleared by container
 #: stop/start, which is exactly what the poll loop detects).

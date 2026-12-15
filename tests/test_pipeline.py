@@ -1221,7 +1221,7 @@ class TestHooksPhase:
 
 
 # ---------------------------------------------------------------------------
-# Preconditions: flavour seed → sources → packages
+# Preconditions: sources → packages → devel release prompt
 # ---------------------------------------------------------------------------
 
 
@@ -2148,6 +2148,197 @@ class TestPreconditionsPackages:
         pipeline._BEHAVIOURS["preconditions"](ctx)
         argvs, _ = zip(*exec_argv_and_env(instance))
         assert all(argv[0] == "cat" for argv in argvs)
+
+
+#: The release-upgrades file an LTS base ships: commented examples
+#: (which must survive) around the effective ``Prompt=lts`` policy.
+RELEASE_UPGRADES_LTS = """\
+# Default behavior and configuration for release-upgrade.
+
+[Default]
+# Prompt values:
+#   lts      - only Long Term Support (LTS) releases are offered
+#   normal   - any release
+#Prompt=lts
+Prompt=lts
+"""
+
+
+class TestPreconditionsReleasePrompt:
+    """The preconditions phase's third step (devel runs only): the
+    release-upgrader's ``Prompt`` policy is set to ``normal`` so
+    ``do-release-upgrade -d`` can offer the devel release."""
+
+    def devel_env(self, tmp_path: Path, *, release_upgrades: str | None = None):
+        """A preconditions context for a devel manifest. ``release_upgrades``
+        seeds the container's policy file through the files API (the
+        fake's pull/push surface); ``None`` leaves it absent."""
+        def set_devel(m):
+            m.upgrade.kind = "devel"
+
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),  # sources read
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),  # sources read-back
+        ]}
+        ctx, store, instance = preconditions_env(
+            tmp_path, set_devel, instance_kwargs=instance_kwargs)
+        if release_upgrades is not None:
+            instance.files.stored[upgrader.RELEASE_UPGRADES_PATH] = \
+                release_upgrades.encode("utf-8")
+        return ctx, store, instance
+
+    def test_devel_rewrites_lts_to_normal_preserving_comments(
+        self, tmp_path: Path
+    ):
+        ctx, store, instance = self.devel_env(
+            tmp_path, release_upgrades=RELEASE_UPGRADES_LTS)
+        pipeline._BEHAVIOURS["preconditions"](ctx)
+
+        pushed = instance.files.pushed[upgrader.RELEASE_UPGRADES_PATH]
+        # every line survives byte-for-byte — commented examples
+        # included — except the one uncommented assignment
+        assert pushed.splitlines(keepends=True) == [
+            "# Default behavior and configuration for release-upgrade.\n",
+            "\n",
+            "[Default]\n",
+            "# Prompt values:\n",
+            "#   lts      - only Long Term Support (LTS) releases "
+            "are offered\n",
+            "#   normal   - any release\n",
+            "#Prompt=lts\n",
+            "Prompt=normal\n",
+        ]
+        # the outcome is recorded in the run state …
+        assert ctx.state["release_prompt"] == {
+            "path": upgrader.RELEASE_UPGRADES_PATH,
+            "changed": True,
+            "value": "normal",
+        }
+        # … described in an event line …
+        assert any("release-upgrades" in e["msg"]
+                   for e in store.read_events() if e["type"] == "log")
+        # … and snapshotted before/after
+        before = (store.logs_path / "release-upgrades.before.txt"
+                  ).read_text(encoding="utf-8")
+        after = (store.logs_path / "release-upgrades.after.txt"
+                 ).read_text(encoding="utf-8")
+        assert before == RELEASE_UPGRADES_LTS
+        assert after == pushed
+
+    def test_devel_appends_when_there_is_no_uncommented_prompt_line(
+        self, tmp_path: Path
+    ):
+        ctx, store, instance = self.devel_env(
+            tmp_path, release_upgrades="#Prompt=normal\n[Default]\n")
+        pipeline._BEHAVIOURS["preconditions"](ctx)
+        pushed = instance.files.pushed[upgrader.RELEASE_UPGRADES_PATH]
+        assert pushed == "#Prompt=normal\n[Default]\nPrompt=normal\n"
+        assert ctx.state["release_prompt"]["changed"] is True
+
+    def test_devel_already_normal_file_is_not_written(self, tmp_path: Path):
+        already = RELEASE_UPGRADES_LTS.replace("Prompt=lts\n",
+                                               "Prompt=normal\n")
+        ctx, store, instance = self.devel_env(
+            tmp_path, release_upgrades=already)
+        pipeline._BEHAVIOURS["preconditions"](ctx)
+        assert instance.files.pushed == {}
+        assert ctx.state["release_prompt"] == {
+            "path": upgrader.RELEASE_UPGRADES_PATH,
+            "changed": False,
+            "value": "normal",
+        }
+        assert any("already 'normal'" in e["msg"]
+                   for e in store.read_events() if e["type"] == "log")
+        # the "after" snapshot still records the effective content
+        after = (store.logs_path / "release-upgrades.after.txt"
+                 ).read_text(encoding="utf-8")
+        assert after == already
+
+    def test_devel_missing_file_is_created(self, tmp_path: Path):
+        ctx, store, instance = self.devel_env(tmp_path)
+        pipeline._BEHAVIOURS["preconditions"](ctx)
+        pushed = instance.files.pushed[upgrader.RELEASE_UPGRADES_PATH]
+        assert pushed == "[Default]\nPrompt=normal\n"
+        assert ctx.state["release_prompt"]["changed"] is True
+        # the "before" snapshot marks the file as absent
+        before = (store.logs_path / "release-upgrades.before.txt"
+                  ).read_text(encoding="utf-8")
+        assert before == "(absent)\n"
+        assert any("absent" in e["msg"]
+                   for e in store.read_events() if e["type"] == "log")
+
+    def test_lts_kind_leaves_the_file_untouched(self, tmp_path: Path):
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+        ]}
+        # kind: lts — the fixture manifest's own value
+        ctx, store, instance = preconditions_env(
+            tmp_path, instance_kwargs=instance_kwargs)
+        instance.files.stored[upgrader.RELEASE_UPGRADES_PATH] = \
+            RELEASE_UPGRADES_LTS.encode("utf-8")
+        pipeline._BEHAVIOURS["preconditions"](ctx)
+        assert instance.files.pushed == {}
+        assert "release_prompt" not in ctx.state
+        assert not (store.logs_path / "release-upgrades.before.txt").exists()
+        assert not (store.logs_path / "release-upgrades.after.txt").exists()
+
+    def test_local_subject_leaves_the_file_untouched(self, tmp_path: Path):
+        def set_local(m):
+            # upgrader: local — no kind at all (forbidden by validation)
+            m.upgrade.kind = None
+            m.upgrade.upgrader = "local"
+            m.upgrade.local = manifest_module.LocalSubject(dir=str(tmp_path))
+
+        instance_kwargs = {"exec_results": [
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+            fake_lxd.FakeExecResult(0, NOBLE_SOURCES),
+        ]}
+        ctx, store, instance = preconditions_env(
+            tmp_path, set_local, instance_kwargs=instance_kwargs)
+        instance.files.stored[upgrader.RELEASE_UPGRADES_PATH] = \
+            RELEASE_UPGRADES_LTS.encode("utf-8")
+        pipeline._BEHAVIOURS["preconditions"](ctx)
+        assert instance.files.pushed == {}
+        assert "release_prompt" not in ctx.state
+        assert not (store.logs_path / "release-upgrades.before.txt").exists()
+        assert not (store.logs_path / "release-upgrades.after.txt").exists()
+
+    def test_read_failure_fails_the_phase_with_a_clear_message(
+        self, tmp_path: Path, monkeypatch
+    ):
+        from upgrade_verify import lxd as lxd_module
+
+        def failing_pull(instance, path):
+            raise RuntimeError("connection reset by peer")
+
+        ctx, store, instance = self.devel_env(tmp_path)
+        monkeypatch.setattr(lxd_module, "pull_file", failing_pull)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["preconditions"](ctx)
+        message = str(excinfo.value)
+        assert f"cannot read {upgrader.RELEASE_UPGRADES_PATH} " \
+            "in container 'uv-inst'" in message
+        assert "connection reset by peer" in message
+
+    def test_push_failure_fails_the_phase_with_a_clear_message(
+        self, tmp_path: Path, monkeypatch
+    ):
+        from upgrade_verify import lxd as lxd_module
+
+        def failing_push(instance, path, data):
+            raise RuntimeError("connection reset by peer")
+
+        ctx, store, instance = self.devel_env(
+            tmp_path, release_upgrades=RELEASE_UPGRADES_LTS)
+        monkeypatch.setattr(lxd_module, "push_file", failing_push)
+        with pytest.raises(pipeline.PhaseError) as excinfo:
+            pipeline._BEHAVIOURS["preconditions"](ctx)
+        message = str(excinfo.value)
+        assert "cannot push the rewritten release-upgrades file " \
+            "to the container" in message
+        assert upgrader.RELEASE_UPGRADES_PATH in message
+        assert "connection reset by peer" in message
 
 
 # ---------------------------------------------------------------------------

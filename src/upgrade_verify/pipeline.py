@@ -102,7 +102,22 @@ with verdict ``aborted`` (upgrade-verify is built incrementally):
   it from the state file alone, with no manifest read) and carried to
   the live checklist through the phase specs. The ``phase`` running
   event also carries ``started_at``, so the streamed line shows the
-  elapsed figure.
+  elapsed figure;
+* devel release prompt: the preconditions phase's third step (after
+  sources and packages, before the pre-upgrade snapshot). For
+  ``upgrade.kind: devel`` only, it rewrites the effective ``Prompt``
+  policy in ``/etc/update-manager/release-upgrades``
+  (:data:`upgrade_verify.upgrader.RELEASE_UPGRADES_PATH`) to
+  ``normal`` — an LTS base ships ``Prompt=lts``, which makes
+  ``do-release-upgrade -d`` refuse the devel release. Uncommented
+  ``Prompt=`` lines are rewritten in place (comments preserved
+  byte-for-byte; a file with no uncommented ``Prompt=`` line gets
+  ``Prompt=normal`` appended; an absent file is created with a
+  ``[Default]`` section); an already-``normal`` policy is not written
+  at all. The before/after contents land in
+  ``logs/release-upgrades.before.txt``/``.after.txt`` and the outcome
+  in the run state under ``release_prompt``. Non-devel runs skip the
+  step entirely.
 
 On every phase transition the executor appends an ``events.jsonl`` line
 and atomically rewrites ``state.json`` (see :mod:`upgrade_verify.state`),
@@ -1130,12 +1145,130 @@ def _preconditions_packages(ctx: PhaseContext, instance: Any) -> None:
     ctx.log("packages operations completed")
 
 
+def _preconditions_release_prompt(ctx: PhaseContext, instance: Any) -> None:
+    """Set the release-upgrader's ``Prompt`` policy to ``normal``.
+
+    A devel upgrade only (``upgrade.kind == "devel"``; validation
+    already restricts that to ``upgrader: published``, so the ``-d``
+    channel is the one in effect). An LTS base ships ``Prompt=lts`` in
+    ``/etc/update-manager/release-upgrades``, and ``do-release-upgrade
+    -d`` refuses to offer the devel release unless the policy is
+    ``Prompt=normal`` — so the preconditions phase makes the change
+    itself, before the pre-upgrade snapshot (it is part of the tested
+    state and survives a retry's snapshot restore).
+
+    The file's original content is snapshotted to
+    ``logs/release-upgrades.before.txt`` (``(absent)`` when the file
+    does not exist) and the result to ``logs/release-upgrades.after.txt``.
+    Every *uncommented* ``Prompt=`` line is rewritten to
+    ``Prompt=normal`` — the shipped file's commented examples stay
+    byte-for-byte, like the rest of the file; a file with no
+    uncommented ``Prompt=`` line gets ``Prompt=normal`` appended; an
+    absent file is created with a ``[Default]`` section. When the
+    effective ``Prompt`` (the last uncommented assignment) is already
+    ``normal`` nothing is written at all. The outcome is recorded in
+    the run state under ``release_prompt``.
+    """
+    if ctx.manifest.upgrade.kind != "devel":
+        return
+    from . import lxd, upgrader  # lazy: keep this module importable without pylxd
+
+    path = upgrader.RELEASE_UPGRADES_PATH
+    instance_name = ctx.state["instance"]
+    try:
+        data = lxd.pull_file(instance, path)
+    except Exception as exc:
+        raise PhaseError(
+            f"cannot read {path} in container "
+            f"'{instance_name}': {exc}"
+        ) from exc
+
+    if data is None:
+        ctx.store.write_log("release-upgrades.before.txt", "(absent)\n")
+        content = "[Default]\nPrompt=normal\n"
+        ctx.log(f"release-upgrades: {path} is absent — creating it with "
+                f"a [Default] section and Prompt=normal")
+        changed = True
+    else:
+        try:
+            before = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PhaseError(
+                f"cannot read {path} in container "
+                f"'{instance_name}': not valid UTF-8 ({exc})"
+            ) from exc
+        ctx.store.write_log("release-upgrades.before.txt", before)
+
+        def assignment_value(line: str) -> str | None:
+            """The ``Prompt`` value an uncommented line assigns, else
+            ``None`` (commented examples do not count)."""
+            stripped = line.strip()
+            if not stripped.startswith("Prompt="):
+                return None
+            return stripped[len("Prompt="):].strip()
+
+        lines = before.splitlines(keepends=True)
+        values = [assignment_value(line) for line in lines]
+        assignments = [i for i, value in enumerate(values)
+                       if value is not None]
+        if assignments and values[assignments[-1]] == "normal":
+            content = before
+            changed = False
+            ctx.log(f"release-upgrades: the effective Prompt in {path} "
+                    f"is already 'normal' — nothing to write")
+        elif not assignments:
+            content = before
+            if content and not content.endswith("\n"):
+                content += "\n"
+            content += "Prompt=normal\n"
+            changed = True
+            ctx.log(f"release-upgrades: {path} has no uncommented "
+                    f"Prompt line — appending 'Prompt=normal'")
+        else:
+            new_lines = []
+            for i, line in enumerate(lines):
+                if values[i] is None:
+                    new_lines.append(line)
+                    continue
+                # keep the line's own key/whitespace and terminator,
+                # replace only the assigned value
+                head, _, tail = line.partition("=")
+                if tail.endswith("\r\n"):
+                    terminator = "\r\n"
+                elif tail.endswith("\n"):
+                    terminator = "\n"
+                else:
+                    terminator = ""
+                new_lines.append(f"{head}=normal{terminator}")
+            content = "".join(new_lines)
+            changed = True
+            ctx.log(f"release-upgrades: rewrote the Prompt policy in "
+                    f"{path} to 'normal' (was "
+                    f"'{values[assignments[-1]]}')")
+
+    if changed:
+        try:
+            lxd.push_file(instance, path, content)
+        except Exception as exc:
+            raise PhaseError(
+                f"cannot push the rewritten release-upgrades file to "
+                f"the container (path {path}): {exc}"
+            ) from exc
+    ctx.store.write_log("release-upgrades.after.txt", content)
+    ctx.update_state(release_prompt={
+        "path": path,
+        "changed": changed,
+        "value": "normal",
+    })
+
+
 def _phase_preconditions(ctx: PhaseContext) -> None:
-    """Sources → packages (the spec's fixed order; the flavour seed
-    moved to its own phase — spec F)."""
+    """Sources → packages → the devel release prompt (the spec's
+    fixed order; the flavour seed moved to its own phase — spec F)."""
     instance = _require_instance(ctx)
     _preconditions_sources(ctx, instance)
     _preconditions_packages(ctx, instance)
+    _preconditions_release_prompt(ctx, instance)
 
 
 # ---------------------------------------------------------------------------

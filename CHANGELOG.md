@@ -6,6 +6,18 @@ with [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+- **Added** — a `kind: devel` upgrade sets `Prompt=normal` in the
+  instance's `/etc/update-manager/release-upgrades` automatically (the
+  preconditions phase, before the pre-upgrade snapshot): an LTS base ships
+  `Prompt=lts`, which makes `do-release-upgrade -d` refuse to offer the
+  devel release — previously this needed a manual `sed` inside the
+  instance. Uncommented `Prompt=` lines are rewritten in place, comments
+  preserved byte-for-byte; a file with no uncommented `Prompt=` line gets
+  `Prompt=normal` appended, and a missing file is created with a
+  `[Default]` section. An already-`normal` policy is not written at all.
+  The before/after contents are snapshotted to
+  `logs/release-upgrades.before.txt` / `.after.txt` and the outcome
+  recorded in `state.json` under `release_prompt`.
 - **Added** — `checks.exclude` opts individual checks out of
   `checks.enabled: all` without enumerating the rest: a list of check ids
   subtracted from the fixed set, valid only alongside `enabled: all` (or an

@@ -145,7 +145,14 @@ check to a load-time warning instead of an error.
 - **`kind`**: `lts` or `devel` — required for `published`/`proposed`
   (`devel` adds `-d`), forbidden for `local` (the checkout's own
   `DistUpgrade.cfg` decides the target), and `devel` + `proposed` is invalid
-  (mirroring `do-release-upgrade`'s `-d`/`-p` exclusivity).
+  (mirroring `do-release-upgrade`'s `-d`/`-p` exclusivity). A `devel` upgrade
+  sets `Prompt=normal` in the instance's
+  `/etc/update-manager/release-upgrades` before the upgrade: an LTS base
+  ships `Prompt=lts`, which makes `do-release-upgrade -d` refuse to offer
+  the devel release. The preconditions phase rewrites the uncommented
+  `Prompt=` line in place (comments are preserved; a missing file is created
+  with a `[Default]` section) and snapshots the file before/after to
+  `logs/release-upgrades.before.txt` / `.after.txt`.
 - **`args`**: extra argv, appended verbatim *after* the derived flags.
   Overriding the frontend through them is unsupported.
 - **`local`**: required iff `upgrader: local`, forbidden otherwise. Fields:

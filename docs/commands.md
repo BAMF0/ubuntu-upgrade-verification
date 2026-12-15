@@ -541,7 +541,9 @@ between the kind and the timestamp, e.g.
   (`flavour_cache`: hit/miss, the cache alias, the cached image's
   fingerprint); the flavour phase adds `published` to it and records the
   flavour seed; the preconditions phase records the sources record
-  (requested changes + effective pocket/component set); the snapshot
+  (requested changes + effective pocket/component set) and, for a
+  `kind: devel` run, the release-prompt outcome (`release_prompt`: the
+  path, whether it changed and the value set); the snapshot
   phases record
   `snapshots.pre`/`snapshots.post` (name + creation time — the `restore`
   references); the upgrade phase records `upgrade` (argv/cwd/env,
@@ -612,7 +614,10 @@ between the kind and the timestamp, e.g.
   hit skipped the install), `packages.log`,
   `sources.log` (PPA additions), `sources.before.txt` /
   `sources.after.txt` (snapshots of the deb822 sources file around the
-  change), `reboot.log`, one `hooks/<phase>.<n>.log` per hook command, and
+  change), `release-upgrades.before.txt` / `.after.txt` (the
+  `/etc/update-manager/release-upgrades` policy file around the
+  `kind: devel` `Prompt=normal` rewrite; absent for other kinds),
+  `reboot.log`, one `hooks/<phase>.<n>.log` per hook command, and
   — one directory per upgrade attempt, the final attempt included —
   `attempt-N/{rc, preflight.log, main.log, apt.log, apt-term.log,
   uv-stdout.log}` (plus `dpkg-progress.log` when the upgrader wrote those;
