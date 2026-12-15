@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -316,6 +317,21 @@ class TestRunDryRun:
         err = capsys.readouterr().err
         assert "upgrade-verify: invalid manifest:" in err
         assert "upgrade.kind: 'devel' is invalid with upgrader 'proposed'" in err
+
+    def test_unsafe_flavor_exits_two_before_any_run(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        # Feature B: a path-unsafe flavor id is rejected at manifest
+        # load — the real-run path exits 2 before any LXD import and
+        # before any run directory is created.
+        monkeypatch.setitem(sys.modules, "pylxd", None)
+        write_manifest(tmp_path, MINIMAL_MANIFEST_YAML + 'flavor: "a/b"\n')
+        assert cli.main(["run", "--dir", str(tmp_path)]) == cli.EXIT_ERROR
+        err = capsys.readouterr().err
+        assert "upgrade-verify: invalid manifest:" in err
+        assert "flavor: 'a/b' cannot be used in a run directory name" in err
+        assert not (tmp_path / "runs").exists()
+        assert sys.modules.get("pylxd") is None
 
     def test_missing_manifest_exits_two(self, tmp_path, capsys):
         assert cli.main(["run", "--dry-run", "--dir", str(tmp_path)]) == \
@@ -1245,7 +1261,8 @@ class TestRunVerb:
 
         monkeypatch.setattr(lxd, "connect", connect)
 
-    def _tool_client(self, *, upgraded: bool = True, no_upgrade: bool = False):
+    def _tool_client(self, *, upgraded: bool = True, no_upgrade: bool = False,
+                     flavor: str | None = None):
         """A fake client whose container walks the full pipeline.
 
         ``upgraded``: the post-state collector describes a resolute
@@ -1254,12 +1271,27 @@ class TestRunVerb:
         preflight reports no new release, so the run stops cleanly
         with verdict ``no_upgrade`` before the subject is launched
         (the rest of the scripted results is then never consumed).
+        ``flavor``: a flavored manifest's preconditions phase runs the
+        seed install first (apt-get update + apt-get install), so two
+        extra scripted results lead the preconditions reads; the
+        collected pre/post states list the seed as installed (the
+        ``flavor_seed_preserved`` check reads the post state).
         """
+        from upgrade_verify.pipeline import flavour_seed
+
+        flavour_execs = [
+            # preconditions: the flavour seed install
+            fake_lxd.FakeExecResult(0, ""),          # apt-get update
+            fake_lxd.FakeExecResult(0, ""),          # apt-get install
+        ] if flavor else []
+        seed_versions = ({flavour_seed(flavor): "1.0"} if flavor else None)
+        pre_state = collector_output(package_versions=seed_versions)
         fixture = (FIXTURES / "ubuntu.sources").read_text(encoding="utf-8")
         main_log = self.MAIN_LOG
         post_state = collector_output(
             codename="resolute" if upgraded else "noble",
             release="26.04" if upgraded else "24.04",
+            package_versions=seed_versions,
         )
         preflight = (
             fake_lxd.FakeExecResult(1, "No new release found.\n")
@@ -1279,6 +1311,9 @@ class TestRunVerb:
                     # provision
                     fake_lxd.FakeExecResult(0, "noble\n"),   # os-release
                     fake_lxd.FakeExecResult(0, "amd64\n"),   # arch
+                    # preconditions: flavour seed (a flavored manifest
+                    # installs the seed before the sources work)
+                    *flavour_execs,
                     # preconditions (no requests: two reads)
                     fake_lxd.FakeExecResult(0, fixture),     # sources
                     fake_lxd.FakeExecResult(0, fixture),     # read-back
@@ -1289,7 +1324,7 @@ class TestRunVerb:
                     fake_lxd.FakeExecResult(0, ""),          # touch marker
                     fake_lxd.FakeExecResult(0, ""),          # marker gone
                     # pre-upgrade snapshot: state collection
-                    fake_lxd.FakeExecResult(0, collector_output()),
+                    fake_lxd.FakeExecResult(0, pre_state),
                     # upgrade attempt
                     preflight,                               # -c preflight
                     fake_lxd.FakeExecResult(0, ""),          # rm markers
@@ -1419,6 +1454,47 @@ class TestRunVerb:
         assert "verdict: pass" in status_out
         assert "== upgrade-verify summary — run noble-lts-" in status_out
         assert "checks:   8 pass, 0 warn, 0 fail, 0 skipped" in status_out
+
+    def test_run_with_flavor_carries_it_in_the_run_name(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        """Feature B: a set flavor lands verbatim between the kind and
+        the timestamp of the run directory's name, and the run's own
+        output uses that name unchanged."""
+        manifest_dir = tmp_path / "testing"
+        manifest_dir.mkdir()
+        write_manifest(manifest_dir,
+                       MINIMAL_MANIFEST_YAML + "flavor: ubuntu-server\n")
+
+        tool = self._tool_client(flavor="ubuntu-server")
+        self._fake_connect(monkeypatch, tmp_path, tool,
+                            fake_lxd.host_client())
+        assert cli.main(["run", "--dir", str(manifest_dir)]) == \
+            cli.EXIT_PASS
+
+        captured = capsys.readouterr()
+        out = captured.out
+        run_dir = sorted((manifest_dir / "runs").iterdir())[0]
+        assert re.fullmatch(
+            r"noble-lts-ubuntu-server-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}",
+            run_dir.name,
+        )
+        # the name appears unchanged in the run's own output
+        assert f"starting run {run_dir.name}" in out
+        assert f"== upgrade-verify summary — run {run_dir.name} ==" in out
+        assert f"run directory: {run_dir}" in out
+        state = json.loads((run_dir / "state.json").read_text())
+        assert state["run_id"] == run_dir.name
+        # the flavour phase ran inside preconditions (the seed install)
+        assert state["flavor"] == "ubuntu-server"
+        assert state["flavor_seed"] == "ubuntu-server"
+
+        # status renders the same name for this run
+        assert cli.main(["status", "--dir", str(manifest_dir)]) == \
+            cli.EXIT_PASS
+        status_out = capsys.readouterr().out
+        assert f"== upgrade-verify summary — run {run_dir.name} ==" \
+            in status_out
 
     def test_run_failing_checks_yield_verdict_fail_exit_one(
         self, tmp_path, capsys, monkeypatch

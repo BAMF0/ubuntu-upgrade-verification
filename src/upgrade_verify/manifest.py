@@ -257,6 +257,17 @@ _DURATION_RE = re.compile(r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$")
 _ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _BASE_RELEASE_RE = re.compile(r"^\d{1,2}\.\d{2}$")
 
+#: A ``flavor`` value must be safe as a run-directory name segment: it
+#: lands verbatim in ``<base>-<kind>-<flavor>-<stamp>`` (spec Feature B).
+#: Deliberately conservative — the same shape as :data:`_ALIAS_RE`; it
+#: matches every built-in flavour id, but it is a directory-naming rule,
+#: not a Debian package-name validator, so an override seed id outside
+#: this shape is rejected rather than sanitized.
+_FLAVOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+_FLAVOR_HELP = ("a flavour id starts with a letter or digit and "
+                "continues with letters, digits, '.', '_' or '-'")
+
 _DURATION_HELP = 'expected e.g. "30m", "4h" or "1h30m"'
 
 
@@ -830,7 +841,14 @@ def _validate_document(
                            local=local)
 
     # -- flavor ------------------------------------------------------------
+    # The id must be usable as a run-directory name segment (Feature B),
+    # so path-unsafe values are rejected here, not sanitized.
     flavor = _opt_str(doc.get("flavor"), "flavor", errors)
+    if flavor is not None and not _FLAVOR_RE.match(flavor):
+        _issue(errors, "flavor",
+               f"'{flavor}' cannot be used in a run directory name "
+               f"({_FLAVOR_HELP})")
+        flavor = None
 
     # -- sources -----------------------------------------------------------
     sources_doc = _section(doc, "sources", errors,

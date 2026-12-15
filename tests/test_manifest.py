@@ -425,6 +425,47 @@ class TestLocalBlock:
         ]
 
 
+class TestFlavorValidation:
+    BASE = 'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n  upgrader: published\n'
+
+    def test_every_built_in_flavour_id_loads(self, tmp_path):
+        # the path-safety rule must accept the whole built-in table
+        for flavor in ("ubuntu-desktop", "ubuntu-server", "kubuntu",
+                       "kubuntu-desktop", "xubuntu", "lubuntu",
+                       "ubuntu-mate", "ubuntu-budgie", "ubuntu-studio",
+                       "ubuntustudio-desktop", "ubuntu-unity",
+                       "ubuntukylin", "ubuntucinnamon"):
+            loaded = load_text(tmp_path, self.BASE + f"flavor: {flavor}\n")
+            assert loaded.manifest.flavor == flavor
+
+    def test_custom_ids_with_safe_shape_load(self, tmp_path):
+        loaded = load_text(tmp_path, self.BASE + "flavor: my-seed\n")
+        assert loaded.manifest.flavor == "my-seed"
+        loaded = load_text(tmp_path, self.BASE + "flavor: seed.v2_x\n")
+        assert loaded.manifest.flavor == "seed.v2_x"
+
+    @pytest.mark.parametrize(
+        "flavor",
+        [
+            "a/b", "a b", ".hidden", "-leading", "se;ed", "seed$",
+            "../escape",
+        ],
+    )
+    def test_path_unsafe_flavor_is_rejected(self, tmp_path, flavor):
+        errors = load_invalid(tmp_path, self.BASE + f'flavor: "{flavor}"\n')
+        assert messages(errors) == [
+            f"flavor: '{flavor}' cannot be used in a run directory name "
+            "(a flavour id starts with a letter or digit and continues "
+            "with letters, digits, '.', '_' or '-')"
+        ]
+
+    def test_non_string_flavor_is_rejected(self, tmp_path):
+        errors = load_invalid(tmp_path, self.BASE + "flavor: 42\n")
+        assert messages(errors) == [
+            "flavor: must be a non-empty string, got int"
+        ]
+
+
 class TestSourcesRules:
     BASE = (
         'image: "ubuntu:24.04"\nupgrade:\n  kind: lts\n  upgrader: published\n'

@@ -377,11 +377,13 @@ the recorded evidence stays inspectable with `status`/`compare` afterwards.
 
 Every run writes its artifacts under `<testing-dir>/runs/` — that directory
 is created inside the `--dir` testing directory on the first run. Each run
-owns a directory `<base>-<kind>-<timestamp>/` (base derived from the image,
-e.g. `noble`; kind from the manifest, e.g. `noble-lts-2026-12-11T09-42-11`
-— for `upgrader: local` runs, which carry no `kind`, the segment is the
-literal upgrader name `local`, e.g. `noble-local-2026-12-11T09-42-11`)
-containing:
+owns a directory `<base>-<kind>[-<flavor>]-<timestamp>/` (base derived
+from the image, e.g. `noble`; kind from the manifest, e.g.
+`noble-lts-2026-12-11T09-42-11`; for `upgrader: local` runs, which carry
+no `kind`, the segment is the literal upgrader name `local`, e.g.
+`noble-local-2026-12-11T09-42-11`; a set `flavor` adds its id verbatim
+between the kind and the timestamp, e.g.
+`noble-lts-ubuntu-server-2026-12-11T09-42-11`) containing:
 
 - **`state.json`** — run id, the running process's `pid` (written in
   the very first state write — `stop`'s stale-run check), manifest

@@ -666,7 +666,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     base = plan.base_codename or plan.image.alias
     kind = resolved_manifest.upgrade.kind or resolved_manifest.upgrade.upgrader
     try:
-        run_id, run_dir = run_state.new_run_dir(loaded.dir, base, kind)
+        run_id, run_dir = run_state.new_run_dir(
+            loaded.dir, base, kind, flavor=resolved_manifest.flavor
+        )
         store = run_state.RunStore(run_dir)
     except run_state.StateError as exc:
         print(f"upgrade-verify: {exc}", file=sys.stderr)

@@ -45,6 +45,12 @@ with [SemVer](https://semver.org/spec/v2.0.0.html).
   Omit a field to keep the image's set; when present each list must be
   non-empty and free of duplicates; the old additive `enable`/`disable`
   toggles and `replace` are rejected with migration hints.
+- **Changed** — a set `flavor` now lands verbatim as a segment of the
+  run directory's name (`noble-lts-ubuntu-server-2026-12-11T09-42-11`).
+  The id must be safe in a path segment: it starts with a letter or
+  digit and continues with letters, digits, `.`, `_` or `-`; anything
+  else is rejected at manifest load with a path-precise error — the
+  value is not sanitized.
 
 ## 1.0.0 — 2026-12-11
 

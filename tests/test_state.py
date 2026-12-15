@@ -25,6 +25,37 @@ class TestNewRunDir:
         assert run_dir.is_dir()
         assert (run_dir / "logs").is_dir()
 
+    def test_flavor_sits_between_kind_and_stamp(self, tmp_path: Path):
+        moment = datetime.datetime(2026, 12, 11, 9, 45, 12)
+        run_id, run_dir = state.new_run_dir(
+            tmp_path, "noble", "lts", flavor="ubuntu-server",
+            now_fn=lambda: moment,
+        )
+        assert run_id == "noble-lts-ubuntu-server-2026-12-11T09-45-12"
+        assert run_dir == tmp_path / "runs" / run_id
+        assert (run_dir / "logs").is_dir()
+
+    def test_local_kind_with_flavor_keeps_the_segment_order(
+        self, tmp_path: Path
+    ):
+        # upgrader: local — the kind segment falls back to the upgrader
+        # name, and the flavor still precedes the stamp
+        moment = datetime.datetime(2026, 12, 11, 9, 45, 12)
+        run_id, _ = state.new_run_dir(
+            tmp_path, "noble", "local", flavor="ubuntu-server",
+            now_fn=lambda: moment,
+        )
+        assert run_id == "noble-local-ubuntu-server-2026-12-11T09-45-12"
+
+    def test_explicit_none_flavor_keeps_the_three_part_shape(
+        self, tmp_path: Path
+    ):
+        moment = datetime.datetime(2026, 12, 11, 9, 45, 12)
+        run_id, _ = state.new_run_dir(
+            tmp_path, "noble", "lts", flavor=None, now_fn=lambda: moment,
+        )
+        assert run_id == "noble-lts-2026-12-11T09-45-12"
+
     def test_creates_the_runs_directory(self, tmp_path: Path):
         assert not (tmp_path / "runs").exists()
         _, run_dir = state.new_run_dir(tmp_path, "a", "b")
@@ -41,6 +72,19 @@ class TestNewRunDir:
             sleep_fn=lambda _s: None,
         )
         assert run_id == "noble-lts-2026-12-11T09-45-13"
+
+    def test_same_second_collision_with_flavor_retries(self, tmp_path: Path):
+        moment = datetime.datetime(2026, 12, 11, 9, 45, 12)
+        # the colliding directory is a flavored one — same second, and
+        # the retry keeps the flavor and moves the stamp on
+        (tmp_path / "runs" /
+         "noble-lts-ubuntu-server-2026-12-11T09-45-12").mkdir(parents=True)
+        moments = iter([moment, moment.replace(second=13)])
+        run_id, _ = state.new_run_dir(
+            tmp_path, "noble", "lts", flavor="ubuntu-server",
+            now_fn=lambda: next(moments), sleep_fn=lambda _s: None,
+        )
+        assert run_id == "noble-lts-ubuntu-server-2026-12-11T09-45-13"
 
     def test_persistent_collision_is_a_clear_error(self, tmp_path: Path):
         moment = datetime.datetime(2026, 12, 11, 9, 45, 12)
@@ -172,6 +216,35 @@ class TestRunSelection:
         self._make_run(tmp_path, "resolute-lts-2026-12-11T09-45-00")
         newest = self._make_run(tmp_path, "devel-devel-2026-12-12T08-00-00")
         assert state.resolve_run(tmp_path) == newest
+
+    def test_mixed_flavored_and_unflavored_runs_sort_by_timestamp(
+        self, tmp_path: Path
+    ):
+        # Feature B: the stamp stays the trailing segment for both
+        # shapes, so ordering interleaves them chronologically.
+        unflavored_old = self._make_run(
+            tmp_path, "noble-lts-2026-12-11T09-42-00")
+        flavored = self._make_run(
+            tmp_path, "noble-lts-ubuntu-server-2026-12-11T10-05-00")
+        unflavored_new = self._make_run(
+            tmp_path, "noble-lts-2026-12-11T11-00-00")
+        flavored_newest = self._make_run(
+            tmp_path, "noble-lts-ubuntu-desktop-2026-12-11T12-00-00")
+        assert state.list_runs(tmp_path) == [
+            unflavored_old, flavored, unflavored_new, flavored_newest,
+        ]
+        assert state.resolve_run(tmp_path) == flavored_newest
+
+    def test_old_shape_names_resolve_among_flavored_ones(
+        self, tmp_path: Path
+    ):
+        # Pre-flavor runs keep working: exact name and unambiguous
+        # prefix resolution are unchanged.
+        old = self._make_run(tmp_path, "noble-lts-2026-12-11T09-45-00")
+        self._make_run(
+            tmp_path, "noble-lts-ubuntu-server-2026-12-11T10-30-00")
+        assert state.resolve_run(tmp_path, old.name) == old
+        assert state.resolve_run(tmp_path, "noble-lts-2") == old
 
     def test_resolve_run_by_exact_name(self, tmp_path: Path):
         older = self._make_run(tmp_path, "noble-lts-2026-12-11T09-45-00")

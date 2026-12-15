@@ -153,6 +153,16 @@ A semantic profile realized from a small built-in flavour→seed table:
 name verbatim — that is the override path. Selecting a flavour implies the
 `flavor_seed_preserved` check.
 
+The id also lands verbatim as a segment of the run directory's name
+(`<base>-<kind>[-<flavor>]-<timestamp>`, see
+[commands.md](commands.md#run-artifacts)), so it must be safe in a path
+segment: it starts with a letter or digit and continues with letters,
+digits, `.`, `_` or `-`. Anything else is rejected at manifest load with
+a path-precise error — the value is not sanitized. The rule is
+deliberately conservative (it accepts every built-in id above): it is a
+directory-naming constraint, not a Debian package-name validator, so an
+override seed id outside this shape is rejected.
+
 ### `sources`
 
 Applied to the instance's deb822 file
@@ -252,8 +262,9 @@ Unknown keys anywhere are rejected with the valid field list (with dedicated
 hints for `frontend`, any pool/storage field, and the removed `sources`
 toggles/`replace`); the `kind`/`upgrader` matrix above; `local` iff
 `upgrader: local`; `sources.pockets` / `sources.components`, when present,
-must be non-empty, duplicate-free lists of known values; hook phases must
-be known; `checks.enabled` must be `all` or a list of known, non-empty
+must be non-empty, duplicate-free lists of known values; `flavor` must be
+a path-safe id (see above); hook phases must be known; `checks.enabled`
+must be `all` or a list of known, non-empty
 ids; durations must parse; `retries` must be a non-negative integer; the
 image reference syntax above; and for `upgrader: local` the
 `DistUpgrade.cfg` `Sources:From` check. Errors print one path-precise line

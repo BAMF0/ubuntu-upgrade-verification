@@ -3,7 +3,7 @@
 One run of the pipeline owns one directory (proposal §5):
 
 ```
-<testing-dir>/runs/<base>-<kind>-<YYYY-MM-DDTHH-MM-SS>/
+<testing-dir>/runs/<base>-<kind>[-<flavor>]-<YYYY-MM-DDTHH-MM-SS>/
 ├── state.json     # the run's source of truth, atomically replaced
 ├── events.jsonl   # append-only event log, one JSON object per line
 ├── result.json    # the verification result (proposal §5; inc. 7)
@@ -128,16 +128,20 @@ def new_run_dir(
     base: str,
     kind: str,
     *,
+    flavor: str | None = None,
     now_fn: Callable[[], datetime.datetime] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
 ) -> tuple[str, Path]:
     """Create a uniquely named run directory; return ``(run_id, path)``.
 
-    The name is ``<base>-<kind>-<YYYY-MM-DDTHH-MM-SS>`` in local time
-    (the stamp is human-friendly and sorts chronologically). A collision
-    with an existing directory — two runs started in the same second —
-    waits for the next second and retries; ``now_fn``/``sleep_fn`` are
-    injectable for tests. The ``logs/`` subdirectory is created too.
+    The name is ``<base>-<kind>[-<flavor>]-<YYYY-MM-DDTHH-MM-SS>`` in
+    local time: the stamp is human-friendly, sorts chronologically and
+    stays the final segment, and the flavor segment — the manifest's
+    ``flavor`` id verbatim — is present only when a flavour is set. A
+    collision with an existing directory — two runs started in the same
+    second — waits for the next second and retries; ``now_fn``/
+    ``sleep_fn`` are injectable for tests. The ``logs/`` subdirectory is
+    created too.
     """
     moment_fn = now_fn or datetime.datetime.now
     wait = sleep_fn or time.sleep
@@ -147,7 +151,9 @@ def new_run_dir(
     except OSError as exc:
         raise StateError(f"cannot create {root}: {exc}") from exc
     for _ in range(_NEW_RUN_DIR_ATTEMPTS):
-        run_id = f"{base}-{kind}-{moment_fn().strftime(RUN_STAMP_FORMAT)}"
+        stamp = moment_fn().strftime(RUN_STAMP_FORMAT)
+        run_id = "-".join(part for part in (base, kind, flavor, stamp)
+                          if part)
         run_dir = root / run_id
         try:
             run_dir.mkdir()
