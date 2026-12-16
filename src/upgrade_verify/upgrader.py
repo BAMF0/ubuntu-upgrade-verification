@@ -81,7 +81,7 @@ DIST_UPGRADE_LOG_DIR = "/var/log/dist-upgrade"
 #: The subject's stdout, redirected by the detached runner (archived
 #: verbatim per attempt; not parsed — proposal §2.4).
 STDOUT_LOG_PATH = f"{DIST_UPGRADE_LOG_DIR}/uv-stdout.log"
-#: The upgrader's main log (sub-step tailing + check #6 input).
+#: The upgrader's main log (sub-step tailing + check #7 input).
 MAIN_LOG_PATH = f"{DIST_UPGRADE_LOG_DIR}/main.log"
 #: The pty log of the forked apt run — dpkg's unpack/configure
 #: progress during ``cache.commit()`` (tail-queried by the upgrade

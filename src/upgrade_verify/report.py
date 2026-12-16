@@ -12,7 +12,7 @@ appears under ``errors``.
 
 :func:`format_report` is a separate, second rendering: a self-contained
 Markdown document of a *finished* run (the ``report`` verb) — verdict in
-words, tested/run/subject lines, what the manifest prepared, the eight
+words, tested/run/subject lines, what the manifest prepared, the nine
 fixed checks with their :data:`~upgrade_verify.checks.CHECK_GLOSSES`
 glosses, every assertion, failures as bullets, and the recorded command
 plus archived manifest for reproduction. It reads ``result.json`` +
@@ -506,7 +506,7 @@ def format_report(
     Sections: a header naming the verdict in words; Tested/Run (and,
     when captured, Subject) lines; Setup (only when the manifest set
     something beyond the defaults — with the *effective* apt sources
-    from the run state); Checks (all eight fixed ids in order with
+    from the run state); Checks (all nine fixed ids in order with
     their :data:`~upgrade_verify.checks.CHECK_GLOSSES` glosses; ids the
     run never evaluated render as not evaluated with the phase that
     failed); Assertions (every declared entry); Failures (only when

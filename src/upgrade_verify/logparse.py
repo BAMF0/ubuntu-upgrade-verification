@@ -6,7 +6,7 @@ so the upgrade phase instead tails the upgrader's DEBUG-complete log at
 ``/var/log/dist-upgrade/main.log`` (written by *both* the published and
 the local subject, stable single-line format, fixed path) — mapping
 marker lines to checklist sub-steps. The same log is the input for
-verification check #6 (no ERROR/CRITICAL lines), which is why
+verification check #7 (no ERROR/CRITICAL lines), which is why
 :func:`extract_error_lines` is exposed separately.
 
 Log format (``DistUpgradeMain``): ``"%(asctime)s %(levelname)s
@@ -55,7 +55,7 @@ MARKER_RULES: tuple[tuple[re.Pattern[str], str, str], ...] = (
      "aborted", "aborted by the upgrader"),
 )
 
-#: Log levels that verification check #6 treats as failures.
+#: Log levels that verification check #7 treats as failures.
 _ERROR_LEVELS = ("ERROR", "CRITICAL")
 
 _LEVEL_RE = re.compile(
@@ -95,7 +95,7 @@ def parse_line(line: str) -> SubStep | None:
 
 
 def extract_error_lines(text: str) -> list[str]:
-    """The full ERROR/CRITICAL lines of ``text`` (check #6 input).
+    """The full ERROR/CRITICAL lines of ``text`` (check #7 input).
 
     A line counts when its level field (third whitespace token, per the
     log format) is ``ERROR`` or ``CRITICAL``; the whole raw line is

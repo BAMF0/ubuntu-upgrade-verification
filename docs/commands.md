@@ -396,7 +396,7 @@ the testing directory can read what was tested and how to reproduce it:
   instance (from `state.json`'s `sources.effective` record, not the
   manifest's request) — with each category appearing only when the
   manifest sets it; a default-only manifest renders no Setup section;
-- a **Checks** section: all eight fixed checks in their fixed order, each
+- a **Checks** section: all nine fixed checks in their fixed order, each
   with its status, a fixed plain-language gloss and the run-specific
   detail recorded in `result.json`; checks the run never evaluated
   (an early phase failure) render as `not evaluated` with the phase that

@@ -17,6 +17,8 @@ from tests.conftest import (
     FIXTURES,
     MINIMAL_MANIFEST_YAML,
     collector_output,
+    holds_output,
+    upgradable_output,
     write_manifest,
 )
 
@@ -1660,9 +1662,12 @@ class TestRunVerb:
                     # health probe
                     fake_lxd.FakeExecResult(0,
                                             "systemd\n---\nrunning\n"),
-                    # checks: post-state collection + dpkg --audit
+                    # checks: post-state collection + dpkg --audit +
+                    # the two pending-upgrade queries
                     fake_lxd.FakeExecResult(0, post_state),
                     fake_lxd.FakeExecResult(0, ""),
+                    fake_lxd.FakeExecResult(0, upgradable_output()),
+                    fake_lxd.FakeExecResult(0, holds_output()),
                 ],
             },
         )
@@ -1695,7 +1700,7 @@ class TestRunVerb:
         assert "base:     24.04 (noble) on amd64 (image ubuntu:24.04)" \
             in out
         assert "target:   26.04 (resolute)" in out
-        assert "checks:   8 pass, 0 warn, 0 fail, 0 skipped" in out
+        assert "checks:   9 pass, 0 warn, 0 fail, 0 skipped" in out
         assert "assertions: 1 pass, 0 fail, 0 skipped" in out
         assert "[✗]" not in out
         # artifact paths point into the run dir
@@ -1728,8 +1733,8 @@ class TestRunVerb:
         # the checks phase recorded every check individually
         assert [c["id"] for c in state["checks"]] == [
             "release_changed", "sources_rewritten", "packages_clean",
-            "reboots_ok", "health_probe", "upgrade_log_clean",
-            "assertions_pass", "flavor_seed_preserved",
+            "packages_upgraded", "reboots_ok", "health_probe",
+            "upgrade_log_clean", "assertions_pass", "flavor_seed_preserved",
         ]
         assert all(c["status"] == "pass" for c in state["checks"])
         assert [a["id"] for a in state["assertions"]] == \
@@ -1759,7 +1764,7 @@ class TestRunVerb:
         assert result["errors"] == []
         assert result["snapshots"]["pre"]["name"] == "pre-upgrade"
         assert result["snapshots"]["post"]["name"] == "post-upgrade"
-        assert len(result["checks"]) == 8
+        assert len(result["checks"]) == 9
         assert result["environment"]["lxd_version"] == \
             fake_lxd.SERVER_VERSION
         assert result["artifacts"]["states"]["pre"] == "states/pre.json"
@@ -1776,7 +1781,7 @@ class TestRunVerb:
         status_out = capsys.readouterr().out
         assert "verdict: pass" in status_out
         assert "== upgrade-verify summary — run noble-lts-" in status_out
-        assert "checks:   8 pass, 0 warn, 0 fail, 0 skipped" in status_out
+        assert "checks:   9 pass, 0 warn, 0 fail, 0 skipped" in status_out
 
     def test_run_with_flavor_carries_it_in_the_run_name(
         self, tmp_path, capsys, monkeypatch
@@ -1913,7 +1918,7 @@ class TestRunVerb:
 
         captured = capsys.readouterr()
         assert "verdict: fail" in captured.out
-        assert "checks:   6 pass, 0 warn, 2 fail, 0 skipped" in captured.out
+        assert "checks:   7 pass, 0 warn, 2 fail, 0 skipped" in captured.out
         assert "[✗] release_changed —" in captured.out
         assert "[✗] sources_rewritten —" in captured.out
 

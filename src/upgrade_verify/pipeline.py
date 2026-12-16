@@ -2483,7 +2483,7 @@ def _phase_health_probe(ctx: PhaseContext) -> None:
 
 def _read_final_main_log(ctx: PhaseContext, attempt: int) -> str | None:
     """The final upgrade attempt's archived ``main.log`` text, or ``None``
-    when it was never archived (check #6's input)."""
+    when it was never archived (check #7's input)."""
     if attempt < 1:
         return None
     path = ctx.store.logs_path / f"attempt-{attempt}" / "main.log"
@@ -2530,6 +2530,26 @@ def _phase_checks(ctx: PhaseContext) -> None:
         ctx.log(f"dpkg --audit could not run: {exc}")
         audit = None
 
+    # Live evidence: the post-upgrade pending-upgrade queries (same
+    # transient-exec handling — a failure yields a failing check, not
+    # a phase error). LC_ALL=C pins apt's output format: the strict
+    # parsers in checks expect the plain ``Listing...`` header and
+    # the unlocalized upgradable-line shape.
+    try:
+        upgradable = lxd.run_command(
+            instance, ["apt", "list", "--upgradable"],
+            environment={"LC_ALL": "C"})
+    except Exception as exc:
+        ctx.log(f"'apt list --upgradable' could not run: {exc}")
+        upgradable = None
+    try:
+        holds = lxd.run_command(
+            instance, ["apt-mark", "showhold"],
+            environment={"LC_ALL": "C"})
+    except Exception as exc:
+        ctx.log(f"'apt-mark showhold' could not run: {exc}")
+        holds = None
+
     attempt = int((ctx.state.get("upgrade") or {}).get("attempts_used") or 0)
     main_log = _read_final_main_log(ctx, attempt)
     check_results, assertion_results = checks_module.run_checks(
@@ -2538,6 +2558,8 @@ def _phase_checks(ctx: PhaseContext) -> None:
         post=post,
         run_state=ctx.state,
         audit=audit,
+        upgradable=upgradable,
+        holds=holds,
         main_log_text=main_log,
         exec_fn=lambda argv: lxd.run_command(instance, argv),
     )

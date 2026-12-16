@@ -27,10 +27,11 @@ verdict, a JSON result, and pre/post snapshots you can restore and diff.
   and the checks, with per-phase timeouts and upgrade retries from the
   pre-upgrade snapshot. Every transition is persisted, so any process can
   follow a run live.
-- **Real verification** — eight fixed checks (release changed, sources
-  rewritten, dpkg clean, reboots, health, upgrade log, assertions, flavour
-  seed) plus declarative package/service/command assertions, each reported
-  individually ([docs/verification.md](docs/verification.md)).
+- **Real verification** — nine fixed checks (release changed, sources
+  rewritten, dpkg clean, packages upgraded, reboots, health, upgrade
+  log, assertions, flavour seed) plus declarative package/service/
+  command assertions, each reported individually
+  ([docs/verification.md](docs/verification.md)).
 - **Live checklist** — `run` streams phases, the upgrader's sub-steps and
   download progress (the image fetch percent where LXD reports it, the
   baseline's noteworthy apt lines); `status --watch` follows a run from
@@ -179,7 +180,7 @@ assertions behind the verdict, and the limitations of a `pass` verdict.
 |---|---|
 | [docs/configuration.md](docs/configuration.md) | Full manifest reference, validation rules and tool configuration (storage pool resolution, `config.toml`). |
 | [docs/commands.md](docs/commands.md) | Every verb and flag, exit codes, the pipeline, and the run directory layout. |
-| [docs/verification.md](docs/verification.md) | The eight checks, declarative assertions and the five verdicts. |
+| [docs/verification.md](docs/verification.md) | The nine checks, declarative assertions and the five verdicts. |
 | [docs/instances.md](docs/instances.md) | Container vs VM (`lxd.type`), sizing, the LXD project bootstrap and the snapshot-capability probe. |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | Prerequisites, common failures and the honest limitations. |
 

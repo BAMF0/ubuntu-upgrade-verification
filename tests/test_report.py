@@ -449,7 +449,7 @@ hooks:
 
 
 def all_checks(status="pass", detail_suffix=" as expected"):
-    """The eight fixed check entries as the checks phase records them."""
+    """The nine fixed check entries as the checks phase records them."""
     return [
         {"id": check_id, "status": status,
          "detail": f"detail {check_id}{detail_suffix}"}
@@ -724,7 +724,7 @@ class TestFormatReport:
         self, run_dir, tmp_path
     ):
         """An early phase failure leaves the checks list empty: all
-        eight ids render as not evaluated, naming the failed phase and
+        nine ids render as not evaluated, naming the failed phase and
         its error (spec A edge case)."""
         state = self.reportable_state(
             tmp_path, run_dir, verdict="fail", checks=[], assertions=[],

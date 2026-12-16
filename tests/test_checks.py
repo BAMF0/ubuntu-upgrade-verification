@@ -16,6 +16,7 @@ from upgrade_verify.manifest import (
     PostUpgradeAssertions,
     CHECK_IDS,
 )
+from tests.conftest import holds_output, upgradable_output
 
 
 def fake_exec(results: dict[tuple[str, ...], SimpleNamespace]):
@@ -51,6 +52,14 @@ MAIN_LOG = (
 )
 
 
+#: The live pending-upgrade queries' results on a fully upgraded
+#: container (nothing upgradable, nothing held).
+NO_PENDING_UPGRADES = SimpleNamespace(
+    exit_code=0, stdout=upgradable_output(), stderr="")
+NO_HOLDS = SimpleNamespace(
+    exit_code=0, stdout=holds_output(), stderr="")
+
+
 # ---------------------------------------------------------------------------
 # CHECK_GLOSSES: the shared plain-language glosses (the report renders)
 # ---------------------------------------------------------------------------
@@ -75,7 +84,8 @@ class TestCheckGlosses:
         doc = checks.__doc__
         assert "CHECK_GLOSSES" in doc
         assert "1. ``release_changed``" in doc
-        assert "8. ``flavor_seed_preserved``" in doc
+        assert "4. ``packages_upgraded``" in doc
+        assert "9. ``flavor_seed_preserved``" in doc
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +248,220 @@ class TestPackagesClean:
 
 
 # ---------------------------------------------------------------------------
-# Checks 4/5: reboots_ok, health_probe
+# Check 4: packages_upgraded (+ its pure parsers)
+# ---------------------------------------------------------------------------
+
+
+class TestPackagesUpgraded:
+    """The pending-upgrade evidence is solver-independent (``apt list
+    --upgradable`` compares installed and candidate versions from
+    apt's cache, without the resolver), so the check sees what the
+    release upgrader's own solver left behind; explicitly held
+    packages are subtracted and never fail the run. The two queries
+    are collected separately (``apt list --upgradable``, then
+    ``apt-mark showhold``, both with LC_ALL=C): either one failing
+    to run, exiting non-zero, or printing empty or unrecognised
+    output fails the check."""
+
+    def test_parser_skips_blank_lines_and_the_listing_header(self):
+        text = ("Listing...\n\n\n"
+                "bash/resolute 5.3-1 amd64 [upgradable from: 5.2-1]\n")
+        assert checks.parse_upgradable_names(text) == {"bash"}
+
+    def test_parser_takes_the_name_before_the_first_slash(self):
+        # the real line shape: name/suite version arch, with or
+        # without the [upgradable from: …] tail
+        text = ("apt/resolute 3.0 amd64 [upgradable from: 2.7]\n"
+                "libfoo1/resolute-updates 1.2 amd64\n")
+        assert checks.parse_upgradable_names(text) == {"apt", "libfoo1"}
+
+    def test_parser_rejects_an_unrecognised_line(self):
+        # strict parsing: a line not shaped name/suite version …
+        # raises instead of being skipped — unrecognized output can
+        # never read as an empty pending set
+        with pytest.raises(ValueError) as excinfo:
+            checks.parse_upgradable_names("E: could not read lists\n")
+        assert "E: could not read lists" in str(excinfo.value)
+
+    def test_hold_parser_takes_one_name_per_line(self):
+        assert checks.parse_held_names("sl\ncowsay\n\n") == {"sl", "cowsay"}
+        assert checks.parse_held_names("") == set()
+
+    def test_fail_names_the_count_a_sample_and_the_consequence(self):
+        names = tuple(f"pkg{i:03d}" for i in range(546))
+        result = checks.check_packages_upgraded(
+            SimpleNamespace(exit_code=0,
+                            stdout=upgradable_output(upgradable=names),
+                            stderr=""),
+            NO_HOLDS)
+        assert (result.status, result.id) == ("fail", "packages_upgraded")
+        assert "546 installed package(s) still have a newer available " \
+            "version after the upgrade" in result.detail
+        assert "(pkg000, pkg001, pkg002" in result.detail  # sorted sample
+        assert "(+536 more)" in result.detail               # 10 shown
+        assert "the upgrade did not complete" in result.detail
+
+    def test_fail_sample_lists_every_name_up_to_ten(self):
+        names = tuple(f"p{i}" for i in range(10))
+        result = checks.check_packages_upgraded(
+            SimpleNamespace(exit_code=0,
+                            stdout=upgradable_output(upgradable=names),
+                            stderr=""),
+            NO_HOLDS)
+        assert result.status == "fail"
+        assert "10 installed package(s)" in result.detail
+        assert "(+0 more)" not in result.detail
+        assert "p0, p1, p2, p3, p4, p5, p6, p7, p8, p9" in result.detail
+
+    def test_held_packages_are_subtracted_and_pass(self):
+        result = checks.check_packages_upgraded(
+            SimpleNamespace(exit_code=0,
+                            stdout=upgradable_output(
+                                upgradable=("bash", "sl")),
+                            stderr=""),
+            SimpleNamespace(exit_code=0,
+                            stdout=holds_output(holds=("bash", "sl")),
+                            stderr=""))
+        assert result.status == "pass"
+        # the pass wording does NOT claim every package is newest —
+        # the pending ones are held, not upgraded
+        assert "no non-held package is left with a newer available " \
+            "version" in result.detail
+        assert "2 explicitly held package(s) are exempt" in result.detail
+
+    def test_a_fully_upgraded_system_passes(self):
+        result = checks.check_packages_upgraded(NO_PENDING_UPGRADES,
+                                                NO_HOLDS)
+        assert result.status == "pass"
+        assert result.detail == ("no non-held package is left with a "
+                                 "newer available version")
+
+    def test_a_hold_that_is_not_pending_contributes_no_exemption(self):
+        # the exemption count comes from the pending ∩ held
+        # intersection: a package held but already at its newest
+        # version is not an exemption
+        result = checks.check_packages_upgraded(
+            NO_PENDING_UPGRADES,
+            SimpleNamespace(exit_code=0,
+                            stdout=holds_output(holds=("cowsay",)),
+                            stderr=""))
+        assert result.status == "pass"
+        assert "exempt" not in result.detail
+
+    def test_missing_upgradable_evidence_fails(self):
+        result = checks.check_packages_upgraded(None, NO_HOLDS)
+        assert result.status == "fail"
+        assert "could not be determined after the upgrade" in result.detail
+        assert "'apt list --upgradable'" in result.detail
+
+    def test_missing_hold_evidence_fails(self):
+        result = checks.check_packages_upgraded(NO_PENDING_UPGRADES, None)
+        assert result.status == "fail"
+        assert "could not be determined after the upgrade" in result.detail
+        assert "'apt-mark showhold'" in result.detail
+
+    def test_upgradable_non_zero_exit_fails_with_code_and_excerpt(self):
+        result = checks.check_packages_upgraded(
+            SimpleNamespace(exit_code=100, stdout="",
+                            stderr="E: could not read lists\n"
+                            + "x" * 200),
+            NO_HOLDS)
+        assert result.status == "fail"
+        assert "exited with code 100" in result.detail
+        assert "E: could not read lists" in result.detail
+
+    def test_showhold_non_zero_exit_fails_with_code_and_excerpt(self):
+        result = checks.check_packages_upgraded(
+            NO_PENDING_UPGRADES,
+            SimpleNamespace(exit_code=1, stdout="",
+                            stderr="E: dpkg was interrupted"))
+        assert result.status == "fail"
+        assert "'apt-mark showhold'" in result.detail
+        assert "exited with code 1" in result.detail
+        assert "E: dpkg was interrupted" in result.detail
+
+    def test_non_zero_exit_falls_back_to_a_stdout_excerpt(self):
+        result = checks.check_packages_upgraded(
+            SimpleNamespace(exit_code=1, stdout="apt: broken\n",
+                            stderr=""),
+            NO_HOLDS)
+        assert result.status == "fail"
+        assert "apt: broken" in result.detail
+
+    def test_unrecognised_output_fails_quoting_the_line(self):
+        result = checks.check_packages_upgraded(
+            SimpleNamespace(exit_code=0,
+                            stdout="Listing...\ngarbage line\n",
+                            stderr=""),
+            NO_HOLDS)
+        assert result.status == "fail"
+        assert "garbage line" in result.detail
+
+    def test_empty_upgradable_stdout_fails(self):
+        # a successful query with NO output at all proves nothing —
+        # a genuine empty listing still carries the Listing... header
+        result = checks.check_packages_upgraded(
+            SimpleNamespace(exit_code=0, stdout="", stderr=""),
+            NO_HOLDS)
+        assert result.status == "fail"
+        assert "empty output" in result.detail
+
+    def test_whitespace_only_upgradable_stdout_fails(self):
+        result = checks.check_packages_upgraded(
+            SimpleNamespace(exit_code=0, stdout="\n \n", stderr=""),
+            NO_HOLDS)
+        assert result.status == "fail"
+        assert "empty output" in result.detail
+
+    def test_a_listing_header_alone_passes(self):
+        # the header alone is a valid empty listing
+        result = checks.check_packages_upgraded(
+            SimpleNamespace(exit_code=0, stdout="Listing...\n",
+                            stderr=""),
+            NO_HOLDS)
+        assert result.status == "pass"
+
+    def test_trailing_junk_after_the_architecture_fails(self):
+        # the entry must match end-to-end: a prefix match is not
+        # enough
+        result = checks.check_packages_upgraded(
+            SimpleNamespace(
+                exit_code=0,
+                stdout="Listing...\n"
+                       "bash/resolute 5.3 amd64 trailing junk\n",
+                stderr=""),
+            NO_HOLDS)
+        assert result.status == "fail"
+        assert "bash/resolute 5.3 amd64 trailing junk" in result.detail
+
+    def test_a_missing_architecture_field_fails(self):
+        result = checks.check_packages_upgraded(
+            SimpleNamespace(
+                exit_code=0,
+                stdout="Listing...\nbash/resolute 5.3\n",
+                stderr=""),
+            NO_HOLDS)
+        assert result.status == "fail"
+        assert "bash/resolute 5.3" in result.detail
+
+    def test_a_malformed_line_fails_even_when_the_name_is_held(self):
+        # the reviewer's escape: a malformed entry whose name is in
+        # the holds output must still fail — a hold cannot exempt a
+        # line that never parsed
+        result = checks.check_packages_upgraded(
+            SimpleNamespace(
+                exit_code=0,
+                stdout="Listing...\nbash/resolute 5.3\n",
+                stderr=""),
+            SimpleNamespace(exit_code=0,
+                            stdout=holds_output(holds=("bash",)),
+                            stderr=""))
+        assert result.status == "fail"
+        assert "bash/resolute 5.3" in result.detail
+
+
+# ---------------------------------------------------------------------------
+# Checks 5/6: reboots_ok, health_probe
 # ---------------------------------------------------------------------------
 
 
@@ -282,7 +505,7 @@ class TestRebootsAndProbeChecks:
 
 
 # ---------------------------------------------------------------------------
-# Check 6: upgrade_log_clean
+# Check 7: upgrade_log_clean
 # ---------------------------------------------------------------------------
 
 
@@ -312,7 +535,7 @@ class TestUpgradeLogClean:
 
 
 # ---------------------------------------------------------------------------
-# Checks 7/8: assertions_pass, flavor_seed_preserved
+# Checks 8/9: assertions_pass, flavor_seed_preserved
 # ---------------------------------------------------------------------------
 
 
@@ -600,7 +823,7 @@ def minimal_manifest(**assertion_kwargs) -> Manifest:
 
 
 class TestRunChecksDriver:
-    def test_all_eight_checks_in_the_fixed_order(self):
+    def test_all_nine_checks_in_the_fixed_order(self):
         manifest = minimal_manifest()
         checks_list, assertions = checks.run_checks(
             manifest, pre=PRE, post=POST,
@@ -608,6 +831,8 @@ class TestRunChecksDriver:
                                         reboot_post_upgrade="done"),
                        "health_probe": {"status": "pass", "detail": "up"}},
             audit=SimpleNamespace(exit_code=0, stdout=""),
+            upgradable=NO_PENDING_UPGRADES,
+            holds=NO_HOLDS,
             main_log_text=MAIN_LOG, exec_fn=None)
         assert [entry.id for entry in checks_list] == list(CHECK_IDS)
         assert all(entry.status == "pass" for entry in checks_list)
@@ -623,11 +848,13 @@ class TestRunChecksDriver:
             manifest, pre=PRE, post=POST,
             run_state={"phases": [], "health_probe": None},
             audit=SimpleNamespace(exit_code=0, stdout=""),
+            upgradable=NO_PENDING_UPGRADES,
+            holds=NO_HOLDS,
             main_log_text=MAIN_LOG, exec_fn=None)
         statuses = {entry.id: entry.status for entry in checks_list}
         assert statuses["release_changed"] == "pass"
         assert statuses["health_probe"] == "fail"
-        assert sum(1 for s in statuses.values() if s == "skipped") == 6
+        assert sum(1 for s in statuses.values() if s == "skipped") == 7
         # the skip reason names the selector the manifest used
         skipped = [entry for entry in checks_list
                    if entry.status == "skipped"]
@@ -649,6 +876,8 @@ class TestRunChecksDriver:
             manifest, pre=PRE, post=POST,
             run_state={"phases": [], "health_probe": None},
             audit=SimpleNamespace(exit_code=0, stdout=""),
+            upgradable=NO_PENDING_UPGRADES,
+            holds=NO_HOLDS,
             main_log_text=MAIN_LOG, exec_fn=None)
         by_id = {entry.id: entry for entry in checks_list}
         for check_id in ("health_probe", "reboots_ok"):
@@ -663,12 +892,16 @@ class TestRunChecksDriver:
         checks_list, _ = checks.run_checks(
             manifest, pre=PRE, post=POST, run_state={},
             audit=SimpleNamespace(exit_code=0, stdout=""),
+            upgradable=NO_PENDING_UPGRADES,
+            holds=NO_HOLDS,
             main_log_text=MAIN_LOG, exec_fn=None)
         assert checks_list[0].status == "warn"  # non-strict mismatch
         manifest.assertions.strict = True
         checks_list, _ = checks.run_checks(
             manifest, pre=PRE, post=POST, run_state={},
             audit=SimpleNamespace(exit_code=0, stdout=""),
+            upgradable=NO_PENDING_UPGRADES,
+            holds=NO_HOLDS,
             main_log_text=MAIN_LOG, exec_fn=None)
         assert checks_list[0].status == "fail"
 

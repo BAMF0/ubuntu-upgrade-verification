@@ -1,7 +1,7 @@
 """The fixed verification checks and the declarative assertions.
 
 The spec's "Verification PASS requires ALL enabled checks AND
-assertions", realized as eight fixed checks (:data:`CHECK_IDS`, defined
+assertions", realized as nine fixed checks (:data:`CHECK_IDS`, defined
 with the manifest vocabulary since ``checks.enabled`` and
 ``checks.exclude`` select them at manifest load) plus the manifest's
 declarative assertions. Every check
@@ -12,9 +12,11 @@ mismatch without ``assertions.strict`` — does not fail the run).
 
 All functions here are pure logic over collected inputs: the pipeline
 gathers the live evidence (one :class:`~upgrade_verify.lxd.CommandResult`
-for ``dpkg --audit``, the final attempt's archived ``main.log`` text, an
-``exec_fn`` for the live assertion commands) and passes it in, so the
-whole module is unit-testable without LXD.
+for ``dpkg --audit``, one each for the post-upgrade ``apt list
+--upgradable`` and ``apt-mark showhold`` queries, the final attempt's
+archived ``main.log`` text, an ``exec_fn`` for the live assertion
+commands) and passes it in, so the whole module is unit-testable
+without LXD.
 
 Checks (one-line summaries; their plain-language report glosses live in
 :data:`CHECK_GLOSSES` below — the single mapping the ``report`` verb
@@ -28,12 +30,17 @@ renders, kept alongside this list so the two cannot drift):
    resulting codename and no longer the base codename;
 3. ``packages_clean`` — ``dpkg --audit`` is empty and no package is
    stuck unpacked/half-configured/half-installed;
-4. ``reboots_ok`` — both stop/start reboot emulations completed;
-5. ``health_probe`` — the post-reboot health probe passed;
-6. ``upgrade_log_clean`` — no ERROR/CRITICAL lines in the final
+4. ``packages_upgraded`` — no installed package still has a newer
+   available candidate after the upgrade (``apt list --upgradable``
+   minus the explicitly held packages — a solver-independent query,
+   so it catches an upgrade that reports success while leaving
+   packages on their old versions);
+5. ``reboots_ok`` — both stop/start reboot emulations completed;
+6. ``health_probe`` — the post-reboot health probe passed;
+7. ``upgrade_log_clean`` — no ERROR/CRITICAL lines in the final
    attempt's archived ``main.log``;
-7. ``assertions_pass`` — every declarative assertion passed;
-8. ``flavor_seed_preserved`` — the flavour's seed metapackage is still
+8. ``assertions_pass`` — every declarative assertion passed;
+9. ``flavor_seed_preserved`` — the flavour's seed metapackage is still
    installed (implicit whenever ``flavor`` is set).
 
 The manifest's ``assertions`` block holds two checkpoint sub-blocks
@@ -48,6 +55,7 @@ reported individually with its checkpoint-prefixed id
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -88,6 +96,10 @@ CHECK_GLOSSES: dict[str, str] = {
     "packages_clean": (
         "dpkg --audit reports no problems and no package is stuck "
         "unpacked, half-configured or half-installed"
+    ),
+    "packages_upgraded": (
+        "no installed package is left on an older version when a newer "
+        "one is available (explicitly held packages do not count)"
     ),
     "reboots_ok": (
         "both stop/start reboot emulations completed"
@@ -276,8 +288,125 @@ def check_packages_clean(
     )
 
 
+#: The strict ``apt list --upgradable`` entry shape: ``name/suite
+#: version arch [upgradable from: ver]`` — the package name runs to
+#: the first ``/``, then the suite, the version and the architecture,
+#: with only the ``[upgradable from: ver]`` suffix allowed after
+#: them. The pattern is anchored end-to-end, so a line matching just
+#: a prefix (a missing architecture, trailing junk) is rejected. The
+#: pipeline runs the query with ``LC_ALL=C``, which pins this format
+#: in practice; the parser accepts ONLY this complete shape, so
+#: localized or corrupted output is rejected rather than misread.
+_UPGRADABLE_LINE = re.compile(
+    r"^(?P<name>[^/\s]+)/\S+\s+\S+\s+\S+"
+    r"(?:\s+\[upgradable from: \S+\])?$")
+
+
+def parse_upgradable_names(text: str) -> set[str]:
+    """Parse ``apt list --upgradable`` output into the upgradable
+    package names.
+
+    Output with no non-blank line at all raises :class:`ValueError`
+    ("empty output") — a genuinely empty listing still carries the
+    ``Listing...`` header, which is skipped like blank lines. Every
+    other line must be COMPLETELY shaped ``name/suite version arch
+    [upgradable from: ver]`` — the name is the text before the first
+    ``/``. Any other non-empty line raises :class:`ValueError`
+    quoting it, so :func:`check_packages_upgraded` can fail on
+    unrecognised output instead of silently passing (the pipeline's
+    ``LC_ALL=C`` prevents localized output in practice; this
+    validation is the safety net).
+    """
+    if not text.strip():
+        raise ValueError("empty output")
+    names: set[str] = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line == "Listing...":
+            continue
+        match = _UPGRADABLE_LINE.match(line)
+        if match is None:
+            raise ValueError(f"unrecognised line: {line!r}")
+        names.add(match.group("name"))
+    return names
+
+
+def parse_held_names(text: str) -> set[str]:
+    """Parse ``apt-mark showhold`` output into the held package names
+    (one per line)."""
+    return {line.strip() for line in text.splitlines() if line.strip()}
+
+
+def check_packages_upgraded(upgradable: Any, holds: Any) -> CheckResult:
+    """Check #4: no installed package still has a newer available
+    candidate after the upgrade.
+
+    ``upgradable`` is the live ``apt list --upgradable`` command result
+    and ``holds`` the live ``apt-mark showhold`` result (each ``None``
+    when its exec raised; the pipeline runs both with ``LC_ALL=C``).
+    A leftover upgradable package — one with a newer candidate that is
+    not explicitly held — means the upgrade did not fully upgrade the
+    system, whatever the upgrader's own exit code said.
+    """
+    if upgradable is None:
+        return CheckResult(
+            "packages_upgraded", STATUS_FAIL,
+            "the set of upgradable packages could not be determined "
+            "after the upgrade (the 'apt list --upgradable' query "
+            "could not be executed)",
+        )
+    if holds is None:
+        return CheckResult(
+            "packages_upgraded", STATUS_FAIL,
+            "the explicitly held packages could not be determined "
+            "after the upgrade (the 'apt-mark showhold' query could "
+            "not be executed)",
+        )
+    for result, query in ((upgradable, "apt list --upgradable"),
+                          (holds, "apt-mark showhold")):
+        exit_code = getattr(result, "exit_code", 1)
+        if exit_code != 0:
+            excerpt = ((getattr(result, "stderr", "") or "").strip()
+                       or (getattr(result, "stdout", "") or "").strip()
+                       or "(no output)")
+            return CheckResult(
+                "packages_upgraded", STATUS_FAIL,
+                f"the '{query}' query exited with code {exit_code} "
+                f"({excerpt[:120]})",
+            )
+    try:
+        names = parse_upgradable_names(
+            getattr(upgradable, "stdout", "") or "")
+    except ValueError as exc:
+        return CheckResult(
+            "packages_upgraded", STATUS_FAIL,
+            f"could not parse the 'apt list --upgradable' output "
+            f"({exc})",
+        )
+    held = parse_held_names(getattr(holds, "stdout", "") or "")
+    leftover = sorted(names - held)
+    if leftover:
+        sample = ", ".join(leftover[:10])
+        if len(leftover) > 10:
+            sample += f" (+{len(leftover) - 10} more)"
+        return CheckResult(
+            "packages_upgraded", STATUS_FAIL,
+            f"{len(leftover)} installed package(s) still have a newer "
+            f"available version after the upgrade ({sample}); the "
+            f"upgrade did not complete",
+        )
+    # A hold that is not pending is simply at its newest version —
+    # only the pending holds are exemptions, so the count comes from
+    # the intersection, not from every hold.
+    detail = "no non-held package is left with a newer available version"
+    exempt = names & held
+    if exempt:
+        detail += f"; {len(exempt)} explicitly held package(s) are exempt"
+    return CheckResult("packages_upgraded", STATUS_PASS, detail)
+
+
 def check_reboots(phases: list[dict[str, Any]] | None) -> CheckResult:
-    """Check #4: both reboot emulations (baseline and post-upgrade)
+    """Check #5: both reboot emulations (baseline and post-upgrade)
     completed successfully."""
     by_id = {entry.get("id"): entry for entry in (phases or [])}
     required = ("reboot_baseline", "reboot_post_upgrade")
@@ -298,7 +427,7 @@ def check_reboots(phases: list[dict[str, Any]] | None) -> CheckResult:
 
 
 def check_health_probe(probe: Any) -> CheckResult:
-    """Check #5: the post-reboot health probe passed."""
+    """Check #6: the post-reboot health probe passed."""
     if not isinstance(probe, dict) or not probe:
         return CheckResult(
             "health_probe", STATUS_FAIL,
@@ -313,7 +442,7 @@ def check_health_probe(probe: Any) -> CheckResult:
 
 
 def check_upgrade_log(main_log_text: str | None, attempt: int) -> CheckResult:
-    """Check #6: no ERROR/CRITICAL lines in the final attempt's archived
+    """Check #7: no ERROR/CRITICAL lines in the final attempt's archived
     ``main.log`` (:func:`upgrade_verify.logparse.extract_error_lines`)."""
     if main_log_text is None:
         return CheckResult(
@@ -339,7 +468,7 @@ def check_upgrade_log(main_log_text: str | None, attempt: int) -> CheckResult:
 
 
 def check_assertions(assertions: list[AssertionResult]) -> CheckResult:
-    """Check #7: all declarative assertions passed."""
+    """Check #8: all declarative assertions passed."""
     if not assertions:
         return CheckResult("assertions_pass", STATUS_PASS,
                            "no declarative assertions were configured")
@@ -363,7 +492,7 @@ def check_assertions(assertions: list[AssertionResult]) -> CheckResult:
 def check_flavor_seed(
     flavor: str | None, seed: str | None, post_installed: dict[str, str]
 ) -> CheckResult:
-    """Check #8: the flavour's seed metapackage survived the upgrade
+    """Check #9: the flavour's seed metapackage survived the upgrade
     (implicit from ``flavor``; vacuously passes without a flavour)."""
     if not flavor:
         return CheckResult("flavor_seed_preserved", STATUS_PASS,
@@ -617,6 +746,8 @@ def run_checks(
     post: dict[str, Any],
     run_state: dict[str, Any],
     audit: Any,
+    upgradable: Any,
+    holds: Any,
     main_log_text: str | None,
     exec_fn: ExecFn,
 ) -> tuple[list[CheckResult], list[AssertionResult]]:
@@ -626,8 +757,10 @@ def run_checks(
 
     ``run_state`` is the run's state.json content (phases, the health
     probe record, the flavour seed); ``audit`` the live ``dpkg --audit``
-    command result; ``main_log_text`` the final attempt's archived
-    main.log (``None`` when it was never archived).
+    command result; ``upgradable`` and ``holds`` the live
+    ``apt list --upgradable`` / ``apt-mark showhold`` command results
+    (each ``None`` when the exec raised); ``main_log_text`` the final
+    attempt's archived main.log (``None`` when it was never archived).
     """
     assertions = evaluate_post_upgrade_assertions(
         manifest.assertions.post_upgrade, pre=pre, post=post,
@@ -646,6 +779,7 @@ def run_checks(
         ),
         "sources_rewritten": check_sources_rewritten(pre, post),
         "packages_clean": check_packages_clean(audit, post),
+        "packages_upgraded": check_packages_upgraded(upgradable, holds),
         "reboots_ok": check_reboots(run_state.get("phases")),
         "health_probe": check_health_probe(run_state.get("health_probe")),
         "upgrade_log_clean": check_upgrade_log(main_log_text, attempt),

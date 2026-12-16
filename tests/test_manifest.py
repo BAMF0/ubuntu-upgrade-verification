@@ -1005,7 +1005,7 @@ class TestChecksExclude:
         ]
 
     def test_excluding_every_check_is_rejected(self, tmp_path):
-        # Mirrors the empty-enabled-list guard: subtracting all eight
+        # Mirrors the empty-enabled-list guard: subtracting all nine
         # ids would leave the run verifying nothing.
         listed = "".join(f"    - {check_id}\n" for check_id in mf.CHECK_IDS)
         errors = load_invalid(

@@ -63,9 +63,9 @@ MANIFEST_FIELDS = (
 
 #: The fixed verification check ids and the run verdicts.
 CHECK_IDS = (
-    "release_changed", "sources_rewritten", "packages_clean", "reboots_ok",
-    "health_probe", "upgrade_log_clean", "assertions_pass",
-    "flavor_seed_preserved",
+    "release_changed", "sources_rewritten", "packages_clean",
+    "packages_upgraded", "reboots_ok", "health_probe",
+    "upgrade_log_clean", "assertions_pass", "flavor_seed_preserved",
 )
 VERDICTS = ("`pass`", "`fail`", "`no_upgrade`", "`aborted`", "`stopped`")
 

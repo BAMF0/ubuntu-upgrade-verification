@@ -4,7 +4,7 @@ The manifest's declarative assertions come in two checkpoints
 (`assertions.pre_upgrade` and `assertions.post_upgrade`). The pre-upgrade
 checkpoint runs right after the pre-upgrade snapshot and before the
 upgrade; the post-upgrade one runs after the post-upgrade reboot
-emulation, where the pipeline also evaluates the eight fixed checks. A
+emulation, where the pipeline also evaluates the nine fixed checks. A
 failing check or post-upgrade assertion does **not** fail a phase — the
 verdict phase combines the recorded results, so one run reports
 everything that was wrong, not just the first thing. A failing
@@ -22,7 +22,7 @@ is normal in containers — snapd is unreliable there — so `degraded` does not
 over-assert a failure). The observed state is recorded as the
 `health_probe` check's input.
 
-## The eight fixed checks
+## The nine fixed checks
 
 The fixed ids (selectable via `checks.enabled`, or individually
 skippable from `all` via `checks.exclude`, in this order):
@@ -38,12 +38,19 @@ skippable from `all` via `checks.exclude`, in this order):
    resulting codename and no longer the base codename.
 3. **`packages_clean`** — `dpkg --audit` is empty and no package is stuck
    unpacked/half-configured/half-installed.
-4. **`reboots_ok`** — both stop/start reboot emulations completed.
-5. **`health_probe`** — the post-reboot health probe passed.
-6. **`upgrade_log_clean`** — no ERROR/CRITICAL lines in the final attempt's
+4. **`packages_upgraded`** — no installed package still has a newer
+   available version after the upgrade: `apt list --upgradable` minus the
+   explicitly held packages (`apt-mark showhold`). The query is
+   solver-independent — it compares installed and candidate versions from
+   apt's cache without running the resolver — so it catches an upgrade
+   that reports success while leaving packages on their old versions (e.g.
+   under `APT::Solver "3.0"`). A query that cannot run fails the check.
+5. **`reboots_ok`** — both stop/start reboot emulations completed.
+6. **`health_probe`** — the post-reboot health probe passed.
+7. **`upgrade_log_clean`** — no ERROR/CRITICAL lines in the final attempt's
    archived `main.log`.
-7. **`assertions_pass`** — every declarative assertion passed.
-8. **`flavor_seed_preserved`** — the flavour's seed metapackage is still
+8. **`assertions_pass`** — every declarative assertion passed.
+9. **`flavor_seed_preserved`** — the flavour's seed metapackage is still
    installed (implicit whenever `flavor` is set).
 
 Checks disabled via `checks.enabled` or excluded via `checks.exclude` are

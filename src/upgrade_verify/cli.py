@@ -88,7 +88,7 @@ snapshots and artifacts; the initial run state records the running
 package added ``report [RUN] [--output FILE]`` — a finished run
 rendered as a self-contained Markdown document (the verdict in words,
 tested/run/subject lines, the manifest's setup with the *effective*
-apt sources, the eight checks with their fixed glosses, every
+apt sources, the nine checks with their fixed glosses, every
 assertion, failures as bullets, and the recorded CLI invocation +
 archived manifest for reproduction): exit 0 whenever rendered
 (regardless of the verdict), exit 2 when the run/state/result cannot
@@ -524,7 +524,7 @@ def build_parser() -> argparse.ArgumentParser:
             "render a finished run as a self-contained Markdown document "
             "for a JIRA/Mattermost comment or an attached file: the "
             "verdict in words, what was tested, what the manifest "
-            "prepared (with the effective apt sources), the eight checks "
+            "prepared (with the effective apt sources), the nine checks "
             "with their plain-language glosses, every assertion, the "
             "failures, and the recorded command + archived manifest for "
             "reproduction. Read-only: no LXD, no run artifact touched, "

@@ -27,6 +27,8 @@ from tests.conftest import (
     FIXTURES,
     VALID_MANIFEST_YAML,
     collector_output,
+    holds_output,
+    upgradable_output,
     write_manifest,
 )
 
@@ -4376,6 +4378,9 @@ class TestChecksPhase:
             "exec_results": [
                 fake_lxd.FakeExecResult(0, post),    # post-state collect
                 fake_lxd.FakeExecResult(0, ""),      # dpkg --audit
+                fake_lxd.FakeExecResult(
+                    0, upgradable_output()),   # apt list --upgradable
+                fake_lxd.FakeExecResult(0, holds_output()),  # apt-mark
                 fake_lxd.FakeExecResult(0, "probe-ok\n"),  # command assert
             ]})
         pipeline._BEHAVIOURS["checks"](ctx)
@@ -4389,6 +4394,16 @@ class TestChecksPhase:
         assert "matches the target the upgrader intended" \
             in checks["release_changed"]["detail"]
         assert checks["sources_rewritten"]["status"] == "pass"
+        # the pending-upgrade evidence was gathered live as two
+        # separate queries (LC_ALL=C pins apt's output format) and
+        # reasoned into packages_upgraded
+        argv_envs = [(list(argv), env)
+                      for argv, env in instance.execute_calls]
+        assert (["apt", "list", "--upgradable"], {"LC_ALL": "C"}) \
+            in argv_envs
+        assert (["apt-mark", "showhold"], {"LC_ALL": "C"}) in argv_envs
+        assert "no non-held package is left with a newer available " \
+            "version" in checks["packages_upgraded"]["detail"]
         # states/post.json was written; assertions recorded individually
         post_state = json.loads((store.run_dir / "states" / "post.json")
                                 .read_text(encoding="utf-8"))
@@ -4410,6 +4425,11 @@ class TestChecksPhase:
             "exec_results": [
                 fake_lxd.FakeExecResult(0, collector_output()),
                 fake_lxd.FakeExecResult(0, "bash with problems!"),  # audit
+                # a package the upgrade left behind (the solver3
+                # scenario packages_upgraded exists for)
+                fake_lxd.FakeExecResult(
+                    0, upgradable_output(upgradable=("bash",))),
+                fake_lxd.FakeExecResult(0, holds_output()),
                 fake_lxd.FakeExecResult(0, "probe-ok\n"),
             ]})
         pipeline._BEHAVIOURS["checks"](ctx)
@@ -4419,6 +4439,10 @@ class TestChecksPhase:
         assert checks["sources_rewritten"]["status"] == "fail"
         assert checks["packages_clean"]["status"] == "fail"
         assert "dpkg --audit reported" in checks["packages_clean"]["detail"]
+        assert checks["packages_upgraded"]["status"] == "fail"
+        assert "1 installed package(s) still have a newer available " \
+            "version" in checks["packages_upgraded"]["detail"]
+        assert "(bash)" in checks["packages_upgraded"]["detail"]
         messages = [e["msg"] for e in store.read_events()
                     if e["type"] == "log"]
         assert any(m.startswith("checks completed — failing")
@@ -4452,6 +4476,8 @@ class TestChecksPhase:
                 fake_lxd.FakeExecResult(0, collector_output(
                     codename="resolute", release="26.04")),
                 fake_lxd.FakeExecResult(0, ""),
+                fake_lxd.FakeExecResult(0, upgradable_output()),
+                fake_lxd.FakeExecResult(0, holds_output()),
                 fake_lxd.FakeExecResult(0, "probe-ok\n"),
             ]})
         (store.logs_path / "attempt-1" / "main.log").unlink()
@@ -4470,13 +4496,16 @@ class TestChecksPhase:
                     fake_lxd.FakeExecResult(0, collector_output(
                         codename="resolute", release="26.04")),
                     fake_lxd.FakeExecResult(0, ""),
+                    fake_lxd.FakeExecResult(0, upgradable_output()),
+                    fake_lxd.FakeExecResult(0, holds_output()),
                     fake_lxd.FakeExecResult(0, "probe-ok\n"),
                 ]})
         pipeline._BEHAVIOURS["checks"](ctx)
         checks = {c["id"]: c for c in ctx.state["checks"]}
         assert checks["release_changed"]["status"] == "pass"
         assert checks["assertions_pass"]["status"] == "pass"
-        for disabled in ("sources_rewritten", "packages_clean", "reboots_ok",
+        for disabled in ("sources_rewritten", "packages_clean",
+                         "packages_upgraded", "reboots_ok",
                          "health_probe", "upgrade_log_clean",
                          "flavor_seed_preserved"):
             assert checks[disabled]["status"] == "skipped"

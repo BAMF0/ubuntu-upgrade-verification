@@ -455,7 +455,7 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         assert "== upgrade-verify summary — run noble-lts-" in run_out
         assert "verdict: pass" in run_out
         assert "target:   26.04 (resolute)" in run_out
-        assert "checks:   8 pass, 0 warn, 0 fail, 0 skipped" in run_out
+        assert "checks:   9 pass, 0 warn, 0 fail, 0 skipped" in run_out
 
         # -- coherent run state ------------------------------------------
         state = json.loads((run_dir / "state.json").read_text())
@@ -473,8 +473,8 @@ def test_run_provisions_and_status_watches(tmp_path, monkeypatch):
         statuses = {p["id"]: p["status"] for p in state["phases"]}
         assert set(statuses.values()) == {"done"}
         assert len(statuses) == 16
-        # the checks phase recorded all eight checks, all passing
-        assert len(state["checks"]) == 8
+        # the checks phase recorded all nine checks, all passing
+        assert len(state["checks"]) == 9
         assert all(c["status"] == "pass" for c in state["checks"])
         # the bare manifest's sources are untouched, but the effective
         # set is still read back and recorded
@@ -644,7 +644,7 @@ def test_run_preconditions_baseline_and_reboot(tmp_path, monkeypatch):
         # the health probe recorded its result; the checks all passed
         assert state["health_probe"]["status"] == "pass"
         assert {c["status"] for c in state["checks"]} == {"pass"}
-        assert len(state["checks"]) == 8
+        assert len(state["checks"]) == 9
 
         events = [json.loads(line) for line in
                   (run_dir / "events.jsonl").read_text().splitlines()]

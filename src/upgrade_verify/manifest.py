@@ -74,6 +74,7 @@ CHECK_IDS = (
     "release_changed",
     "sources_rewritten",
     "packages_clean",
+    "packages_upgraded",
     "reboots_ok",
     "health_probe",
     "upgrade_log_clean",

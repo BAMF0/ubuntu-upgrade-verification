@@ -108,6 +108,26 @@ def collector_output(
     return "\n".join(lines) + "\n"
 
 
+def upgradable_output(*, upgradable: tuple[str, ...] = ()) -> str:
+    """A scripted ``apt list --upgradable`` output for the fake
+    container's exec (the checks phase's live ``packages_upgraded``
+    evidence): the ``Listing...`` header plus one ``name/suite
+    version arch [upgradable from: ver]`` line per upgradable
+    package."""
+    lines = ["Listing..."]
+    lines.extend(
+        f"{name}/resolute 2.0 amd64 [upgradable from: 1.0]"
+        for name in upgradable
+    )
+    return "\n".join(lines) + "\n"
+
+
+def holds_output(*, holds: tuple[str, ...] = ()) -> str:
+    """A scripted ``apt-mark showhold`` output for the fake
+    container's exec: one bare held package name per line."""
+    return "".join(f"{name}\n" for name in holds)
+
+
 @pytest.fixture
 def manifest_dir(tmp_path: Path) -> Path:
     """A testing directory containing the valid fixture manifest."""

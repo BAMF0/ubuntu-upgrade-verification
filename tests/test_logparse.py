@@ -87,7 +87,7 @@ class TestSubStepMapping:
 
 
 class TestErrorExtraction:
-    """extract_error_lines — verification check #6's input."""
+    """extract_error_lines — verification check #7's input."""
 
     def test_extracts_error_and_critical_lines_verbatim(self):
         errors = logparse.extract_error_lines(MAIN_FAILURE_LOG)

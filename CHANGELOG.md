@@ -6,6 +6,20 @@ with [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
 
+- **Added** — a ninth fixed check, `packages_upgraded`, enabled by the
+  default `checks.enabled: all`: the checks phase now also queries
+  `apt list --upgradable` in the container after the upgrade and fails
+  the run when any installed package still has a newer available
+  candidate, subtracting the explicitly held packages
+  (`apt-mark showhold`). The query is solver-independent — it compares
+  installed and candidate versions from apt's cache without running the
+  resolver — so it catches the scenario where the release upgrader
+  reports success under `APT::Solver "3.0"` but leaves packages on
+  their old versions: a run that previously passed with most packages
+  unupgraded now fails, with a detail naming the count and a sample.
+  Explicit `checks.enabled` lists are unaffected (the check only
+  joins `all`), and `checks.exclude` opts out of it like any other
+  check.
 - **Added** — a `kind: devel` upgrade sets `Prompt=normal` in the
   instance's `/etc/update-manager/release-upgrades` automatically (the
   preconditions phase, before the pre-upgrade snapshot): an LTS base ships
